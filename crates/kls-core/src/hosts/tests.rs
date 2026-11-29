@@ -467,7 +467,7 @@ async fn sensor_handoff_settles_only_when_probe_confirms() {
             action_id: row.id.clone(),
             seq: 1,
             state: "needs_human".into(),
-            handoff_command: "sudo vulnetix-sensor enroll --from-cli-login".into(),
+            handoff_command: "sudo vulnesis-sensor enroll --from-cli-login".into(),
             handoff_reason: "needs_root".into(),
             ..Default::default()
         },
@@ -486,7 +486,7 @@ async fn sensor_handoff_settles_only_when_probe_confirms() {
         .find(|c| c.key == format!("host:{}", row.id))
         .expect("hand-off in needs you");
     assert_eq!(c.kind, crate::needs::CheckpointKind::HostHandoff);
-    assert!(c.reason.starts_with("sudo vulnetix-sensor enroll"));
+    assert!(c.reason.starts_with("sudo vulnesis-sensor enroll"));
     assert_eq!(c.url, format!("keleustes://fleet/{NODE}/overview"));
 
     // Done: Keleustes re-probes; the hand-off settles on the probe.

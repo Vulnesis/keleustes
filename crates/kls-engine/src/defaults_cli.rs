@@ -1064,7 +1064,7 @@ pub static SPECS: &[Spec] = &[
         min_autonomy: "observe",
         threshold: "",
         matches: PM,
-        description: "Keeps one issue current with the exact vulnetix package-firewall command for each package manager the repository uses, weekly and after a manifest change. The factory changes no machine; the issue is the whole recommendation.",
+        description: "Keeps one issue current with the exact vulnesis package-firewall command for each package manager the repository uses, weekly and after a manifest change. The factory changes no machine; the issue is the whole recommendation.",
         triggers: &[
             cron("Weekly package firewall advice", "0 6 * * 5"),
             push("Manifest changed on the default branch", MANIFESTS, 900, 2),

@@ -289,7 +289,7 @@ pub fn firewall_commands(package_managers: &[String]) -> Vec<String> {
     let set: BTreeSet<String> = package_managers
         .iter()
         .filter_map(|pm| eco(&pm.to_lowercase()))
-        .map(|e| format!("vulnetix package-firewall {e}"))
+        .map(|e| format!("vulnesis package-firewall {e}"))
         .collect();
     set.into_iter().collect()
 }
@@ -868,8 +868,8 @@ mod tests {
         assert_eq!(
             firewall_commands(&["yarn".into(), "npm".into(), "uv".into(), "swiftpm".into()]),
             vec![
-                "vulnetix package-firewall npm".to_string(),
-                "vulnetix package-firewall pypi".to_string()
+                "vulnesis package-firewall npm".to_string(),
+                "vulnesis package-firewall pypi".to_string()
             ]
         );
     }

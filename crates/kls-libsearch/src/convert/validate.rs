@@ -1072,7 +1072,7 @@ mod tests {
 
     fn hookdoc(extra: &str) -> Vec<u8> {
         canonical::json(
-            format!(r#"{{"name":"pix","hooks":{{"PreToolUse":[{{"matcher":"Bash|Edit","hooks":[{{"type":"command","command":"vulnetix agent hook","timeout":30}}]}}]}}{extra}}}"#)
+            format!(r#"{{"name":"pix","hooks":{{"PreToolUse":[{{"matcher":"Bash|Edit","hooks":[{{"type":"command","command":"vulnesis agent hook","timeout":30}}]}}]}}{extra}}}"#)
                 .as_bytes(),
             8,
         )

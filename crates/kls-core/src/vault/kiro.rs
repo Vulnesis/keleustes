@@ -8,7 +8,7 @@
 //!   provider reads it from `KIRO_LOGIN` (belai
 //!   `internal/provider/registry.go`, `internal/kiroauth`) and mints an
 //!   access token per request. `belai login kiro` and
-//!   `vulnetix ai-firewall kiro login` write it.
+//!   `vulnesis ai-firewall kiro login` write it.
 //! - An **API key** ([`API_KEY_ENV`], `KIRO_API_KEY`, `ksk_...`): what
 //!   `kiro-cli` reads in headless mode (kiro.dev/docs/getting-started/
 //!   authentication). The kiro-cli harness lists it in `grant_env`, so a
@@ -39,7 +39,7 @@ pub const API_KEY_ENV: &str = "KIRO_API_KEY";
 /// Largest sign-in (an API key may be 16 KiB; a sign-in is JSON).
 pub const MAX_LOGIN_BYTES: usize = 8 * 1024;
 /// Where a sign-in comes from, for the hint.
-pub const LOGIN_HINT: &str = "belai login kiro, or vulnetix ai-firewall kiro login";
+pub const LOGIN_HINT: &str = "belai login kiro, or vulnesis ai-firewall kiro login";
 
 /// What the form shows of a checked sign-in: never a token or secret.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
