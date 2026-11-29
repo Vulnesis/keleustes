@@ -44,10 +44,10 @@ when `VULNETIX_BRAND=vulnesis` is set (`cli/pkg/brand/brand.go:4-15,39-40`).
 | Vulnetix CLI | `cli` (Go, cobra, `github.com/vulnetix/cli/v4`) | binary | `vulnetix` |
 | Package firewall | `package-firewall` (hosted proxy service), configured by `cli/cmd/package_firewall.go` | hosted service + host config | per-ecosystem registry config files |
 | AI firewall | `ai-firewall` (hosted LLM gateway), configured by `cli/cmd/ai_firewall.go` | hosted service + host config | base-URL environment variables and client config files |
-| Runtime sensor | `cli/cmd/vulnetix-sensor`, `cli/internal/sensor/*`, docs `cli/deploy/sensor/README.md` | Linux daemon | `vulnetix-sensor` + systemd units |
+| Runtime sensor | `cli/cmd/vulnesis-sensor`, `cli/internal/sensor/*`, docs `cli/deploy/sensor/README.md` | Linux daemon | `vulnesis-sensor` + systemd units |
 
 `vdb-hostprobe` is a host-facts library (`vdb-hostprobe/catalogue.go:333` has
-a `vulnetix version` probe). Nothing imports it yet. It is not the sensor.
+a `vulnesis version` probe). Nothing imports it yet. It is not the sensor.
 `siem`, `cloudscan` and `malscan-engine` are not host products.
 
 ### 1.1 Vulnetix CLI
@@ -60,9 +60,9 @@ a `vulnetix version` probe). Nothing imports it yet. It is not the sensor.
 
 **Detect**
 - Installed: `exec.LookPath("vulnetix")`.
-- Version: `vulnetix version --short` prints the bare version (`cli/cmd/version.go:23-24`).
-- Facts: `vulnetix env -o json` gives `cli.version`, `commit` and `build_date` (`cli/cmd/env.go:49-55`).
-- Auth: `vulnetix auth status` is text only (`cli/cmd/auth.go:78-174`). `auth verify` checks the credential against the API.
+- Version: `vulnesis version --short` prints the bare version (`cli/cmd/version.go:23-24`).
+- Facts: `vulnesis env -o json` gives `cli.version`, `commit` and `build_date` (`cli/cmd/env.go:49-55`).
+- Auth: `vulnesis auth status` is text only (`cli/cmd/auth.go:78-174`). `auth verify` checks the credential against the API.
 - Credential order (`cli/pkg/auth/credentials.go:96-111,181-201`):
   1. `VULNETIX_API_TOKEN`
   2. `VULNETIX_API_KEY` + `VULNETIX_ORG_ID`
@@ -70,9 +70,9 @@ a `vulnetix version` probe). Nothing imports it yet. It is not the sensor.
   4. `~/.vulnetix/credentials.json`
   5. the keyring service `vulnetix`
 
-**Upgrade:** `vulnetix update`, which refuses source builds (`cli/cmd/update.go:12-24`). Otherwise `brew upgrade` or `scoop update`.
+**Upgrade:** `vulnesis update`, which refuses source builds (`cli/cmd/update.go:12-24`). Otherwise `brew upgrade` or `scoop update`.
 
-**Auth without a browser:** `vulnetix auth login --noninteractive --store keyring` with `VULNETIX_API_KEY`/`VULNETIX_ORG_ID` in the environment (`cli/cmd/auth.go:47,71,239-244`).
+**Auth without a browser:** `vulnesis auth login --noninteractive --store keyring` with `VULNETIX_API_KEY`/`VULNETIX_ORG_ID` in the environment (`cli/cmd/auth.go:47,71,239-244`).
 
 **belai already has**
 - `belai/internal/vulnetixcli/detect.go:59-64`: `Detect`
@@ -86,13 +86,13 @@ a `vulnetix version` probe). Nothing imports it yet. It is not the sensor.
 
 **Service:** `package-firewall/main.go:60-63,140`. `PORT=3000`, and `GET /health` returns `200 OK`. It is hosted at `packages.vulnetix.com`. Nothing on the host runs it.
 
-**Enable per ecosystem:** `vulnetix package-firewall <eco>` (`cli/cmd/package_firewall.go:56,1060`).
+**Enable per ecosystem:** `vulnesis package-firewall <eco>` (`cli/cmd/package_firewall.go:56,1060`).
 - The ecosystem list is in `cli/pkg/packagefirewall/ecosystem.go:28-53`.
 - npm writes `~/.npmrc` (`config.go:51,146-155`).
 - pip writes `~/.config/pip/pip.conf` (`:58,158-163`).
 - Go writes the netrc (`cli/pkg/auth/netrc.go:12-16`) and `GOPROXY`/`GOAUTH` in the shell rc (`package_firewall.go:33,64-73`).
 
-**Disable:** `vulnetix package-firewall uninstall [--all|--except|--purge|--remove-credentials] [--dry-run]` (`:634,1070-1075`).
+**Disable:** `vulnesis package-firewall uninstall [--all|--except|--purge|--remove-credentials] [--dry-run]` (`:634,1070-1075`).
 
 **Detect configured:** the proxy host appears in the per-ecosystem files (`cli/pkg/packagefirewall/detect.go:18-95`).
 - The "Package Firewall" section of `auth status` lists the configured ecosystems.
@@ -105,11 +105,11 @@ a `vulnetix version` probe). Nothing imports it yet. It is not the sensor.
 
 **Service:** `ai-firewall`. `GET /healthz` returns `{"status":"ok"}` and `GET /readyz` returns `ready`, or 503 (`ai-firewall/internal/api/server.go:150-151`, `handlers.go:42-53`). It is hosted at `guardrails.vulnetix.com`. Image: `ghcr.io/vulnesis/ai-firewall` (`.goreleaser.yml:73-95`).
 
-**Host wiring:** `vulnetix ai-firewall install|uninstall|status|get|policy|key|settings|snippet|baseline|inventory|apply|export|kiro` (`cli/cmd/ai_firewall.go:51-63`).
+**Host wiring:** `vulnesis ai-firewall install|uninstall|status|get|policy|key|settings|snippet|baseline|inventory|apply|export|kiro` (`cli/cmd/ai_firewall.go:51-63`).
 - It sets `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL` and `GROQ_BASE_URL` (`cli/pkg/aifirewall/provider.go:84-100`).
 - Clients it configures (`clients.go:46-187`): the shell rc, `.env`/`.envrc`, `~/.claude/settings.json`, codex, continue and aider.
 
-**Machine status:** `vulnetix ai-firewall status -o json [--strict]` returns `{gateway, providers, guardrails, clients[{id,name,scope,path,state,baseUrl,model}], checks, summary{errors,warnings}}` (`cli/cmd/ai_firewall.go:216-298`).
+**Machine status:** `vulnesis ai-firewall status -o json [--strict]` returns `{gateway, providers, guardrails, clients[{id,name,scope,path,state,baseUrl,model}], checks, summary{errors,warnings}}` (`cli/cmd/ai_firewall.go:216-298`).
 
 **belai today**
 - `belai/internal/vulnetixcli/aifirewall.go:27-45`: `ai-firewall get -o json`
@@ -118,25 +118,25 @@ a `vulnetix version` probe). Nothing imports it yet. It is not the sensor.
 
 ### 1.4 Runtime sensor
 
-**Install:** `cli/deploy/sensor/install.sh:43-60` puts the release asset `vulnetix-sensor-linux-{amd64,arm64}`, verified against `checksums.txt`, at `/usr/local/bin/vulnetix-sensor`.
+**Install:** `cli/deploy/sensor/install.sh:43-60` puts the release asset `vulnesis-sensor-linux-{amd64,arm64}`, verified against `checksums.txt`, at `/usr/local/bin/vulnesis-sensor`.
 
-**Enroll:** `sudo vulnetix-sensor enroll --from-cli-login | --api-key/--org-id | --mdm-key …` (`cli/deploy/sensor/README.md:242`). It writes (`README.md:248-258`; `internal/sensor/provision/provision.go:20`; `units.go:12-25,111-117,149-150`):
-- `/etc/vulnetix-sensor/credential` (mode 0600)
-- `/etc/vulnetix-sensor/config.json`, which the running sensor overrides with `/var/lib/vulnetix-sensor/config.json`
-- `vulnetix-sensor.service` (`Type=notify`, `WatchdogSec=30`)
-- `vulnetix-sensor-guard.{service,timer}`
+**Enroll:** `sudo vulnesis-sensor enroll --from-cli-login | --api-key/--org-id | --mdm-key …` (`cli/deploy/sensor/README.md:242`). It writes (`README.md:248-258`; `internal/sensor/provision/provision.go:20`; `units.go:12-25,111-117,149-150`):
+- `/etc/vulnesis-sensor/credential` (mode 0600)
+- `/etc/vulnesis-sensor/config.json`, which the running sensor overrides with `/var/lib/vulnesis-sensor/config.json`
+- `vulnesis-sensor.service` (`Type=notify`, `WatchdogSec=30`)
+- `vulnesis-sensor-guard.{service,timer}`
 - a polkit rule
 
 **Detect**
-- Version: `vulnetix-sensor --version` (`main.go:179,278-279`).
-- Status: `vulnetix-sensor status` prints text lines (enrolled, profile, protection, mode, config etag, service is-active/is-enabled) and exits 3 when not active (`provision_cmds.go:419-449`).
-- `/var/lib/vulnetix-sensor/health.json` holds `{version, at}` (`updatehealth.go:32,62-69`).
-- `/var/lib/vulnetix-sensor/update.json` holds the self-update state (`selfupdate.go:33-62`).
-- `systemctl is-active` / `is-enabled`, and `vulnetix-sensor selfcheck`.
+- Version: `vulnesis-sensor --version` (`main.go:179,278-279`).
+- Status: `vulnesis-sensor status` prints text lines (enrolled, profile, protection, mode, config etag, service is-active/is-enabled) and exits 3 when not active (`provision_cmds.go:419-449`).
+- `/var/lib/vulnesis-sensor/health.json` holds `{version, at}` (`updatehealth.go:32,62-69`).
+- `/var/lib/vulnesis-sensor/update.json` holds the self-update state (`selfupdate.go:33-62`).
+- `systemctl is-active` / `is-enabled`, and `vulnesis-sensor selfcheck`.
 
 **Upgrade:** the guard updates the sensor itself every 6 h and rolls back if needed. A profile can set `autoUpdate=false`.
 
-**Remove:** `vulnetix-sensor uninstall [--code]`.
+**Remove:** `vulnesis-sensor uninstall [--code]`.
 
 **Root needed** for enroll, uninstall and unit changes. belai does not run as root. See §5.4.
 
@@ -315,7 +315,7 @@ Repo: [acme/api ▾]   Global: [✓] agents.enabled   max workers [4]
 ┌ Detections ──────────────────────────────────────────────────────────┐
 │ build  cargo, npm      lint  clippy, eslint     test  cargo test      │
 │ Scans [✓] sca [✓] sast [✓] secrets [ ] iac [ ] containers  [✓] dep watch│
-│ Sweep [✓] include in vulnetix sweep                                   │
+│ Sweep [✓] include in vulnesis sweep                                   │
 │ Findings ↗ (Repos → acme/api)                                         │
 └──────────────────────────────────────────────────────────────────────┘
                                [EYE] Preview changes   [CHECK] Apply
@@ -493,7 +493,7 @@ message ProductStatus {
   repeated Check checks = 14;
   int64 probed_at_ms = 15;
   repeated string degraded = 16; // probe steps that failed
-  repeated string units = 17;    // "vulnetix-sensor.service: active/enabled"
+  repeated string units = 17;    // "vulnesis-sensor.service: active/enabled"
 }
 
 message Toggle {
@@ -533,7 +533,7 @@ message RepoDetections {
   repeated string lint = 2;      // lintdetect
   repeated string test = 3;      // testdetect
   repeated string languages = 4;
-  repeated string scans = 5;     // vulnetix subcommands enabled for this repo
+  repeated string scans = 5;     // vulnesis subcommands enabled for this repo
   bool dep_watch = 6;
   bool in_sweep = 7;
   int64 last_scan_ms = 8;
@@ -621,9 +621,9 @@ inventory from `HostAdvert` only and every action is hidden.
   - `recipes.go` holds the product recipes as fixed argv. Paths below are relative to `belai/`.
 - **`internal/products/`** (new) has one prober per product:
   - `cli.go` wraps `vulnetixcli.Probe`.
-  - `pkgfw.go` reads the files in the `cli/pkg/packagefirewall/detect.go` list until the CLI has JSON status (HM-2b), then calls `vulnetix package-firewall status -o json`.
-  - `aifw.go` runs `vulnetix ai-firewall status -o json`.
-  - `sensor.go` runs `vulnetix-sensor --version` and `vulnetix-sensor status` (exit 3 means inactive), reads `health.json` and `update.json`, and runs `systemctl is-active` and `is-enabled`. Each probe is capped at 10 s, and probe results are cached for 60 s.
+  - `pkgfw.go` reads the files in the `cli/pkg/packagefirewall/detect.go` list until the CLI has JSON status (HM-2b), then calls `vulnesis package-firewall status -o json`.
+  - `aifw.go` runs `vulnesis ai-firewall status -o json`.
+  - `sensor.go` runs `vulnesis-sensor --version` and `vulnesis-sensor status` (exit 3 means inactive), reads `health.json` and `update.json`, and runs `systemctl is-active` and `is-enabled`. Each probe is capped at 10 s, and probe results are cached for 60 s.
 - **Factorylink wiring:**
   - `factorylink/host.go` gets `Host.Report`.
   - `factorylink/rc.go` gets `RCHooks.HostAction` and routes `ServerFrame.host_action` the same way as `Dispatch` (`rc.go:65-77`).
@@ -666,21 +666,21 @@ validated enums, so no shell is involved. Every recipe has a dry run that return
 | Kind / product | Recipe |
 |---|---|
 | `product_install cli` | `brew install vulnetix/tap/vulnetix` or `scoop install vulnetix`, chosen by host (`vulnetixcli.PlanInstall`). Direct install: belai downloads the release asset and `checksums.txt` from the pinned GitHub release URL, verifies the sha256, and writes the binary to `~/.local/bin/vulnetix` (never `/usr/local` without root). `install.sh` is never piped to a shell. Provenance is the URL plus sha256. |
-| `product_upgrade cli` | `vulnetix update`; brew and scoop upgrade by install method |
-| `product_auth cli` | `vulnetix auth login --noninteractive --store keyring`, with `VULNETIX_API_KEY` and `VULNETIX_ORG_ID` from `HostAction.vault`, set in the child's environment only (never argv). The grant is dropped on exit. Fallback: `needs_browser` hand-off to `vulnetix auth login`. |
-| `product_uninstall cli` | `vulnetix auth logout` (optional), then the package manager's uninstall, or removal of the direct-installed binary |
-| `product_configure package_firewall` | `vulnetix package-firewall <eco>` for each `on`. `vulnetix package-firewall uninstall --except <on…>`. Optional `--purge` and `--remove-credentials`. The dry run uses the CLI's `--dry-run` plus a belai file diff. |
-| `product_configure ai_firewall` | `vulnetix ai-firewall install --client <id> --scope <user\|project>` and `uninstall --client <id>`. The exact client flags must be checked against `cli/cmd/ai_firewall.go` (open item O1). A project scope is allowed only for a trusted repo path. |
+| `product_upgrade cli` | `vulnesis update`; brew and scoop upgrade by install method |
+| `product_auth cli` | `vulnesis auth login --noninteractive --store keyring`, with `VULNETIX_API_KEY` and `VULNETIX_ORG_ID` from `HostAction.vault`, set in the child's environment only (never argv). The grant is dropped on exit. Fallback: `needs_browser` hand-off to `vulnesis auth login`. |
+| `product_uninstall cli` | `vulnesis auth logout` (optional), then the package manager's uninstall, or removal of the direct-installed binary |
+| `product_configure package_firewall` | `vulnesis package-firewall <eco>` for each `on`. `vulnesis package-firewall uninstall --except <on…>`. Optional `--purge` and `--remove-credentials`. The dry run uses the CLI's `--dry-run` plus a belai file diff. |
+| `product_configure ai_firewall` | `vulnesis ai-firewall install --client <id> --scope <user\|project>` and `uninstall --client <id>`. The exact client flags must be checked against `cli/cmd/ai_firewall.go` (open item O1). A project scope is allowed only for a trusted repo path. |
 | `product_install sensor` | Linux only. belai can do the download and verify step to a staging path. The root steps (`install`, `enroll`, unit enable) are a `needs_root` hand-off (§5.4). |
-| `product_upgrade sensor` | The sensor updates itself. The action only runs `vulnetix-sensor guard-check` (no root) and reports. If `autoUpdate=false`, it hands off (`needs_root`). |
-| `product_uninstall sensor` | `needs_root` hand-off: `sudo vulnetix-sensor uninstall`. A locked profile (the probe's `protection` check) refuses without the one-time code the console makes for that device. The host screen asks for it, and `code=XXXX-XXXX-XXXX` adds `--code` to the hand-off; the plan's params record only that a code was given. |
+| `product_upgrade sensor` | The sensor updates itself. The action only runs `vulnesis-sensor guard-check` (no root) and reports. If `autoUpdate=false`, it hands off (`needs_root`). |
+| `product_uninstall sensor` | `needs_root` hand-off: `sudo vulnesis-sensor uninstall`. A locked profile (the probe's `protection` check) refuses without the one-time code the console makes for that device. The host screen asks for it, and `code=XXXX-XXXX-XXXX` adds `--code` to the hand-off; the plan's params record only that a code was given. |
 | `product_probe <p>` | read: rerun the prober and Report |
 
 ### 5.4 Root and browser hand-offs
 
 belai never runs `sudo`. When a step needs root, it returns
 `state=needs_human`, `handoff_reason=needs_root`, and the exact command. For
-example: `sudo vulnetix-sensor enroll --from-cli-login --profile <id>`, where
+example: `sudo vulnesis-sensor enroll --from-cli-login --profile <id>`, where
 the profile is a validated identifier.
 
 Keleustes shows the command with `COPY` and offers `CHECK Done`, which
@@ -858,7 +858,7 @@ CREATE TABLE host_plan_runs (id TEXT PRIMARY KEY, plan_id TEXT NOT NULL, plan_ve
 |---|---|---|---|---|
 | **HM-1** Inventory | proto `Host.Report`, `HostInventory` (minus products), `Capabilities.host_actions/manage_level`; belai `hostmgmt/inventory.go`, `--keleustes-manage` flag; kls-node `host.rs`; kls-store `host_inventory`; kls-core event | proto, belai, kls-node, kls-store, kls-core | none | WP-B (load), WP-E (library inventory) |
 | **HM-2** Product probes | `internal/products/*` for the 4 products; `ProductStatus` | belai | HM-1 | none |
-| **HM-2b** CLI JSON status | `vulnetix package-firewall status -o json`, `vulnetix-sensor status -o json`, `vulnetix auth status -o json`; fix the brew test string "Vulnesis CLI" vs code "Vulnetix CLI" (`homebrew-tap/Formula/vulnetix.rb:35`) | cli, homebrew-tap | none | none |
+| **HM-2b** CLI JSON status | `vulnesis package-firewall status -o json`, `vulnesis-sensor status -o json`, `vulnesis auth status -o json`; fix the brew test string "Vulnesis CLI" vs code "Vulnetix CLI" (`homebrew-tap/Formula/vulnetix.rb:35`) | cli, homebrew-tap | none | none |
 | **HM-3** Host view (read) | routing, frame, Overview, Products, Repos (read only), Config (read), Diagnostics (read); deep links and tests | kls-ui, kls-app | HM-1 (build against fake) | HM-2 |
 | **HM-4** Action pipeline | `HostAction` frame, `Host.Progress`, store tables, kls-core policy (kill switch, A2A, gate, classes), audit kinds, confirm/preview, outbox and replay; belai queue, de-duplication and refusals; read kinds `inventory_refresh`, `product_probe`, `preflight` | all | HM-1 | none |
 | **HM-5** Config and trust | `config.RemoteKeys`, `config_get/set` with `if_match`, tighten-only rules, `project_prefs_set`, `repo_trust/untrust`; UI Config tab edits | belai, kls-core, kls-ui | HM-4 | **WP-K** (share `rc/prefs.go`; whichever lands second reuses it) |
@@ -964,7 +964,7 @@ This extends `justfile:31-38`. It runs `belai/e2e/keleustes_test.go`-style tests
 
 ## 9. Open items
 
-- **O1:** Check the exact `vulnetix ai-firewall install/uninstall` client and scope flags, and `package-firewall --dry-run` coverage per ecosystem, in `cli/cmd/ai_firewall.go` and `package_firewall.go`.
+- **O1:** Check the exact `vulnesis ai-firewall install/uninstall` client and scope flags, and `package-firewall --dry-run` coverage per ecosystem, in `cli/cmd/ai_firewall.go` and `package_firewall.go`.
 - **O2:** Sensor root steps. Decide whether hand-off only is enough, or whether a documented exact-command sudoers rule is wanted.
 - **O3:** Reads while the factory is stopped. The default is allowed and audited. A single flag can block them.
 - **O4:** Package-firewall and AI-firewall entitlement (`/billing/addons`). Keleustes holds no Vulnetix session, so it shows the host CLI's answer. Decide whether that counts as a status the host may report.
@@ -979,7 +979,7 @@ Code read in both repos on 2026-11-22. Paths are relative to the keleustes repo 
 |---|---|---|---|---|
 | HM-1 Inventory | P0 | done | proto/keleustes/node/v1/host.proto:42; belai/internal/hostmgmt/inventory.go:44; crates/kls-node/src/host.rs:39; crates/kls-core/src/hosts.rs:1229 | — |
 | HM-2 Product probes | P0 | done | belai/internal/products/products.go:156; belai/internal/products/sensor.go:53; belai/internal/products/pkgfw.go:14 | — |
-| HM-2b CLI JSON status | P2 | partial | cli/cmd/package_firewall_status.go:54; cli/cmd/auth_status_json.go:10; cli/cmd/vulnetix-sensor/provision_cmds.go:444 | brand string fix (O5) |
+| HM-2b CLI JSON status | P2 | partial | cli/cmd/package_firewall_status.go:54; cli/cmd/auth_status_json.go:10; cli/cmd/vulnesis-sensor/provision_cmds.go:444 | brand string fix (O5) |
 | HM-3 Host view (read) | P0 | done | crates/kls-ui/src/screens/host.rs:29,185; crates/kls-ui/src/fleet.rs:79 | — |
 | HM-4 Action pipeline | P0 | done | crates/kls-core/src/hosts.rs:858,1080,1170; crates/kls-node/src/host.rs:115; belai/internal/hostmgmt/queue.go:23 | — |
 | HM-5 Config and trust | P1 | done | belai/internal/config/remotekeys.go:84; belai/internal/hostmgmt/configkinds.go:122,176; crates/kls-ui/src/screens/host.rs:2402,2423,1488; crates/kls-ui/src/screens/host.rs:4120 (test) | — (project scope view + project_prefs_set edits; Trust dir for a typed path) |
