@@ -442,8 +442,8 @@ jobs:
             "${pre[@]}" \
             --checksums checksums.txt \
             --exclude checksums.txt \
-            --channel "name=Homebrew: brew install vulnetix/tap/keleustes,url=https://github.com/Vulnesis/homebrew-tap" \
-            --channel "name=Scoop: scoop bucket add vulnetix https://github.com/Vulnesis/scoop-bucket && scoop install keleustes,url=https://github.com/Vulnesis/scoop-bucket" \
+            --channel "name=Homebrew: brew install vulnesis/tap/keleustes,url=https://github.com/Vulnesis/homebrew-tap" \
+            --channel "name=Scoop: scoop bucket add vulnesis https://github.com/Vulnesis/scoop-bucket && scoop install keleustes,url=https://github.com/Vulnesis/scoop-bucket" \
             --channel "name=Nix: nix profile install github:${REPO}/${VERSION},url=https://github.com/${REPO}/blob/${VERSION}/flake.nix" \
             --channel "name=Install script: curl -fsSL https://raw.githubusercontent.com/${REPO}/main/install.sh | sh,url=https://raw.githubusercontent.com/${REPO}/main/install.sh" \
             --visibility public
