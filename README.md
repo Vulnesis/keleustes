@@ -10,8 +10,8 @@ rower.
 | Method | Platforms | Command |
 |---|---|---|
 | Shell installer | Linux, macOS | `curl -fsSL https://raw.githubusercontent.com/Vulnesis/keleustes/main/install.sh \| sh` |
-| Homebrew | macOS, Linux | `brew install vulnetix/tap/keleustes` |
-| Scoop | Windows | `scoop bucket add vulnetix https://github.com/Vulnesis/scoop-bucket; scoop install keleustes` |
+| Homebrew | macOS, Linux | `brew install vulnesis/tap/keleustes` |
+| Scoop | Windows | `scoop bucket add vulnesis https://github.com/Vulnesis/scoop-bucket; scoop install keleustes` |
 | Nix | Linux, macOS | `nix profile install github:Vulnesis/keleustes` |
 | NixOS | Linux | `services.keleustes.enable = true;` (headless; see the docs) |
 | Binary download | All | [GitHub Releases](https://github.com/Vulnesis/keleustes/releases/latest) |
