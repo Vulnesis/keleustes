@@ -431,8 +431,15 @@ jobs:
           set -euo pipefail
           VERSION="${{ needs.release.outputs.version }}"
           REPO="${{ github.repository }}"
+          # The same rule as the GitHub release: a version with a hyphen is a
+          # pre-release. TEA accepts the flag only at creation (a final release
+          # cannot later become a pre-release), so it has to be right here;
+          # v0.1.0-rc.3 to rc.5 went out as final releases without it.
+          pre=()
+          case "$VERSION" in *-*) pre=(--pre-release) ;; esac
           vulnetix tea release keleustes.cdx.json provenance/provenance.sigstore.json \
             --version "$VERSION" \
+            "${pre[@]}" \
             --checksums checksums.txt \
             --exclude checksums.txt \
             --channel "name=Homebrew: brew install vulnetix/tap/keleustes,url=https://github.com/Vulnesis/homebrew-tap" \
