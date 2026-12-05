@@ -2,8 +2,9 @@ name: Verify install
 
 # Installs a published release the way users do and checks the binary runs:
 # Homebrew and install.sh on macOS (Apple silicon and Intel), Scoop on
-# Windows, install.sh on Linux (self-hosted, in ubuntu:22.04, the oldest
-# supported glibc). Run it after a release once the tap and bucket have
+# Windows, install.sh on Linux x64 (self-hosted, in ubuntu:22.04, the oldest
+# supported glibc) and Linux arm64 (GitHub's ubuntu-22.04-arm: the
+# self-hosted pool is x64 only). Run it after a release once the tap and bucket have
 # followed it (they poll every 30 minutes):
 #   gh workflow run verify-install.yml -f version=v0.1.0-rc.6
 # With no version it expects the newest release, pre-releases included.
@@ -93,6 +94,25 @@ jobs:
           $out = (& keleustes --version 2>&1 | Out-String).Trim()
           Write-Output $out
           if (-not $out.Contains($env:WANT)) { Write-Error "scoop installed '$out', want $env:WANT" }
+
+  linux-arm64:
+    needs: expect
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 20
+    env:
+      WANT: ${{ needs.expect.outputs.version }}
+    steps:
+      - name: install.sh
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+            libgtk-3-0 libayatana-appindicator3-1
+          dir="$RUNNER_TEMP/kls"
+          curl -fsSL "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/install.sh" | sh -s -- --install-dir "$dir"
+          file "$dir/keleustes"
+          out=$("$dir/keleustes" --version); echo "$out"
+          case "$out" in *"$WANT"*) ;; *) echo "::error::install.sh installed '$out', want $WANT"; exit 1 ;; esac
 
   linux:
     needs: expect
