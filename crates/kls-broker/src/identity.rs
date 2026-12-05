@@ -233,8 +233,31 @@ pub fn hostname() -> String {
 
 /// Redeems `token`: a fresh key, a CSR, `Node.Join` over the pinned
 /// channel, then the identity written under `dir`.
-pub async fn join(dir: &Path, token: &str, caps: pb::BrokerCaps) -> Result<Node> {
+/// Refuses to join over an identity another Keleustes issued: two installs
+/// sharing one data directory would otherwise take each other's place, and
+/// the first enrollment would stop working without a word. Rejoining the same
+/// Keleustes (a reinstall) needs no flag.
+pub fn check_rejoin(dir: &Path, p: &Payload, replace: bool) -> Result<()> {
+    let f = Files::new(dir);
+    if replace || !f.joined() {
+        return Ok(());
+    }
+    let old: Node = serde_json::from_slice(&std::fs::read(&f.node)?)?;
+    if old.server_id == p.sid {
+        return Ok(());
+    }
+    bail!(
+        "this broker is already joined to {} as {}; joining {} would end that enrollment. \
+         Use another --data directory, or pass --replace to move it",
+        old.server_name,
+        old.node_id,
+        p.sn
+    )
+}
+
+pub async fn join(dir: &Path, token: &str, caps: pb::BrokerCaps, replace: bool) -> Result<Node> {
     let p = Payload::decode(token)?;
+    check_rejoin(dir, &p, replace)?;
     if p.e > 0 && p.e < crate::nonce::now_ms() {
         bail!("the join token has expired; mint a new one in Keleustes");
     }
@@ -381,5 +404,42 @@ mod tests {
             0o600
         );
         assert_eq!(std::fs::read(&p).unwrap(), b"k2");
+    }
+
+    /// A second install sharing a data directory must not silently take the
+    /// first one's place; the same Keleustes rejoining (a reinstall) may.
+    #[test]
+    fn a_join_over_another_servers_identity_is_refused_without_replace() {
+        let d = tempfile::tempdir().unwrap();
+        let tok = |sid: &str| Payload {
+            v: 1,
+            sid: sid.into(),
+            sn: format!("{sid}-name"),
+            a: vec!["127.0.0.1:1".into()],
+            pin: String::new(),
+            t: "t".into(),
+            s: String::new(),
+            e: 0,
+        };
+        assert!(check_rejoin(d.path(), &tok("a"), false).is_ok());
+        let f = Files::new(d.path());
+        let node = Node {
+            node_id: "n1".into(),
+            server_id: "a".into(),
+            server_name: "desk".into(),
+            addrs: vec![],
+            tls_server_name: "keleustes.node".into(),
+        };
+        write_private(&f.node, &serde_json::to_vec(&node).unwrap()).unwrap();
+        for p in [&f.cert, &f.key, &f.ca] {
+            write_private(p, b"x").unwrap();
+        }
+        assert!(check_rejoin(d.path(), &tok("a"), false).is_ok());
+        let e = check_rejoin(d.path(), &tok("b"), false)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("already joined to desk as n1"), "{e}");
+        assert!(e.contains("--replace"), "{e}");
+        assert!(check_rejoin(d.path(), &tok("b"), true).is_ok());
     }
 }

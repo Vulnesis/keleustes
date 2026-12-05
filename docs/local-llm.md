@@ -110,7 +110,14 @@ Two shortcuts skip the copying:
 The service is a systemd user unit (`~/.config/systemd/user/kls-broker.service`)
 on Linux, which stops at logout unless `loginctl enable-linger` is set, and a
 launchd agent (`~/Library/LaunchAgents/is.vulnes.kls-broker.plist`) on macOS. No
-step needs root.
+step needs root. A Homebrew install's unit names `opt/keleustes/bin/kls-broker`,
+which survives `brew upgrade`, and installing the service again restarts it.
+
+One data directory holds one enrollment. `kls-broker join` refuses a token from
+a different Keleustes when the directory is already joined, because the first
+enrollment would otherwise stop working. Rejoining the same Keleustes needs no
+flag; use another `--data` directory for a second broker on one machine, or
+`--replace` to move this one.
 
 The Add broker panel follows the steps (token issued, joined, linked, GPU
 found, ready) from the broker's own reports. Each broker card shows the link
