@@ -384,7 +384,15 @@ impl Screen {
                 .collect();
             Ok(ListData {
                 sessions: Arc::new(sessions),
-                nodes: Arc::new(core.store().nodes().await?),
+                // Brokers serve models; they never run sessions.
+                nodes: Arc::new(
+                    core.store()
+                        .nodes()
+                        .await?
+                        .into_iter()
+                        .filter(|n| n.kind == "node")
+                        .collect(),
+                ),
                 online: Arc::new(online),
                 crews: Arc::new(crews),
             })

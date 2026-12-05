@@ -430,6 +430,7 @@ fn host_info(h: &pb::HostAdvert) -> HostInfo {
         belai_version: h.belai_version.clone(),
         host_id: h.host_id.clone(),
         capabilities: Capabilities {
+            broker: caps.broker.is_some(),
             gh_authenticated: caps.gh_authenticated,
             terminal: caps.terminal,
             remote_control: caps.remote_control,

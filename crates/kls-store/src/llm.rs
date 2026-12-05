@@ -718,6 +718,16 @@ impl Store {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_broker_takes_no_dispatch() {
+        let mut c = crate::Capabilities::default();
+        assert!(c.takes_dispatch("session"), "an older host takes sessions");
+        c.broker = true;
+        for k in ["session", "worker", "crew", "library_install"] {
+            assert!(!c.takes_dispatch(k), "{k}");
+        }
+    }
+
     async fn stores() -> Vec<(Store, Option<tempfile::TempDir>)> {
         let dir = tempfile::tempdir().unwrap();
         let mut out = vec![(
@@ -966,7 +976,13 @@ mod tests {
                     .len(),
                 1
             );
-            assert_eq!(s.insert_llm_usage(std::slice::from_ref(&u)).await.unwrap().len(), 0);
+            assert_eq!(
+                s.insert_llm_usage(std::slice::from_ref(&u))
+                    .await
+                    .unwrap()
+                    .len(),
+                0
+            );
             assert_eq!(s.llm_usage_since("", 0, 10).await.unwrap().len(), 1);
             s.put_broker_status("n1", 5, "{}").await.unwrap();
             s.put_broker_caps("n1", r#"{"sandbox":true}"#)

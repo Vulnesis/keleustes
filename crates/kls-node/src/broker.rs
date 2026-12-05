@@ -345,9 +345,10 @@ pub struct LlmSvc {
 
 type ChunkStream = Pin<Box<dyn Stream<Item = Result<pb::LlmChunk, Status>> + Send + 'static>>;
 
-/// Request headers a belai host may pass through.
-const PASS: [&str; 6] = [
-    "authorization",
+/// Request headers a belai host may pass through. Never `authorization`:
+/// the node certificate is the host's credential, and Keleustes adds the
+/// provider's key from the vault.
+const PASS: [&str; 5] = [
     "content-type",
     "accept",
     "traceparent",
@@ -392,16 +393,21 @@ impl Llm for LlmSvc {
         {
             return Err(Status::failed_precondition(e.to_string()));
         }
-        let headers = r
+        let key = kls_core::llm::providers::client_key(&core, &p.id, "llm_relay")
+            .await
+            .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        let mut headers: std::collections::HashMap<String, String> = r
             .headers
             .into_iter()
             .filter(|(k, _)| PASS.contains(&k.to_ascii_lowercase().as_str()))
             .map(|(k, v)| (k.to_ascii_lowercase(), v))
             .collect();
+        headers.insert("authorization".into(), format!("Bearer {key}"));
+        let req_id = uuid::Uuid::now_v7().to_string();
         let mut rx = relay_request(
             &p.node_id,
             pb::RelayDown {
-                req_id: String::new(),
+                req_id: req_id.clone(),
                 provider_id: p.id.clone(),
                 method: r.method.clone(),
                 path: r.path.clone(),
@@ -443,7 +449,7 @@ impl Llm for LlmSvc {
                 if tx.send(Ok(chunk)).await.is_err() {
                     // The host went away: tell the broker.
                     if !end {
-                        relay_cancel(&broker, "").await;
+                        relay_cancel(&broker, &req_id).await;
                     }
                     break;
                 }

@@ -34,20 +34,7 @@ pub async fn chat(core: &Core, id: &str, c: &Chat) -> Result<String> {
         bail!("provider {id} is off");
     }
     crate::control::check(core, "llm", id, c.purpose).await?;
-    let grant = crate::vault::grant_for_node(
-        core,
-        &[super::providers::vault_provider(id)],
-        60_000,
-        c.purpose,
-        None,
-    )
-    .await?
-    .ok_or_else(|| anyhow!("no client key for {id} in the vault"))?;
-    let key = grant
-        .secrets
-        .first()
-        .map(|s| s.value.expose().to_string())
-        .ok_or_else(|| anyhow!("no client key for {id}"))?;
+    let key = super::providers::client_key(core, id, c.purpose).await?;
     let body = json!({
         "model": p.served_model_name,
         "messages": [

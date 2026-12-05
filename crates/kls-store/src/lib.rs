@@ -145,6 +145,9 @@ pub struct Capabilities {
     /// The host's library inventory (HostAdvert.inventory): hashes only.
     #[serde(default)]
     pub inventory: Vec<InventoryRef>,
+    /// A local model broker (kls-broker): it takes no dispatch at all.
+    #[serde(default)]
+    pub broker: bool,
     /// Optional dispatch fields the host applies (Capabilities.dispatch_features:
     /// "resume", "fork", "answers", "gates", "adhoc", "plan_upload",
     /// "session_actions"). An older host lists none.
@@ -199,6 +202,9 @@ impl Capabilities {
 
     /// The dispatch kinds the host takes (an older host lists none).
     pub fn takes_dispatch(&self, kind: &str) -> bool {
+        if self.broker {
+            return false;
+        }
         if self.dispatch_kinds.is_empty() {
             matches!(kind, "session" | "worker" | "crew")
         } else {

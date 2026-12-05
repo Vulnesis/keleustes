@@ -334,14 +334,24 @@ pub async fn publish(core: &Core, p: &LlmProvider) -> Result<usize> {
     let live = gw.online().await;
     let mut asked = 0;
     for n in core.store().nodes().await? {
-        if n.kind != "node" || n.revoked_at.is_some() || !live.contains(&n.id) || !n.host.capabilities.takes_dispatch("library_install") {
+        if n.kind != "node"
+            || n.revoked_at.is_some()
+            || !live.contains(&n.id)
+            || !n.host.capabilities.takes_dispatch("library_install")
+        {
             continue;
         }
         let r = crate::hosts::library_dispatch_with(
             core,
             &n.id,
             "library_install",
-            vec![crate::gateway::LibraryRef { kind: "provider".into(), id: item.clone(), name: name.clone(), version, sha256: String::new() }],
+            vec![crate::gateway::LibraryRef {
+                kind: "provider".into(),
+                id: item.clone(),
+                name: name.clone(),
+                version,
+                sha256: String::new(),
+            }],
             false,
             true,
             origin(),
@@ -355,11 +365,30 @@ pub async fn publish(core: &Core, p: &LlmProvider) -> Result<usize> {
     Ok(asked)
 }
 
+/// The provider's client key, read from the vault for one call.
+pub async fn client_key(core: &Core, id: &str, purpose: &str) -> Result<String> {
+    let grant = crate::vault::grant_for_node(core, &[vault_provider(id)], 60_000, purpose, None)
+        .await?
+        .ok_or_else(|| anyhow!("no client key for {id} in the vault"))?;
+    grant
+        .secrets
+        .first()
+        .map(|s| s.value.expose().to_string())
+        .ok_or_else(|| anyhow!("no client key for {id}"))
+}
+
 /// The vault provider a dispatch to `provider` needs in its grant, when it
 /// is a local provider that is on and offered to hosts.
 pub async fn grant_for_dispatch(core: &Core, provider: &str) -> Result<Option<String>> {
-    let Some(id) = provider.strip_prefix("local-") else { return Ok(None) };
-    Ok(core.store().llm_provider(id).await?.filter(|p| p.enabled && p.dispatch_enabled).map(|p| vault_provider(&p.id)))
+    let Some(id) = provider.strip_prefix("local-") else {
+        return Ok(None);
+    };
+    Ok(core
+        .store()
+        .llm_provider(id)
+        .await?
+        .filter(|p| p.enabled && p.dispatch_enabled)
+        .map(|p| vault_provider(&p.id)))
 }
 
 /// Replaces the client key: a new value in the vault, its hash on the
@@ -534,8 +563,14 @@ mod tests {
         let doc = dispatch_doc(&core, &get(&core, "gemma").await.unwrap())
             .await
             .unwrap();
-        assert_eq!(doc["providers"]["local-gemma"]["base_url"], "keleustes-relay://gemma");
-        assert_eq!(doc["providers"]["local-gemma"]["api_key_env"], "KLS_LOCAL_GEMMA_KEY");
+        assert_eq!(
+            doc["providers"]["local-gemma"]["base_url"],
+            "keleustes-relay://gemma"
+        );
+        assert_eq!(
+            doc["providers"]["local-gemma"]["api_key_env"],
+            "KLS_LOCAL_GEMMA_KEY"
+        );
         assert!(!doc.to_string().contains(&key));
         assert!(delete(&core, "gemma").await.unwrap());
     }
