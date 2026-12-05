@@ -94,10 +94,35 @@ Wayland, OpenGL and libayatana-appindicator at run time. `keleustes
 | Arch | `sudo pacman -S gtk3 libayatana-appindicator` |
 | openSUSE | `sudo zypper install gtk3 libayatana-appindicator3-1` |
 
-Without appindicator the window runs without a tray icon. For the
-application menu entry and `keleustes://` links, install
-`packaging/keleustes.desktop` and the icon (`just install-desktop` from a
-checkout does both); the Nix package installs them.
+Without appindicator the window runs without a tray icon.
+
+## Application menu entry (Linux)
+
+The deb, rpm, pacman and Nix packages install `keleustes.desktop` and the
+icons themselves. Homebrew, `install.sh` and `cargo install` ship only the
+binary, so Keleustes adds the entry for you: `install.sh` runs
+`keleustes install-desktop`, and the window runs it every time it opens.
+After a Homebrew install, run it once so the entry is there before the first
+launch:
+
+```sh
+keleustes install-desktop
+```
+
+It writes `~/.local/share/applications/keleustes.desktop` (and the icons
+under `~/.local/share/icons/hicolor`), registers `keleustes://` links when no
+other app handles them, and names the binary by **absolute path**. The
+desktop session's PATH is set without your shell's rc files and usually
+lacks `/home/linuxbrew/.linuxbrew/bin`, `~/.cargo/bin` or a custom
+`--install-dir`, so an entry with a bare `Exec=keleustes` would launch
+nothing. For Homebrew it names `<prefix>/bin/keleustes`, which survives
+`brew upgrade`.
+
+An entry keleustes wrote (it has `X-Keleustes-Managed=true`) is kept up to
+date. One you wrote yourself is left alone unless it is the old packaged
+entry with a bare Exec or its Exec path no longer exists; `--force`
+replaces it anyway. Set `KELEUSTES_NO_MENU_ENTRY=1` to stop the window from
+writing it.
 
 ## Homebrew (macOS, Linux)
 
@@ -107,8 +132,10 @@ brew upgrade vulnetix/tap/keleustes
 ```
 
 A formula, not a cask, as for belai and the CLI: it installs the release
-binary to `bin/keleustes`, launched from a terminal or the tray. On Linux
-the formula's caveats list the GTK packages above.
+binary to `bin/keleustes`. On Linux the formula's caveats list the GTK
+packages above and `keleustes install-desktop` for the application menu
+entry (see above); Homebrew runs post-install steps with a throwaway HOME,
+so the formula cannot add it itself.
 
 ## Scoop (Windows)
 

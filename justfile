@@ -56,10 +56,7 @@ package-rpm:
 install-desktop:
     cargo build --release -p kls-app
     install -Dm755 target/release/keleustes ~/.local/bin/keleustes
-    install -Dm644 packaging/keleustes.desktop ~/.local/share/applications/keleustes.desktop
-    install -Dm644 packaging/icons/keleustes.svg ~/.local/share/icons/hicolor/scalable/apps/keleustes.svg
-    for s in 32 64 128 256 512; do install -Dm644 packaging/icons/keleustes-$s.png ~/.local/share/icons/hicolor/${s}x${s}/apps/keleustes.png; done
-    xdg-mime default keleustes.desktop x-scheme-handler/keleustes
+    ~/.local/bin/keleustes install-desktop
 
 # regenerate packaging/icons (PNG, ICO, SVG) from the brand mark (kls_ui::brand)
 icons:

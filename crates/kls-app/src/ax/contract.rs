@@ -258,6 +258,9 @@ fn data_doc(verb: &str) -> &'static str {
         "nodes list" => "{nodes: [{id, name, hostname, belaiVersion, state, lastSeenAt}]}",
         "contract" => "the contract (or one schema with --schema, the skill with --skill)",
         "analyze-usage" => "{findings: [finding], counts, appended}",
+        "install-desktop" => {
+            "{state: written|current|packaged|user-owned|skipped, entry, exec, message}"
+        }
         _ => "",
     }
 }
