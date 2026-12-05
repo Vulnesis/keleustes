@@ -1254,6 +1254,21 @@ message NativeBundleMeta {
   string schema_version = 6;
   // The source NativeSession.key.
   string key = 7;
+  // What the bundle carries, for the audit and the target's check: one entry
+  // per store file (its SHA-256 and size), and for sqlite dialects one entry
+  // named "rows" summing the exported rows. At most 64. The target refuses a
+  // bundle whose files do not match.
+  repeated NativeBundleFile files = 8;
+}
+
+// One part of a native bundle (NativeBundleMeta.files).
+message NativeBundleFile {
+  // The file's name in the bundle (no directories), or "rows".
+  string name = 1;
+  // Lowercase hex SHA-256.
+  string sha256 = 2;
+  // Bytes (0 for "rows").
+  int64 size = 3;
 }
 
 message TeleportReceipt {

@@ -119,7 +119,8 @@ Not built yet:
 ## Checks
 
 ```sh
-just check   # fmt, clippy -D warnings, tests (KLS_TEST_POSTGRES_URL adds Postgres)
+just check   # fmt, clippy -D warnings, tests (KLS_TEST_POSTGRES_URL adds Postgres;
+             # those tests share one database, so run them with -- --test-threads=1)
 just e2e     # belai joins a real headless Keleustes
 just package # deb / pacman / AppImage via cargo-packager
 ```

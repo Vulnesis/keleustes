@@ -590,9 +590,30 @@ async fn teleport_between_two_nodes_passes_the_narrowed_refusal() {
             dst_cwd: "/work/moved".into(),
             key: key('a'),
             schema_version: String::new(),
+            files: vec![pb::NativeBundleFile {
+                name: "0b7ea.jsonl".into(),
+                sha256: "ab".repeat(32),
+                size: 1234,
+            }],
         }),
         ..Default::default()
     };
+    // A file list that does not fit (a path for a name) refuses the upload.
+    let mut pathy = header.clone();
+    pathy.native.as_mut().unwrap().files[0].name = "../../.bashrc".into();
+    let e = a
+        .teleport()
+        .upload(tokio_stream::iter(upload_parts(
+            &got.teleport_id,
+            pathy,
+            &body,
+        )))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), tonic::Code::InvalidArgument);
+    assert!(e.message().contains("not a plain name"), "{}", e.message());
+    let got = core.adopt_native(&req).await.unwrap();
+    let _ = next_job(&mut adown).await;
     // The bundle must be the session the owner asked for.
     let mut other = header.clone();
     other.native.as_mut().unwrap().key = key('d');
@@ -652,7 +673,17 @@ async fn teleport_between_two_nodes_passes_the_narrowed_refusal() {
         (meta.key.as_str(), meta.dst_cwd.as_str()),
         (key('a').as_str(), "/work/moved")
     );
+    // The header's file list reaches the target (which checks the bundle
+    // against it) and the audit, file by file.
+    assert_eq!(
+        meta.files
+            .iter()
+            .map(|f| (f.name.as_str(), f.sha256.clone(), f.size))
+            .collect::<Vec<_>>(),
+        vec![("0b7ea.jsonl", "ab".repeat(32), 1234)]
+    );
     assert!(ledger_has(&core, "native.teleport of a claude-code session").await);
+    assert!(ledger_has(&core, &format!("\"sha256\":\"{}\"", "ab".repeat(32))).await);
     let ad = core
         .store()
         .native_adoption(&got.adoption_id)
@@ -789,4 +820,102 @@ async fn non_teleportable_old_nodes_bad_targets_and_the_kill_switch_are_refused(
     let refused = core.store().native_adoptions(&a.id, 50).await.unwrap();
     assert!(refused.iter().all(|r| r.outcome.starts_with("refused")));
     assert!(refused.len() >= 5);
+}
+
+#[tokio::test]
+async fn an_uncertain_teleport_needs_and_carries_the_owners_confirmation() {
+    let h = start().await;
+    let a = join(&h, "a", true).await;
+    let b = join(&h, "b", true).await;
+    let (atx, mut adown) = a.link().await;
+    let (_btx, mut bdown) = b.link().await;
+    let core = h.core().clone();
+    report(
+        &core,
+        &atx,
+        &a.id,
+        frame(true, vec![native('a', "uncertain")], vec![]),
+        1,
+    )
+    .await;
+    let mut req = adopt(&a.id, 'a', "teleport");
+    req.target_node = b.id.clone();
+    req.target_cwd = "/work/moved".into();
+    let e = core.adopt_native(&req).await.unwrap_err();
+    assert_eq!(e.to_string(), UNCERTAIN_REFUSAL);
+
+    // Confirmed: the source's job carries the confirmation, so belai
+    // exports a session it would otherwise refuse as possibly running.
+    req.confirm_uncertain = true;
+    let got = core.adopt_native(&req).await.unwrap();
+    let job = next_job(&mut adown).await;
+    let payload: serde_json::Value = serde_json::from_str(&job.payload_json).unwrap();
+    assert_eq!(payload["nativeConfirm"], "uncertain");
+    let body = b"uncertain bundle".to_vec();
+    let header = pb::TeleportHeader {
+        from_node: a.id.clone(),
+        to_node: b.id.clone(),
+        size: body.len() as i64,
+        sha256: sha(&body),
+        native: Some(pb::NativeBundleMeta {
+            harness: "claude-code".into(),
+            format: "jsonl-claude".into(),
+            native_id: "0b7ea".into(),
+            src_cwd: "/work/api".into(),
+            dst_cwd: "/work/moved".into(),
+            key: key('a'),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    a.teleport()
+        .upload(tokio_stream::iter(upload_parts(
+            &got.teleport_id,
+            header.clone(),
+            &body,
+        )))
+        .await
+        .unwrap();
+    let d = next_dispatch(&mut bdown).await;
+    assert_eq!(d.native_adopt, "teleport_in");
+    assert!(ledger_has(&core, "\"confirmedUncertain\":true").await);
+
+    // Unconfirmed: asked while idle, the session turned uncertain before the
+    // upload, so the upload is refused rather than moved as two writers.
+    report(
+        &core,
+        &atx,
+        &a.id,
+        frame(true, vec![native('a', "idle")], vec![]),
+        1,
+    )
+    .await;
+    req.confirm_uncertain = false;
+    let got = core.adopt_native(&req).await.unwrap();
+    let job = next_job(&mut adown).await;
+    let payload: serde_json::Value = serde_json::from_str(&job.payload_json).unwrap();
+    assert!(payload.get("nativeConfirm").is_none());
+    report(
+        &core,
+        &atx,
+        &a.id,
+        frame(true, vec![native('a', "uncertain")], vec![]),
+        1,
+    )
+    .await;
+    let e = a
+        .teleport()
+        .upload(tokio_stream::iter(upload_parts(
+            &got.teleport_id,
+            header,
+            &body,
+        )))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), tonic::Code::InvalidArgument);
+    assert!(
+        e.message().contains("may still be running"),
+        "{}",
+        e.message()
+    );
 }
