@@ -823,11 +823,16 @@ impl Core {
             let core = self.clone();
             let t2 = t.clone();
             let (native_key, dst_cwd) = (meta.key.clone(), meta.dst_cwd.clone());
+            let confirm = meta.confirm_uncertain;
             tokio::spawn(async move {
                 // belai's native form: nativeKey in place of sessionId.
-                let payload = json!({ "task": "teleport_upload", "teleportId": t2.id,
-                                      "nativeKey": native_key, "dstCwd": dst_cwd,
-                                      "toNode": t2.to_node });
+                let mut payload = json!({ "task": "teleport_upload", "teleportId": t2.id,
+                                          "nativeKey": native_key, "dstCwd": dst_cwd,
+                                          "toNode": t2.to_node });
+                if confirm {
+                    // The owner's confirmation that an uncertain session ended.
+                    payload["nativeConfirm"] = json!("uncertain");
+                }
                 let r = g
                     .job(
                         Some(&t2.from_node),
@@ -893,6 +898,9 @@ impl Core {
             {
                 None => Some("the node no longer reports that native session".into()),
                 Some(r) if r.live == "live" => Some(crate::native::LIVE_REFUSAL.into()),
+                Some(r) if r.live != "idle" && !meta.confirm_uncertain => {
+                    Some(crate::native::UNCERTAIN_REFUSAL.into())
+                }
                 Some(r) if !r.teleportable => Some(if r.refusal.is_empty() {
                     "this harness's sessions cannot be teleported".into()
                 } else {

@@ -183,8 +183,13 @@ fn versions_follow_the_retired_line_rule() {
 fn verdicts_never_replace_an_installed_binary() {
     assert_eq!(verdict(Tool::Belai, &Found::default()), Verdict::Missing);
     assert_eq!(
-        verdict(Tool::Belai, &found("/b", "0.0.1")),
+        verdict(Tool::Belai, &found("/b", "0.1.0")),
         Verdict::Current
+    );
+    assert_eq!(
+        verdict(Tool::Belai, &found("/b", "0.0.1")),
+        Verdict::Stale,
+        "below MIN_BELAI"
     );
     assert_eq!(
         verdict(Tool::Belai, &found("/b", "0.175.2")),
@@ -538,7 +543,7 @@ fn paired(fake: Fake, rc_live: bool) -> Fake {
     fake.with(|st| {
         for (b, p) in [("belai", "/u/bin/belai"), ("vulnesis", "/u/bin/vulnesis")] {
             st.which.insert(b.into(), p.into());
-            st.versions.insert(p.into(), "v0.0.1".into());
+            st.versions.insert(p.into(), "v0.1.0".into());
         }
         st.files.insert(dir.join("active"), SERVER.into());
         st.files.insert(

@@ -288,6 +288,25 @@ impl Teleport for Svc {
                     .await
                     .map_err(internal)?;
             }
+            if let Some(n) = native.as_ref() {
+                let files = n
+                    .files
+                    .iter()
+                    .map(|f| kls_core::native::NativeFileRef {
+                        name: f.name.clone(),
+                        sha256: f.sha256.clone(),
+                        size: f.size,
+                    })
+                    .collect();
+                if let Some(why) = core
+                    .teleport_native_files(&first.teleport_id, files)
+                    .await
+                    .map_err(internal)?
+                {
+                    let _ = core.teleport_fail(&first.teleport_id, &why).await;
+                    return Err(Status::invalid_argument(why));
+                }
+            }
         } else if let Some(s) = session.as_ref().filter(|s| s.kind == "harness") {
             let e = core
                 .teleport_refuse_harness(&s.id, &node, &h.to_node, &format!("node:{node}"))
@@ -412,6 +431,15 @@ impl Teleport for Svc {
                 dst_cwd: m.dst_cwd,
                 schema_version: m.schema_version,
                 key: m.key,
+                files: m
+                    .files
+                    .into_iter()
+                    .map(|f| pb::NativeBundleFile {
+                        name: f.name,
+                        sha256: f.sha256,
+                        size: f.size,
+                    })
+                    .collect(),
             });
         let first = t.status == "ready";
         let (tx, rx) = mpsc::channel(4);

@@ -149,6 +149,61 @@ pub struct TeleportNative {
     /// sqlite dialects: the store's schema version the source exported
     /// (from its upload header); the target refuses a mismatch.
     pub schema_version: String,
+    /// The owner confirmed that an "uncertain" session has ended: the
+    /// teleport job carries `nativeConfirm: "uncertain"`, so the source
+    /// exports it, and the upload is taken while the row is still uncertain.
+    pub confirm_uncertain: bool,
+    /// What the upload header says the bundle carries (one entry per store
+    /// file, or "rows" for a sqlite dialect), for the `native.teleport` audit.
+    /// The target checks the bundle against the same list before importing.
+    pub files: Vec<NativeFileRef>,
+}
+
+/// One part of a native bundle as its upload header names it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct NativeFileRef {
+    pub name: String,
+    pub sha256: String,
+    pub size: i64,
+}
+
+/// The most parts a native bundle's header may name.
+pub const MAX_NATIVE_FILES: usize = 64;
+
+/// Checks an upload header's file list: at most [`MAX_NATIVE_FILES`], each a
+/// plain name (no directories, at most 120 bytes), a lowercase hex SHA-256
+/// and a size that is not negative. Returns the reason when it does not fit.
+pub fn check_native_files(files: &[NativeFileRef]) -> Option<String> {
+    if files.len() > MAX_NATIVE_FILES {
+        return Some(format!(
+            "the bundle names {} files (at most {MAX_NATIVE_FILES})",
+            files.len()
+        ));
+    }
+    for f in files {
+        let name_ok = !f.name.is_empty()
+            && f.name.len() <= 120
+            && f.name != "."
+            && f.name != ".."
+            && f.name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+        if !name_ok {
+            return Some("the bundle names a file that is not a plain name".into());
+        }
+        if !(f.sha256.len() == 64
+            && f.sha256
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        {
+            return Some(format!("the bundle's {} has no SHA-256", f.name));
+        }
+        if f.size < 0 {
+            return Some(format!("the bundle's {} has a negative size", f.name));
+        }
+    }
+    None
 }
 
 /// A native session that is (or may be) running: two writers would
@@ -535,6 +590,8 @@ impl Core {
                     dst_cwd: dir.clone(),
                     actor: req.actor.clone(),
                     schema_version: String::new(),
+                    confirm_uncertain: uncertain && req.confirm_uncertain,
+                    files: Vec::new(),
                 };
                 let t = match self
                     .teleport_request_native(&req.node_id, &req.target_node, &row, &meta)
@@ -639,6 +696,25 @@ impl Core {
         Ok(())
     }
 
+    /// Records the file list of a native upload's header (checked with
+    /// [`check_native_files`]; a list that does not fit refuses the upload).
+    pub async fn teleport_native_files(
+        &self,
+        teleport_id: &str,
+        files: Vec<NativeFileRef>,
+    ) -> Result<Option<String>> {
+        if let Some(why) = check_native_files(&files) {
+            return Ok(Some(why));
+        }
+        if let Some(mut m) = self.teleport_native(teleport_id).await? {
+            m.files = files;
+            self.store()
+                .set_setting(&teleport_key(teleport_id), &serde_json::to_string(&m)?)
+                .await?;
+        }
+        Ok(None)
+    }
+
     /// The native bundle of teleport `t` is stored: audits
     /// `native.teleport` and sends the target its `teleport_in` dispatch.
     /// Returns the dispatch id.
@@ -678,6 +754,7 @@ impl Core {
             json!({"node": t.from_node, "key": meta.key, "harness": meta.harness,
                    "format": meta.format, "teleportId": t.id, "toNode": t.to_node,
                    "dstCwd": meta.dst_cwd, "size": t.size, "sha256": t.sha256,
+                   "files": meta.files, "confirmedUncertain": meta.confirm_uncertain,
                    "dispatchId": dispatch_id, "adoptionId": meta.adoption_id,
                    "origin": {"actor": meta.actor}, "outcome": outcome}),
             &t.from_node,
@@ -806,5 +883,27 @@ mod tests {
         let mut r = row("idle");
         r.cwd_offered = false;
         assert!(refusal(&r, Follow, false, &src, None).is_some());
+    }
+    #[test]
+    fn native_file_lists_are_plain_names_with_sums() {
+        let ok = |name: &str| NativeFileRef {
+            name: name.into(),
+            sha256: "0f".repeat(32),
+            size: 3,
+        };
+        assert_eq!(check_native_files(&[ok("abc.jsonl"), ok("rows")]), None);
+        for bad in ["", "..", "a/b", "../x", "a b", &"n".repeat(121)] {
+            assert!(check_native_files(&[ok(bad)]).is_some(), "{bad:?}");
+        }
+        let mut upper = ok("a");
+        upper.sha256 = "0F".repeat(32);
+        assert!(check_native_files(&[upper]).is_some());
+        let mut neg = ok("a");
+        neg.size = -1;
+        assert!(check_native_files(&[neg]).is_some());
+        let many: Vec<_> = (0..=MAX_NATIVE_FILES)
+            .map(|i| ok(&format!("f{i}")))
+            .collect();
+        assert!(check_native_files(&many).unwrap().contains("at most 64"));
     }
 }

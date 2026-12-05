@@ -56,9 +56,10 @@ pub mod keys {
     pub const RC_AUTOSTART: &str = "belai.rc_autostart";
 }
 
-/// The oldest belai that advertises harnesses on every link. belai restarted
-/// its versions at 0.0.1; the retired 0.1xx line ranks below it.
-pub const MIN_BELAI: &str = "0.0.1";
+/// The oldest belai Keleustes fully drives: harness adverts on every link,
+/// announces with acks and native session adoption (belai v0.1.0). belai
+/// restarted its versions at 0.0.1; the retired 0.1xx line ranks below it.
+pub const MIN_BELAI: &str = "0.1.0";
 
 /// The release signing key (install.sh's `RELEASE_PUBLIC_KEY`): the base64 of
 /// the raw Ed25519 public key that signs `checksums.txt` into
