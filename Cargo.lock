@@ -3345,6 +3345,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kls-llm-presets"
+version = "0.1.0-rc.6"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "kls-node"
 version = "0.1.0-rc.6"
 dependencies = [

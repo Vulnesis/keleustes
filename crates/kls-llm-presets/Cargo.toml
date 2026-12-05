@@ -1,0 +1,11 @@
+[package]
+name = "kls-llm-presets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Local model server presets, launch profiles, model cards and sandbox argv shared by Keleustes and kls-broker"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true

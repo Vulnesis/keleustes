@@ -18,6 +18,7 @@ kls-vault = { path = "crates/kls-vault" }
 kls-forge = { path = "crates/kls-forge" }
 kls-engine = { path = "crates/kls-engine" }
 kls-libsearch = { path = "crates/kls-libsearch" }
+kls-llm-presets = { path = "crates/kls-llm-presets" }
 
 anyhow = "1"
 thiserror = "2"
