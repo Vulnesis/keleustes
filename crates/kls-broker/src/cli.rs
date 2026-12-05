@@ -34,6 +34,10 @@ enum Cmd {
         /// Read the token from this file instead of stdin.
         #[arg(long)]
         token_file: Option<PathBuf>,
+        /// Join even when this data directory is joined to another Keleustes
+        /// (that enrollment stops working).
+        #[arg(long)]
+        replace: bool,
     },
     /// Run the broker: link to Keleustes and serve OpenAI clients.
     Run {
@@ -319,7 +323,8 @@ pub async fn main() -> Result<()> {
                 ServiceCmd::Install { listen } => {
                     identity::Joined::load(&paths.identity())?;
                     std::fs::create_dir_all(&paths.root)?;
-                    let exe = std::env::current_exe()?.canonicalize()?;
+                    let exe =
+                        kls_broker::service::stable_exe(&std::env::current_exe()?.canonicalize()?);
                     let data = paths.root.canonicalize()?;
                     let f = m.install(&exe, &data, &listen)?;
                     println!("installed {}", f.display());
@@ -386,7 +391,10 @@ pub async fn main() -> Result<()> {
             v["cached"] = serde_json::json!(cached);
             println!("{}", serde_json::to_string_pretty(&v)?);
         }
-        Cmd::Join { token_file } => {
+        Cmd::Join {
+            token_file,
+            replace,
+        } => {
             let token = match token_file {
                 Some(f) => std::fs::read_to_string(f)?,
                 None => {
@@ -400,6 +408,7 @@ pub async fn main() -> Result<()> {
                 &paths.identity(),
                 token.trim(),
                 kls_broker::caps_for(&m, ""),
+                replace,
             )
             .await?;
             println!("joined {} as broker {}", node.server_name, node.node_id);

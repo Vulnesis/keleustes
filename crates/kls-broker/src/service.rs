@@ -46,6 +46,28 @@ pub fn plain_path(p: &Path) -> Result<String> {
     Ok(s.to_string())
 }
 
+/// The path a service definition should name for `exe`. A Homebrew binary
+/// resolves into `Cellar/<formula>/<version>/`, which `brew upgrade` and
+/// `brew cleanup` delete, so the unit would stop starting after the next
+/// upgrade. The formula's `opt/<formula>` link survives upgrades and is used
+/// when it leads to the same file.
+pub fn stable_exe(exe: &Path) -> PathBuf {
+    let parts: Vec<_> = exe.components().collect();
+    let Some(i) = parts.iter().position(|c| c.as_os_str() == "Cellar") else {
+        return exe.to_path_buf();
+    };
+    if parts.len() < i + 4 {
+        return exe.to_path_buf();
+    }
+    let prefix: PathBuf = parts[..i].iter().collect();
+    let rest: PathBuf = parts[i + 3..].iter().collect();
+    let opt = prefix.join("opt").join(parts[i + 1]).join(rest);
+    match (opt.canonicalize(), exe.canonicalize()) {
+        (Ok(a), Ok(b)) if a == b => opt,
+        _ => exe.to_path_buf(),
+    }
+}
+
 /// The systemd user unit.
 pub fn systemd_unit(exe: &str, data: &str, listen: &str) -> String {
     format!(
@@ -166,10 +188,11 @@ impl Manager<'_> {
         let f = file.to_string_lossy().into_owned();
         let ok = match self.os {
             "linux" => {
+                // restart, not `enable --now`: a reinstall after an upgrade or a
+                // rejoin must replace a broker that is already running.
                 self.run.run("systemctl", &["--user", "daemon-reload"])?
-                    && self
-                        .run
-                        .run("systemctl", &["--user", "enable", "--now", UNIT])?
+                    && self.run.run("systemctl", &["--user", "enable", UNIT])?
+                    && self.run.run("systemctl", &["--user", "restart", UNIT])?
             }
             _ => {
                 // A loaded agent is replaced: bootout fails harmlessly when
@@ -296,7 +319,8 @@ mod tests {
             fake.0.lock().unwrap().as_slice(),
             [
                 "systemctl --user daemon-reload",
-                "systemctl --user enable --now kls-broker.service",
+                "systemctl --user enable kls-broker.service",
+                "systemctl --user restart kls-broker.service",
                 "systemctl --user --quiet is-active kls-broker.service",
                 "systemctl --user disable --now kls-broker.service",
                 "systemctl --user daemon-reload",
@@ -388,5 +412,30 @@ mod tests {
             .is_err()
         );
         assert_eq!(m.state(), State::Inactive);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_homebrew_cellar_path_becomes_the_opt_link() {
+        let d = tempfile::tempdir().unwrap();
+        let cellar = d.path().join("Cellar/keleustes/0.1.0/bin");
+        std::fs::create_dir_all(&cellar).unwrap();
+        let exe = cellar.join("kls-broker");
+        std::fs::write(&exe, b"").unwrap();
+        // No opt link: the path is kept as it is.
+        assert_eq!(stable_exe(&exe), exe);
+        std::fs::create_dir_all(d.path().join("opt")).unwrap();
+        std::os::unix::fs::symlink(
+            d.path().join("Cellar/keleustes/0.1.0"),
+            d.path().join("opt/keleustes"),
+        )
+        .unwrap();
+        assert_eq!(
+            stable_exe(&exe),
+            d.path().join("opt/keleustes/bin/kls-broker")
+        );
+        // A path outside any Cellar is untouched.
+        let plain = d.path().join("kls-broker");
+        assert_eq!(stable_exe(&plain), plain);
     }
 }
