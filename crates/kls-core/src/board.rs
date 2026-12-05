@@ -303,6 +303,21 @@ pub fn sync_base(c: &Card, field: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// A new A2A message id in belai's own shape, `a2a-` and 26 lowercase
+/// Crockford base32 characters (a ULID of a UUIDv7's 128 bits, so ids sort by
+/// time). belai keeps a well-formed id as it is and replaces any other with a
+/// hash; an ack to an announce then named the hash in reply_to, which no row
+/// here has, and every harness's ack was refused.
+pub fn new_a2a_id() -> String {
+    const CROCKFORD: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
+    let v = u128::from_be_bytes(*uuid::Uuid::now_v7().as_bytes());
+    let mut out = [0u8; 26];
+    for (i, c) in out.iter_mut().enumerate() {
+        *c = CROCKFORD[((v >> (5 * (25 - i))) & 31) as usize];
+    }
+    format!("a2a-{}", std::str::from_utf8(&out).expect("ascii"))
+}
+
 impl Core {
     // ---- cards -------------------------------------------------------------
 
@@ -1020,7 +1035,7 @@ impl Core {
             }
         };
         if m.id.is_empty() {
-            m.id = format!("a2a-{}", uuid::Uuid::now_v7().simple());
+            m.id = new_a2a_id();
         }
         if m.thread_id.is_empty() {
             m.thread_id = m.id.clone();
@@ -1139,6 +1154,29 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// belai keeps an id of exactly this shape (internal/a2a messageIDShape,
+    /// `^a2a-[0-9a-z]{26}$`, Crockford digits) and hashes any other.
+    #[test]
+    fn a2a_ids_have_belais_shape_and_sort_by_time() {
+        let a = new_a2a_id();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        let b = new_a2a_id();
+        for id in [&a, &b] {
+            let body = id.strip_prefix("a2a-").expect("prefix");
+            assert_eq!(body.len(), 26, "{id}");
+            assert!(
+                body.bytes()
+                    .all(|c| b"0123456789abcdefghjkmnpqrstvwxyz".contains(&c)),
+                "{id}"
+            );
+            assert!(
+                body.as_bytes()[0] <= b'7',
+                "128 bits leave 3 in the first digit: {id}"
+            );
+        }
+        assert!(a < b, "{a} then {b}");
+    }
 
     async fn core() -> (Core, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
