@@ -46,7 +46,19 @@ pub async fn chat(core: &Core, id: &str, c: &Chat) -> Result<String> {
         "stream": false,
     });
     let started = kls_store::now_ms();
-    let url = super::providers::endpoint(core, &p).await?;
+    let mut url = super::providers::endpoint(core, &p).await?;
+    // Only the process holding the broker's link can relay (the CLI holds
+    // none): elsewhere it uses the broker's own proxy when it reported one.
+    let linked_here = match core.gateway() {
+        Ok(gw) => gw.online().await.contains(&p.node_id),
+        Err(_) => false,
+    };
+    if url.starts_with("keleustes-relay://")
+        && !linked_here
+        && let Some(d) = super::providers::direct_url(core, &p).await?
+    {
+        url = d;
+    }
     let raw: Vec<u8> = if let Some(rest) = url.strip_prefix("keleustes-relay://") {
         let _ = rest;
         let gw = core.gateway()?;

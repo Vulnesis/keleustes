@@ -70,7 +70,11 @@ pub fn fallback(prompt: &str) -> String {
 pub async fn suggest_title(core: &Core, prompt: &str) -> String {
     match model_title(core, prompt).await {
         Ok(Some(t)) => t,
-        _ => fallback(prompt),
+        Ok(None) => fallback(prompt),
+        Err(e) => {
+            tracing::info!("session title from the prompt: the model gave none ({e:#})");
+            fallback(prompt)
+        }
     }
 }
 
