@@ -182,6 +182,10 @@ pub enum SessionsCmd {
         /// The session reads "uncertain" and you know it has ended (audited).
         #[arg(long)]
         confirm_uncertain: bool,
+        /// teleport: seconds to wait for the origin to upload the bundle (the
+        /// upload runs from this process).
+        #[arg(long, default_value_t = 120)]
+        wait: u64,
     },
     /// Print a session's transcript.
     Transcript {
@@ -316,6 +320,37 @@ impl SessionsCmd {
             SessionsCmd::HarnessKeys { set } => set.is_some(),
             _ => true,
         }
+    }
+}
+
+/// Waits until teleport `id` has its bundle ("ready" or "delivered"), up to
+/// `wait` seconds. The upload job runs from the process that asked for the
+/// teleport, so a CLI verb that starts one stays here until it settles.
+async fn settle_teleport(core: &Core, id: &str, wait: u64) -> Result<kls_store::audit::Teleport> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(wait.max(1));
+    loop {
+        let cur = core
+            .store()
+            .teleport(id)
+            .await?
+            .context("teleport vanished")?;
+        match cur.status.as_str() {
+            "ready" | "delivered" => return Ok(cur),
+            "failed" | "expired" => {
+                return Err(fail(
+                    Code::DispatchFailed,
+                    format!("teleport {}: {}", cur.status, cur.error),
+                ));
+            }
+            _ => {}
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(fail(
+                Code::Timeout,
+                format!("teleport still {} after {wait}s", cur.status),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }
 
@@ -801,42 +836,15 @@ pub async fn run(core: &Core, hub: &kls_node::Hub, cmd: &SessionsCmd, ctx: &Ctx)
             let to = node_id(core, to).await?;
             let t = core.teleport_request(session, &s.node_id, &to).await?;
             ctx.out(&t.id);
-            // The upload job runs from this process: stay until it settles.
-            let deadline = tokio::time::Instant::now() + Duration::from_secs((*wait).max(1));
-            loop {
-                let cur = core
-                    .store()
-                    .teleport(&t.id)
-                    .await?
-                    .context("teleport vanished")?;
-                match cur.status.as_str() {
-                    "ready" | "delivered" => {
-                        eprintln!(
-                            "ready: {} bytes; on the target run: belai -teleport {}",
-                            cur.size, cur.id
-                        );
-                        let mut d = Done::data(
-                            json!({ "teleportId": cur.id, "status": cur.status, "size": cur.size }),
-                        );
-                        d.next = vec![format!("belai -teleport {}", cur.id)];
-                        return Ok(d);
-                    }
-                    "failed" | "expired" => {
-                        return Err(fail(
-                            Code::DispatchFailed,
-                            format!("teleport {}: {}", cur.status, cur.error),
-                        ));
-                    }
-                    _ => {}
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    return Err(fail(
-                        Code::Timeout,
-                        format!("teleport still {} after {wait}s", cur.status),
-                    ));
-                }
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
+            let cur = settle_teleport(core, &t.id, *wait).await?;
+            eprintln!(
+                "ready: {} bytes; on the target run: belai -teleport {}",
+                cur.size, cur.id
+            );
+            let mut d =
+                Done::data(json!({ "teleportId": cur.id, "status": cur.status, "size": cur.size }));
+            d.next = vec![format!("belai -teleport {}", cur.id)];
+            Ok(d)
         }
         SessionsCmd::Show { session } => {
             let snap = view::snapshot(core, session).await?;
@@ -1117,6 +1125,7 @@ pub async fn run(core: &Core, hub: &kls_node::Hub, cmd: &SessionsCmd, ctx: &Ctx)
             to,
             cwd,
             confirm_uncertain,
+            wait,
         } => {
             let id = node_id(core, node).await?;
             let target_node = match to {
@@ -1151,8 +1160,17 @@ pub async fn run(core: &Core, hub: &kls_node::Hub, cmd: &SessionsCmd, ctx: &Ctx)
                 &got.dispatch_id
             };
             ctx.out(handle);
+            let mut status = String::new();
+            if !got.teleport_id.is_empty() {
+                // The upload job runs from this process, as for sessions
+                // teleport: leaving now would drop it and strand the teleport
+                // at "requested". Once the bundle is stored the target
+                // imports it and continues the session.
+                status = settle_teleport(core, &got.teleport_id, *wait).await?.status;
+            }
             let mut d = Done::data(json!({ "adoptionId": got.adoption_id,
-                "dispatchId": got.dispatch_id, "teleportId": got.teleport_id }));
+                "dispatchId": got.dispatch_id, "teleportId": got.teleport_id,
+                "teleportStatus": status }));
             if !got.dispatch_id.is_empty() {
                 d.next = vec![format!(
                     "keleustes sessions wait {} --for started",
