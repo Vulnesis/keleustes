@@ -46,13 +46,7 @@ pub fn clean(reply: &str) -> Option<String> {
         .unwrap_or(line);
     let mut s: String = line
         .chars()
-        .map(|c| {
-            if allowed(c) {
-                c
-            } else {
-                ' '
-            }
-        })
+        .map(|c| if allowed(c) { c } else { ' ' })
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
