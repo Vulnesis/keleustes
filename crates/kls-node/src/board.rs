@@ -577,6 +577,7 @@ mod tests {
                     hostname: "worker-1".into(),
                     ..Default::default()
                 }),
+                kind: String::new(),
             })
             .await
             .unwrap()

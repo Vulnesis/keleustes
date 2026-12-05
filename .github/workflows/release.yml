@@ -157,7 +157,13 @@ jobs:
       - name: Build
         env:
           CARGO_PROFILE_RELEASE_STRIP: symbols
-        run: cargo build --release --locked -p kls-app --target ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          # kls-broker (local model servers) is Unix only: it supervises
+          # process groups.
+          pkgs="-p kls-app"
+          case "${{ matrix.target }}" in *windows*) ;; *) pkgs="$pkgs -p kls-broker" ;; esac
+          cargo build --release --locked $pkgs --target ${{ matrix.target }}
 
       - name: Stage binary
         run: |
@@ -166,6 +172,10 @@ jobs:
           ext=""
           case "${{ matrix.target }}" in *windows*) ext=".exe" ;; esac
           cp "target/${{ matrix.target }}/release/keleustes${ext}" "dist/${{ matrix.asset }}"
+          case "${{ matrix.target }}" in
+            *windows*) ;;
+            *) asset="${{ matrix.asset }}"; cp "target/${{ matrix.target }}/release/kls-broker" "dist/kls-broker${asset#keleustes}" ;;
+          esac
           ls -l dist
 
       # --version exits in clap before any window, store or GTK init, but the
@@ -179,11 +189,17 @@ jobs:
           echo "$out"
           want="${{ needs.version.outputs.version }}"
           case "$out" in *"${want#v}"*) ;; *) echo "::error::--version printed '$out', want ${want#v}"; exit 1 ;; esac
+          for b in dist/kls-broker-*; do
+            [ -e "$b" ] || continue
+            out=$("$b" version)
+            echo "$out"
+            case "$out" in *"${want#v}"*) ;; *) echo "::error::$b version printed '$out', want ${want#v}"; exit 1 ;; esac
+          done
 
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: bin-${{ matrix.asset }}
-          path: dist/${{ matrix.asset }}
+          path: dist/
           retention-days: 1
           if-no-files-found: error
 
@@ -220,7 +236,8 @@ jobs:
         run: |
           set -euo pipefail
           cd bin
-          for want in keleustes-linux-amd64 keleustes-linux-arm64 keleustes-darwin-amd64 keleustes-darwin-arm64 keleustes-windows-amd64.exe install.sh; do
+          for want in keleustes-linux-amd64 keleustes-linux-arm64 keleustes-darwin-amd64 keleustes-darwin-arm64 keleustes-windows-amd64.exe \
+            kls-broker-linux-amd64 kls-broker-linux-arm64 kls-broker-darwin-amd64 kls-broker-darwin-arm64 install.sh; do
             test -s "$want" || { echo "::error::missing release asset $want" >&2; exit 1; }
           done
           sha256sum -- * > checksums.txt

@@ -325,6 +325,7 @@ mod tests {
     fn eligibility_says_why_each_host_cannot_run_the_repo() {
         let node = |id: &str, dirs: &[&str], clone: bool| Node {
             id: id.into(),
+            kind: "node".into(),
             name: format!("box-{id}"),
             host: HostInfo {
                 trusted_dirs: dirs.iter().map(|s| s.to_string()).collect(),
@@ -460,6 +461,7 @@ mod tests {
     fn node_choice_prefers_offer_and_repo() {
         let node = |id: &str, agents: &[&str], dirs: &[&str]| Node {
             id: id.into(),
+            kind: "node".into(),
             name: id.into(),
             host: HostInfo {
                 agents: agents.iter().map(|s| s.to_string()).collect(),

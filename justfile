@@ -22,10 +22,14 @@ run *ARGS:
 headless *ARGS:
     cargo run -p kls-app -- --headless {{ARGS}}
 
+# the local model broker from source (join, run, serve, probe, pull, ...)
+broker *ARGS:
+    cargo run -p kls-broker -- {{ARGS}}
+
 # regenerate belai's Go stubs from proto/ (needs protoc-gen-go, protoc-gen-go-grpc)
 proto-go:
-    protoc -I proto --go_out={{belai}} --go_opt=module=github.com/vulnetix/belai \
-      --go-grpc_out={{belai}} --go-grpc_opt=module=github.com/vulnetix/belai \
+    protoc -I proto --go_out={{belai}} --go_opt=module=github.com/vulnesis/belai \
+      --go-grpc_out={{belai}} --go-grpc_opt=module=github.com/vulnesis/belai \
       keleustes/node/v1/node.proto keleustes/node/v1/host.proto
 
 # live forge suite: Gitea and Forgejo in podman or docker with a real tea (opt in;

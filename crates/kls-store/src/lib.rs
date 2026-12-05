@@ -145,6 +145,9 @@ pub struct Capabilities {
     /// The host's library inventory (HostAdvert.inventory): hashes only.
     #[serde(default)]
     pub inventory: Vec<InventoryRef>,
+    /// A local model broker (kls-broker): it takes no dispatch at all.
+    #[serde(default)]
+    pub broker: bool,
     /// Optional dispatch fields the host applies (Capabilities.dispatch_features:
     /// "resume", "fork", "answers", "gates", "adhoc", "plan_upload",
     /// "session_actions"). An older host lists none.
@@ -199,6 +202,9 @@ impl Capabilities {
 
     /// The dispatch kinds the host takes (an older host lists none).
     pub fn takes_dispatch(&self, kind: &str) -> bool {
+        if self.broker {
+            return false;
+        }
         if self.dispatch_kinds.is_empty() {
             matches!(kind, "session" | "worker" | "crew")
         } else {
@@ -291,6 +297,8 @@ pub struct Node {
     pub revoked_reason: Option<String>,
     pub node_seq: i64,
     pub server_acked: i64,
+    /// "node" (a belai host) or "broker" (kls-broker).
+    pub kind: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -301,6 +309,8 @@ pub struct JoinToken {
     pub expires_at: i64,
     pub used_at: Option<i64>,
     pub used_by_node: Option<String>,
+    /// The node kind a join with this token creates ("node" or "broker").
+    pub kind: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -320,7 +330,7 @@ pub enum RedeemError {
 
 const NODE_COLS: &str = "id, name, hostname, os, arch, belai_version, host_id, capabilities_json, \
      trusted_dirs_json, agents_json, crews_json, harnesses_json, harnesses_at, cert_serial, created_at, \
-     last_seen_at, revoked_at, revoked_reason, node_seq, server_acked";
+     last_seen_at, revoked_at, revoked_reason, node_seq, server_acked, kind";
 
 fn node_from_row(r: &AnyRow) -> Result<Node> {
     let caps: String = r.try_get("capabilities_json")?;
@@ -351,6 +361,7 @@ fn node_from_row(r: &AnyRow) -> Result<Node> {
         revoked_reason: r.try_get("revoked_reason")?,
         node_seq: r.try_get("node_seq")?,
         server_acked: r.try_get("server_acked")?,
+        kind: r.try_get("kind")?,
     })
 }
 
@@ -441,6 +452,23 @@ impl Store {
         }
     }
 
+    /// Serialises read-then-write transactions on `key` until `tx` ends. SQLite
+    /// needs nothing (`begin_write` holds the write lock); Postgres runs read
+    /// committed, so two transactions would read the same `MAX(seq)`.
+    pub(crate) async fn lock_key(
+        &self,
+        tx: &mut sqlx::Transaction<'static, sqlx::Any>,
+        key: &str,
+    ) -> sqlx::Result<()> {
+        if self.dialect == Dialect::Postgres {
+            sqlx::query(self.sql("SELECT pg_advisory_xact_lock(hashtext(?))::text AS l"))
+                .bind(key)
+                .execute(&mut **tx)
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Every statement is a constant in this file (column lists included);
     /// values always travel as bind parameters, never in the text.
     pub(crate) fn sql(&self, q: &str) -> AssertSqlSafe<String> {
@@ -482,14 +510,31 @@ impl Store {
         label: &str,
         expires_at: i64,
     ) -> Result<()> {
+        self.insert_join_token_kind(id, secret_sha256, label, expires_at, "node")
+            .await
+    }
+
+    /// A join token whose node gets `kind` ("node" or "broker").
+    pub async fn insert_join_token_kind(
+        &self,
+        id: &str,
+        secret_sha256: &str,
+        label: &str,
+        expires_at: i64,
+        kind: &str,
+    ) -> Result<()> {
+        if !matches!(kind, "node" | "broker") {
+            bail!("unknown node kind {kind:?}");
+        }
         sqlx::query(self.sql(
-            "INSERT INTO join_tokens (id, secret_sha256, label, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO join_tokens (id, secret_sha256, label, created_at, expires_at, kind) VALUES (?, ?, ?, ?, ?, ?)",
         ))
         .bind(id)
         .bind(secret_sha256)
         .bind(label)
         .bind(now_ms())
         .bind(expires_at)
+        .bind(kind)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -507,7 +552,7 @@ impl Store {
         let row = sqlx::query(self.sql(
             "UPDATE join_tokens SET used_at = ?, used_by_node = ? \
              WHERE id = ? AND secret_sha256 = ? AND used_at IS NULL AND expires_at > ? \
-             RETURNING id, label, created_at, expires_at, used_at, used_by_node",
+             RETURNING id, label, created_at, expires_at, used_at, used_by_node, kind",
         ))
         .bind(now)
         .bind(node_id)
@@ -524,12 +569,13 @@ impl Store {
             expires_at: r.try_get("expires_at")?,
             used_at: r.try_get("used_at")?,
             used_by_node: r.try_get("used_by_node")?,
+            kind: r.try_get("kind")?,
         })
     }
 
     pub async fn list_join_tokens(&self) -> Result<Vec<JoinToken>> {
         let rows = sqlx::query(
-            "SELECT id, label, created_at, expires_at, used_at, used_by_node FROM join_tokens ORDER BY created_at DESC",
+            "SELECT id, label, created_at, expires_at, used_at, used_by_node, kind FROM join_tokens ORDER BY created_at DESC",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -542,6 +588,7 @@ impl Store {
                     expires_at: r.try_get("expires_at")?,
                     used_at: r.try_get("used_at")?,
                     used_by_node: r.try_get("used_by_node")?,
+                    kind: r.try_get("kind")?,
                 })
             })
             .collect()
@@ -557,10 +604,27 @@ impl Store {
         cert_serial: &str,
         token_id: &str,
     ) -> Result<()> {
+        self.insert_node_kind(id, name, host, cert_serial, token_id, "node")
+            .await
+    }
+
+    /// A node of `kind` ("node" or "broker"), as its join token says.
+    pub async fn insert_node_kind(
+        &self,
+        id: &str,
+        name: &str,
+        host: &HostInfo,
+        cert_serial: &str,
+        token_id: &str,
+        kind: &str,
+    ) -> Result<()> {
+        if !matches!(kind, "node" | "broker") {
+            bail!("unknown node kind {kind:?}");
+        }
         sqlx::query(self.sql(
             "INSERT INTO nodes (id, name, hostname, os, arch, belai_version, host_id, capabilities_json, \
              trusted_dirs_json, agents_json, crews_json, harnesses_json, harnesses_at, cert_serial, \
-             joined_via_token, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             joined_via_token, created_at, kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         ))
         .bind(id)
         .bind(name)
@@ -578,6 +642,7 @@ impl Store {
         .bind(cert_serial)
         .bind(token_id)
         .bind(now_ms())
+        .bind(kind)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -668,6 +733,7 @@ impl Store {
     /// Appends an encoded ServerFrame body and returns its seq.
     pub async fn outbox_push(&self, node_id: &str, frame: &[u8]) -> Result<i64> {
         let mut tx = self.begin_write().await?;
+        self.lock_key(&mut tx, &format!("outbox:{node_id}")).await?;
         let row = sqlx::query(
             self.sql("SELECT COALESCE(MAX(seq), 0) AS m FROM node_outbox WHERE node_id = ?"),
         )
@@ -808,6 +874,7 @@ pub mod engine;
 pub mod github;
 pub mod host;
 pub mod libsearch;
+pub mod llm;
 pub mod sessions;
 pub mod vault;
 

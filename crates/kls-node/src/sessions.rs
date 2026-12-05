@@ -1,7 +1,7 @@
 //! Sessions service: transcript mirroring and per-session inbox.
 //! Owner: M1 sessions workstream.
 
-use crate::server::{Hub, authenticate, internal};
+use crate::server::{Hub, authenticate, authenticate_any, internal};
 use kls_core::sessions::{AuditLine, Entry, InboxBody, InboxItem, Refusal, Session, kinds};
 use kls_proto::v1::{self as pb, inbox_item, sessions_server::Sessions};
 use std::pin::Pin;
@@ -448,7 +448,7 @@ impl Sessions for Svc {
         &self,
         req: Request<pb::AuditStreamRequest>,
     ) -> Result<Response<pb::AuditStreamHead>, Status> {
-        let node = authenticate(&self.hub, &req).await?;
+        let (node, _) = authenticate_any(&self.hub, &req).await?;
         let key = stream_key(&req.into_inner().stream_id)?;
         let last_index = self
             .hub
@@ -461,7 +461,7 @@ impl Sessions for Svc {
     }
 
     async fn audit(&self, req: Request<pb::AuditBatch>) -> Result<Response<pb::Ok>, Status> {
-        let node = authenticate(&self.hub, &req).await?;
+        let (node, _) = authenticate_any(&self.hub, &req).await?;
         let r = req.into_inner();
         if r.lines.len() > MAX_BATCH {
             return Err(Status::invalid_argument("too many audit lines in one call"));

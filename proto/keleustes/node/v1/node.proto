@@ -26,7 +26,7 @@ syntax = "proto3";
 
 package keleustes.node.v1;
 
-option go_package = "github.com/vulnetix/belai/internal/factorylink/nodev1;nodev1";
+option go_package = "github.com/vulnesis/belai/internal/factorylink/nodev1;nodev1";
 
 service Node {
   // Redeems a join token. Server-authenticated TLS only: the client pins
@@ -146,7 +146,179 @@ service Fleet {
   rpc Prompt(PeerPrompt) returns (DispatchTicket);
 }
 
+// A local model server broker (kls-broker, docs/local-llm.md). Broker
+// certificates only.
+service Broker {
+  // The broker's own log lines and its model servers' stdout and stderr.
+  // Keleustes scrubs, stores and filters them into metrics and audit facts.
+  rpc Logs(stream LogBatch) returns (LogAck);
+  // Reverse relay: the broker holds this open while a model server is
+  // ready; Keleustes sends requests down it when the broker cannot be
+  // reached directly.
+  rpc Relay(stream RelayUp) returns (stream RelayDown);
+}
+
+// OpenAI-compatible calls to a Keleustes-managed local model, relayed
+// through Keleustes (belai provider kind "keleustes-broker" with a
+// keleustes-relay:// base URL). Node certificates only.
+service Llm {
+  rpc Complete(LlmRequest) returns (stream LlmChunk);
+}
+
 message Ok {}
+
+// ---- Broker ----------------------------------------------------------------
+
+message BrokerCaps {
+  string version = 1;
+  repeated BrokerRuntime runtimes = 2;
+  // bubblewrap found and working.
+  bool sandbox = 3;
+  // Feature tags (kls-llm-presets Feature labels).
+  repeated string features = 4;
+  repeated Gpu gpus = 5;
+  uint64 ram_bytes = 6;
+  // The broker's OpenAI proxy, as the broker sees it (http://host:port).
+  string proxy_url = 7;
+}
+
+message BrokerRuntime {
+  // kls-llm-presets Runtime id: "llama-server", "vllm-rocm", ...
+  string id = 1;
+  bool installed = 2;
+  string version = 3;
+  // Program path, home-relative where possible.
+  string path = 4;
+  // "native" or "container:<engine>".
+  string runner = 5;
+}
+
+message Gpu {
+  // "vulkan", "cuda", "rocm", "metal".
+  string backend = 1;
+  string name = 2;
+  uint64 vram_total = 3;
+  uint64 vram_free = 4;
+  uint32 util_pct = 5;
+  string driver = 6;
+}
+
+message BrokerStatus {
+  int64 at_ms = 1;
+  string version = 2;
+  repeated Gpu gpus = 3;
+  uint64 ram_free = 4;
+  uint64 disk_free = 5;
+  repeated ModelServer servers = 6;
+  repeated ModelDownload downloads = 7;
+  // Models on disk (repo@revision or file name) with their sizes.
+  repeated LocalModel models = 8;
+}
+
+message ModelServer {
+  string provider_id = 1;
+  string profile_id = 2;
+  // kls-llm-presets Runtime id.
+  string runtime = 3;
+  // "stopped", "starting", "loading", "ready", "degraded", "crashed".
+  string state = 4;
+  uint32 pid = 5;
+  uint32 port = 6;
+  string served_model_name = 7;
+  uint64 max_model_len = 8;
+  uint32 in_flight = 9;
+  uint32 queued = 10;
+  float tok_s = 11;
+  uint32 ttft_p50_ms = 12;
+  // Log class of the last failure: "oom", "gpu", "port", "corrupt",
+  // "upgrade", "exit".
+  string last_error_class = 13;
+  bool sandboxed = 14;
+  uint64 requests = 15;
+  uint64 errors = 16;
+  // The broker proxy's base URL for this model (http://host:port/v1).
+  string base_url = 17;
+  // 0-100 while loading, when the runtime reports it.
+  uint32 load_pct = 18;
+}
+
+message ModelDownload {
+  string repo = 1;
+  string file = 2;
+  uint64 bytes = 3;
+  uint64 total = 4;
+  // "running", "done", "failed".
+  string state = 5;
+  string error = 6;
+}
+
+message LocalModel {
+  string key = 1;
+  uint64 bytes = 2;
+  string path = 3;
+}
+
+message LogBatch {
+  repeated LogLine lines = 1;
+}
+
+message LogLine {
+  // "broker", "server:<provider id>", "download", "usage", "audit".
+  string source = 1;
+  // Monotonic per source across restarts.
+  uint64 seq = 2;
+  int64 at_ms = 3;
+  // "error", "warn", "info", "debug".
+  string level = 4;
+  string text = 5;
+}
+
+message LogAck {
+  // Highest seq stored per source.
+  map<string, uint64> stored = 1;
+}
+
+message RelayDown {
+  string req_id = 1;
+  string provider_id = 2;
+  string method = 3;
+  string path = 4;
+  map<string, string> headers = 5;
+  bytes body = 6;
+  // The caller went away: abort the request.
+  bool cancel = 7;
+}
+
+message RelayUp {
+  string req_id = 1;
+  // Set on the first chunk of a response.
+  uint32 status = 2;
+  map<string, string> headers = 3;
+  bytes body = 4;
+  // Last chunk of the response.
+  bool end = 5;
+  string error = 6;
+}
+
+message LlmRequest {
+  // The local provider id (belai's "local-<id>" with the prefix dropped).
+  string provider_id = 1;
+  string method = 2;
+  // "/v1/chat/completions", "/v1/models", "/v1/nonces", ...
+  string path = 3;
+  // Allow-listed: content-type, accept, x-vulnetix-nonce-mode,
+  // x-belai-session-id, traceparent.
+  map<string, string> headers = 4;
+  bytes body = 5;
+}
+
+message LlmChunk {
+  // Set on the first chunk.
+  uint32 status = 1;
+  map<string, string> headers = 2;
+  bytes body = 3;
+  string error = 4;
+}
 
 // ---- Join ----------------------------------------------------------------
 
@@ -157,6 +329,10 @@ message JoinRequest {
   // PKCS#10 CSR (DER) for the node's fresh key. Only its key is used.
   bytes csr_der = 3;
   HostAdvert host = 4;
+  // "node" (default, a belai host) or "broker" (kls-broker, a local model
+  // server broker: docs/local-llm.md). A broker certificate may call only
+  // Node.Link, Host.*, Sessions.Audit/AuditHead and Broker.*.
+  string kind = 5;
 }
 
 message JoinResponse {
@@ -189,6 +365,9 @@ message NodeFrame {
     // adoption, harnesses.md G3). Live-only (seq 0): a full list on connect,
     // then deltas. Metadata only, never a transcript line.
     NativeSessions native = 15;
+    // A broker's live state (kind "broker" only). Live-only (seq 0): every
+    // 5 s and on change.
+    BrokerStatus broker_status = 16;
   }
 }
 
@@ -213,6 +392,8 @@ message Hello {
   // Highest ServerFrame seq applied before this connection.
   uint64 resume_after = 1;
   string belai_version = 2;
+  // "node" or "broker", as joined.
+  string kind = 3;
 }
 
 message Welcome {
@@ -331,6 +512,8 @@ message Capabilities {
   bool a2a_announce = 13;
   // The host sends NativeSessions and takes Dispatch.native_adopt.
   bool native_sessions = 14;
+  // A broker's runtimes and features (kind "broker" only).
+  BrokerCaps broker = 15;
 }
 
 message ForgeLogin {
@@ -498,6 +681,10 @@ message Dispatch {
   // teleport_in the key of the source session (the bundle names it).
   string native_adopt = 59;
   string native_key = 60;
+  // Session title (dispatch feature "title"): one line, at most 64 of
+  // [A-Za-z0-9 ._:-]. belai names the session with it and passes it to a
+  // harness that takes a name; an older host ignores it.
+  string title = 61;
 }
 
 // A worker with no stored profile (belai `agent start -prompt`). The host

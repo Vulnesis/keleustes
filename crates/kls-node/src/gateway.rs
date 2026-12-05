@@ -72,6 +72,7 @@ async fn delivery_sweeper(core: Core) {
 fn eligible(node: &Node, needs: &JobNeeds) -> bool {
     let caps = &node.host.capabilities;
     node.revoked_at.is_none()
+        && node.kind == "node"
         && (!needs.gh || caps.gh_authenticated)
         && needs
             .provider
@@ -180,6 +181,14 @@ impl NodeGateway for Hub {
         Hub::online(self).await
     }
 
+    async fn llm_relay(
+        &self,
+        node_id: &str,
+        req: kls_core::gateway::RelayRequest,
+    ) -> Result<kls_core::gateway::RelayResponse> {
+        crate::broker::relay_collect(node_id, req).await
+    }
+
     async fn dispatch(&self, node_id: &str, mut spec: DispatchSpec) -> Result<String> {
         let core = self.core();
         let node = core.store().node(node_id).await?.context("unknown node")?;
@@ -198,6 +207,18 @@ impl NodeGateway for Hub {
         }
         if spec.trigger.is_none() {
             spec.trigger = default_trigger(&spec);
+        }
+        // A session gets a title from its first prompt (a local model when
+        // naming is set up, else the prompt's first line). A host that does
+        // not advertise "title" ignores the field.
+        if kind == "session" && spec.title.is_empty() && !spec.prompt.trim().is_empty() {
+            spec.title = kls_core::llm::naming::suggest_title(core, &spec.prompt).await;
+        }
+        // A local provider offered to hosts rides in the grant like any other.
+        if let Some(v) = kls_core::llm::providers::grant_for_dispatch(core, &spec.provider).await?
+            && !spec.vault_providers.contains(&v)
+        {
+            spec.vault_providers.push(v);
         }
         // Provider keys first: a vault failure leaves no dangling row. Only
         // work that starts something gets keys.
@@ -682,6 +703,7 @@ pub(crate) fn dispatch_pb(
             .into_iter()
             .map(crate::sessions::attachment_pb)
             .collect(),
+        title: s.title,
     }
 }
 

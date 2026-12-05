@@ -81,6 +81,17 @@ impl Hub {
 
     /// [`Self::mint_token`] recording the actor `by` (`owner:tray`).
     pub async fn mint_token_by(&self, label: &str, ttl_ms: i64, by: &str) -> Result<token::Minted> {
+        self.mint_token_kind(label, ttl_ms, by, "node").await
+    }
+
+    /// Mints a join token for a node of `kind` (`node` or `broker`).
+    pub async fn mint_token_kind(
+        &self,
+        label: &str,
+        ttl_ms: i64,
+        by: &str,
+        kind: &str,
+    ) -> Result<token::Minted> {
         let s = self.core.store();
         let listen = self.core.listen_addr().await?;
         let configured = s.setting(settings::ADVERTISE_ADDRS).await?;
@@ -92,13 +103,19 @@ impl Hub {
             self.pki.server_spki_sha256(),
             now_ms() + ttl_ms,
         );
-        s.insert_join_token(&minted.id, &minted.secret_sha256, label, minted.expires_at)
-            .await?;
+        s.insert_join_token_kind(
+            &minted.id,
+            &minted.secret_sha256,
+            label,
+            minted.expires_at,
+            kind,
+        )
+        .await?;
         self.core
             .emit(
                 kinds::TOKEN_MINTED,
                 &minted.id,
-                &serde_json::json!({ "label": label, "expiresAt": minted.expires_at, "by": by }),
+                &serde_json::json!({ "label": label, "expiresAt": minted.expires_at, "by": by, "kind": kind }),
             )
             .await?;
         Ok(minted)
@@ -106,6 +123,19 @@ impl Hub {
 
     /// Queues a replayable frame for a node and pushes it if the node is online.
     pub async fn send(&self, node_id: &str, body: server_frame::Body) -> Result<i64> {
+        // A broker runs no sessions or jobs (docs/local-llm.md).
+        if matches!(
+            body,
+            server_frame::Body::Dispatch(_) | server_frame::Body::Job(_)
+        ) && self
+            .core
+            .store()
+            .node(node_id)
+            .await?
+            .is_some_and(|n| n.kind == "broker")
+        {
+            anyhow::bail!("node {node_id} is a broker: it takes no dispatches or jobs");
+        }
         let mut frame = pb::ServerFrame {
             seq: 0,
             ack: 0,
@@ -296,6 +326,18 @@ impl Hub {
             .add_service(kls_proto::v1::screen_server::ScreenServer::new(
                 crate::screen::Svc { hub: self.clone() },
             ))
+            .add_service(
+                kls_proto::v1::broker_server::BrokerServer::new(crate::broker::Svc {
+                    hub: self.clone(),
+                })
+                .max_decoding_message_size(48 << 20),
+            )
+            .add_service(
+                kls_proto::v1::llm_server::LlmServer::new(crate::broker::LlmSvc {
+                    hub: self.clone(),
+                })
+                .max_decoding_message_size(48 << 20),
+            )
             .add_service(TeleportServer::new(crate::teleport::Svc { hub: self }))
             .serve_with_incoming_shutdown(
                 tokio_stream::wrappers::TcpListenerStream::new(listener),
@@ -323,9 +365,28 @@ pub async fn run(
     hub.serve(addr, shutdown).await
 }
 
-/// Authenticates a node RPC by its client certificate: known node, not
-/// revoked, current certificate. Returns the node id.
+/// Authenticates a belai node RPC by its client certificate: known node,
+/// not revoked, current certificate, kind `node`. Returns the node id. A
+/// broker certificate is refused here (docs/local-llm.md): brokers reach
+/// only the RPCs that call [`authenticate_kinds`] with `"broker"`.
 pub async fn authenticate<T>(hub: &Hub, req: &Request<T>) -> Result<String, Status> {
+    authenticate_kinds(hub, req, &["node"])
+        .await
+        .map(|(id, _)| id)
+}
+
+/// The RPCs a broker shares with belai nodes: `Node.Link`, `Host.*`,
+/// `Sessions.Audit` and `Sessions.AuditHead`.
+pub async fn authenticate_any<T>(hub: &Hub, req: &Request<T>) -> Result<(String, String), Status> {
+    authenticate_kinds(hub, req, &["node", "broker"]).await
+}
+
+/// [`authenticate`] for any of `kinds`; returns the node id and its kind.
+pub async fn authenticate_kinds<T>(
+    hub: &Hub,
+    req: &Request<T>,
+    kinds: &[&str],
+) -> Result<(String, String), Status> {
     let certs = req
         .peer_certs()
         .ok_or_else(|| Status::unauthenticated("client certificate required"))?;
@@ -347,7 +408,13 @@ pub async fn authenticate<T>(hub: &Hub, req: &Request<T>) -> Result<String, Stat
     if node.cert_serial != serial {
         return Err(Status::unauthenticated("certificate superseded"));
     }
-    Ok(node_id)
+    if !kinds.contains(&node.kind.as_str()) {
+        return Err(Status::permission_denied(format!(
+            "not allowed for a {} certificate",
+            node.kind
+        )));
+    }
+    Ok((node_id, node.kind))
 }
 
 struct Service {
@@ -363,6 +430,7 @@ fn host_info(h: &pb::HostAdvert) -> HostInfo {
         belai_version: h.belai_version.clone(),
         host_id: h.host_id.clone(),
         capabilities: Capabilities {
+            broker: caps.broker.is_some(),
             gh_authenticated: caps.gh_authenticated,
             terminal: caps.terminal,
             remote_control: caps.remote_control,
@@ -513,8 +581,18 @@ impl NodeRpc for Service {
         } else {
             format!("node {}", &node_id[..8])
         };
+        // The token decides the kind; a request that claims another kind
+        // is refused (the token is spent either way).
+        let kind = if tok.kind.is_empty() {
+            "node"
+        } else {
+            tok.kind.as_str()
+        };
+        if !req.kind.is_empty() && req.kind != kind {
+            return Err(Status::permission_denied(format!("this is a {kind} token")));
+        }
         store
-            .insert_node(&node_id, &name, &host, &serial, &tok.id)
+            .insert_node_kind(&node_id, &name, &host, &serial, &tok.id, kind)
             .await
             .map_err(internal)?;
         self.hub
@@ -522,7 +600,7 @@ impl NodeRpc for Service {
             .emit(
                 kinds::NODE_JOINED,
                 &node_id,
-                &serde_json::json!({ "name": name, "hostname": host.hostname }),
+                &serde_json::json!({ "name": name, "hostname": host.hostname, "kind": kind }),
             )
             .await
             .map_err(internal)?;
@@ -543,7 +621,7 @@ impl NodeRpc for Service {
         &self,
         req: Request<Streaming<pb::NodeFrame>>,
     ) -> Result<Response<Self::LinkStream>, Status> {
-        let node_id = authenticate(&self.hub, &req).await?;
+        let (node_id, _) = authenticate_any(&self.hub, &req).await?;
         let (tx, rx) = mpsc::channel(256);
         let hub = self.hub.clone();
         let inbound = req.into_inner();
@@ -732,6 +810,9 @@ async fn apply(hub: &Hub, node_id: &str, body: Option<node_frame::Body>) -> Resu
     let store = hub.core.store();
     match body {
         None | Some(node_frame::Body::Hello(_)) => {}
+        Some(node_frame::Body::BrokerStatus(s)) => {
+            crate::broker::apply_status(hub, node_id, s).await?
+        }
         Some(node_frame::Body::Heartbeat(_)) => store.touch_node(node_id).await?,
         Some(node_frame::Body::Attention(a)) => {
             crate::attention::file(hub, node_id, a).await;
@@ -754,6 +835,9 @@ async fn apply(hub: &Hub, node_id: &str, body: Option<node_frame::Body>) -> Resu
         Some(node_frame::Body::Host(h)) => {
             let info = host_info(&h);
             store.update_node_host(node_id, &info).await?;
+            if let Some(caps) = h.capabilities.as_ref().and_then(|c| c.broker.clone()) {
+                crate::broker::apply_caps(hub, node_id, caps).await?;
+            }
             hub.core
                 .emit(
                     kinds::NODE_UPDATED,

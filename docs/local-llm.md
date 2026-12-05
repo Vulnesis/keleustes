@@ -1,0 +1,214 @@
+# Local models
+
+Keleustes runs OpenAI-compatible model servers on machines you own and offers
+them to belai hosts and to Keleustes itself (session naming). The piece that
+runs on the model machine is `kls-broker`, a headless Unix binary that joins
+Keleustes as a node of kind `broker`.
+
+The broker is thin. It keeps no database and makes no policy decision:
+Keleustes decides, and the broker checks shapes and runs fixed argv. It
+downloads models, starts and supervises one server per provider, puts an
+OpenAI proxy with client keys and the Belai nonce protocol in front of it,
+and streams every log line back to Keleustes.
+
+## Supported servers
+
+| Runtime | Preset id | Notes |
+| --- | --- | --- |
+| llama.cpp `llama-server` | `llama-server` | GGUF. Vulkan, CUDA, ROCm, Metal or CPU, as built. |
+| vLLM on CUDA | `vllm-cuda` | AWQ, GPTQ, FP8 or BF16 weights. |
+| vLLM on ROCm | `vllm-rocm` | As above. On a GPU ROCm does not list, the profile sets `HSA_OVERRIDE_GFX_VERSION` and is labelled experimental. |
+| vLLM CPU backend | `vllm-cpu` | BF16. Slow at long context; for testing. |
+| ollama | `ollama` | Pulls through ollama's own API. |
+| LiteLLM proxy | `litellm` | |
+| LM Studio | `lmstudio` | `lms server start`. |
+| Custom | `custom` | Any OpenAI-compatible server. Every field is unlocked and the wizard shows one line: "Custom providers: some features may not work." |
+
+Each preset lists the features it supports (streaming, usage, tools, vision,
+embeddings, prefix caching and so on). The wizard shows them as tags on each
+runtime.
+
+## Model cards and launch profiles
+
+A model card describes one model: context length, architecture, licence,
+whether it is gated, and the artifacts available (GGUF quants with size and
+SHA-256, AWQ, BF16). The broker fetches cards from Hugging Face (the token goes
+only to `huggingface.co`, with no redirects) and caches them for a day.
+Keleustes keeps a copy so the screens work while the broker is offline. The
+README text is display only. It never reaches a model or the audit ledger.
+
+A launch profile is a saved way to serve a card: runtime, artifact, the
+preset's fields, environment, an optional sandbox, and whether it is the
+preferred profile. A provider points at one profile. Switching profiles stops
+the server and starts the other one under the same served model name, so belai
+profiles and grants stay valid.
+
+Built-in profiles (`kls-broker profiles`):
+
+| Profile | Runtime | Preferred |
+| --- | --- | --- |
+| `gemma-4-e4b-llama-vulkan-q4km` | llama-server, Q4_K_M, 128K context | yes |
+| `gemma-4-e4b-vllm-rocm-awq` | vLLM ROCm, AWQ | no |
+| `gemma-4-e4b-vllm-rocm-bf16` | vLLM ROCm, BF16 | no |
+| `gemma-4-e4b-vllm-cpu-bf16` | vLLM CPU, BF16 | no |
+| `gemma-4-e2b-*` | the same four for Gemma 4 E2B | llama-server |
+
+Built-in profiles are read only. Save a copy to change one.
+
+## Sandbox
+
+When the broker finds a working `bwrap`, a profile may set `sandbox: bwrap`
+and the server runs inside bubblewrap: its own PID, IPC and user namespaces,
+`/usr` and `/etc/ssl` read only, the model directory read only, a writable
+cache and tmp directory, and only the GPU device nodes it needs (`/dev/dri`,
+plus `/dev/kfd` for ROCm). Credential directories in the home directory
+(`~/.ssh`, `~/.aws`, `~/.config/gh` and others) are hidden, and credential
+files such as `~/.netrc` read as empty. The network is shared so the server can
+bind its port. A profile that asks for the sandbox on a broker without `bwrap`
+refuses to start; it never runs unsandboxed instead. The screens show a
+"sandbox" tag on the profile and on the running server.
+
+Every server, sandboxed or not, gets a scrubbed environment: provider keys,
+cloud credentials, forge tokens, the SSH and GPG agents and the session bus are
+removed. `HF_TOKEN` is added only for a gated download.
+
+## Set up a broker
+
+1. On the model machine:
+
+   ```sh
+   curl -fsSL https://raw.githubusercontent.com/Vulnesis/keleustes/main/install.sh | sh -s -- --broker --install-dir ~/.local/bin
+   ```
+
+2. In Keleustes open **Local models** and choose **Add broker**, or run
+   `keleustes token new --broker`. The token lasts 30 minutes.
+3. On the model machine, pass the token on stdin, never as an argument:
+
+   ```sh
+   kls-broker join          # paste the token, then Ctrl-D
+   kls-broker run           # link to Keleustes and serve on 127.0.0.1:18090
+   ```
+
+The Add broker panel follows the steps (token issued, joined, linked, GPU
+found, ready) from the broker's own reports. Each broker card shows the link
+state, version, the sandbox tag, GPU memory, the runtimes found on PATH, each
+server's state with context length and tokens per second, and downloads in
+progress.
+
+A broker certificate can call `Node.Link`, `Host.*`, `Sessions.Audit` and
+`Broker.*` only. A belai host's certificate cannot call `Broker.*`. Brokers
+take no dispatch and are not listed in New session.
+
+## Providers
+
+The wizard creates a provider: pick a profile (or a runtime and model), a
+broker, an id and how hosts reach it. On first save Keleustes creates a client
+key, shows it once, and stores it in the vault as provider `local-<id>` with
+environment name `KLS_LOCAL_<ID>_KEY`. The broker receives only the key's
+SHA-256. **Rotate key** replaces it the same way.
+
+| Action | What happens |
+| --- | --- |
+| On | `server_start` host action with the profile and key hashes |
+| Off | `server_stop` |
+| Switch profile | `profile_switch` (same served name) |
+| belai dispatch on | the provider document is saved in the library and installed on every belai host that takes `library_install`; dispatches naming `local-<id>` carry its key in the grant |
+| belai dispatch off | dispatches stop carrying the key; relayed calls are refused |
+| Remove | only for a provider that is off |
+
+Every action goes through the host action path: kill switch, A2A, policy and
+audit. The same operations are on the command line:
+
+```sh
+keleustes llm brokers
+keleustes llm add gemma --broker <node-id> --profile gemma-4-e2b-llama-vulkan-q4km
+keleustes llm enable gemma
+keleustes llm dispatch gemma on
+keleustes llm switch gemma gemma-4-e2b-vllm-cpu-bf16
+keleustes llm rotate-key gemma
+```
+
+## How belai reaches a model
+
+The provider document installed on a host has kind `keleustes-broker` and
+API `openai-chat`. Its base URL is one of:
+
+- the broker's own address plus `/v1` (`reach: direct`), when hosts can reach
+  it;
+- `keleustes-relay://<id>` (`reach: relay`), when they cannot. belai sends the
+  request over its existing mTLS link with `Llm.Complete`; Keleustes checks
+  the kill switch and that the provider is offered, drops any `authorization`
+  header the host sent, adds the client key from the vault, and forwards the
+  request down the broker's `Broker.Relay` stream.
+
+Only allow-listed paths (`/v1/chat/completions`, `/v1/completions`,
+`/v1/embeddings`, `/v1/responses`, `/v1/models`, `/v1/nonces`) and headers (`content-type`,
+`accept`, `traceparent`, `x-belai-session-id`, `x-vulnetix-nonce-mode`) cross
+the relay. A grant never carries a base URL.
+
+## Nonce protocol
+
+The proxy serves `GET /v1/nonces` (HMAC-signed nonces, 24 hour expiry, modes
+`observe`, `enforce` and `canonical`) and reads `X-Vulnetix-Nonce-Mode` on each
+request: observe reports, enforce strips blocks with an unknown or failing
+nonce, canonical strips them and rewrites the rest in canonical form. The
+`X-Vulnetix-Firewall-Nonce` response header reports the counts. Tampered
+blocks are an audit fact (`broker.nonce_tampered`).
+
+## Logs, metrics and audit
+
+The broker sends its own log and every server's stdout and stderr with
+`Broker.Logs`, numbered per source, and spills to disk while offline. Keleustes
+scrubs each line (tokens, bearer values, `hf_` and `sk-` keys), stores it for
+`llm.log_retention_days` (default 14), and runs a closed table of patterns over
+it:
+
+- out of memory, GPU errors, unsupported model, load failures and a busy port
+  become audit facts;
+- vLLM throughput and KV cache lines and llama.cpp eval speed and context size
+  become metrics, kept `llm.metrics_retention_days` (default 30).
+
+Raw lines never enter the audit ledger. Per-request usage rides on the same
+stream and is added to the usage table under source `broker` at zero cost. The
+**Local models** screen has a log tail with a source filter and search.
+
+## Session titles
+
+With a provider set in `llm.naming.provider` (or `llm.default_provider`) and
+`llm.naming.enabled` not `false`, a dispatched session with a prompt and no
+title gets one from the model: at most 64 printable ASCII characters, no
+leading dash, 4 second limit. Any failure uses the first line of the prompt.
+The title travels in `Dispatch.title` to hosts that advertise `title`; belai
+uses it as the session name and passes it to a harness that takes a name flag.
+
+```sh
+keleustes llm title "fix the login redirect after the OAuth callback"
+```
+
+## Running a profile without Keleustes
+
+For a quick check on the model machine:
+
+```sh
+kls-broker probe
+kls-broker pull unsloth/gemma-4-E2B-it-GGUF --format gguf --quant Q4_K_M
+KLS_BROKER_KEY=test kls-broker serve --seed gemma-4-e2b-llama-vulkan-q4km
+curl -s -H 'authorization: Bearer test' localhost:18090/v1/models
+```
+
+`kls-broker plan --seed <id>` prints the argv a profile would run. `serve`
+prints server lines to stderr as `[source] text`.
+
+## Settings
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `llm.default_provider` | unset | provider Keleustes uses for its own calls |
+| `llm.naming.enabled` | `true` | draw session titles from a model |
+| `llm.naming.provider` | unset | provider for titles (falls back to the default) |
+| `llm.log_retention_days` | 14 | broker log lines |
+| `llm.metrics_retention_days` | 30 | broker metrics and per-request usage |
+
+A gated model needs a vault provider `huggingface` with environment name
+`HF_TOKEN`. It is granted to a broker only for `card_fetch`, `model_pull`,
+`server_start`, `server_restart` and `profile_switch`.

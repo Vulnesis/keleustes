@@ -18,6 +18,7 @@ pub mod knowledge;
 pub mod library;
 pub mod library_search;
 pub mod memory;
+pub mod models;
 pub(crate) mod project_overrides;
 pub mod repos;
 pub mod runs;

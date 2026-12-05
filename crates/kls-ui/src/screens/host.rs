@@ -1976,6 +1976,7 @@ impl HostScreen {
         let now = kls_store::now_ms();
         let node = view.node.clone().unwrap_or_else(|| kls_store::Node {
             id: self.node_id.clone(),
+            kind: "node".into(),
             name: String::new(),
             host: Default::default(),
             cert_serial: String::new(),

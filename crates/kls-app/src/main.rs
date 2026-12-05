@@ -15,6 +15,7 @@ mod control;
 mod desktop;
 mod forge_cmd;
 mod host_cmd;
+mod llm_cmd;
 mod menu_entry;
 mod tray;
 
@@ -77,6 +78,11 @@ enum Cmd {
     Host {
         #[command(subcommand)]
         cmd: host_cmd::HostCmd,
+    },
+    /// Local model brokers and providers (kls-broker).
+    Llm {
+        #[command(subcommand)]
+        cmd: llm_cmd::LlmCmd,
     },
     /// Add Keleustes to the Linux application menu (and keleustes:// links)
     /// for this user, with the entry running this binary by absolute path.
@@ -144,6 +150,9 @@ enum TokenCmd {
         /// Minutes until it expires (default: the node.token_ttl_minutes setting, else 15).
         #[arg(long)]
         ttl_minutes: Option<i64>,
+        /// A token for a local model broker (kls-broker join) instead of a belai host.
+        #[arg(long)]
+        broker: bool,
     },
 }
 
@@ -291,6 +300,7 @@ fn kind_of(cmd: &Cmd) -> (String, bool) {
         Cmd::Github { .. } => ("github.login".into(), true),
         Cmd::Forge { .. } => (sub("forge"), false),
         Cmd::Host { .. } => (sub("host"), false),
+        Cmd::Llm { .. } => (sub("llm"), false),
         Cmd::Contract { .. } => ("contract".into(), false),
         Cmd::InstallDesktop { .. } => ("install-desktop".into(), true),
         Cmd::AnalyzeUsage { .. } => ("analyze-usage".into(), false),
@@ -302,7 +312,12 @@ async fn run_verb(cmd: &Cmd, core: &Core, hub: &kls_node::Hub, ctx: &ax::Ctx) ->
     use serde_json::json;
     match cmd {
         Cmd::Token {
-            cmd: TokenCmd::New { label, ttl_minutes },
+            cmd:
+                TokenCmd::New {
+                    label,
+                    ttl_minutes,
+                    broker,
+                },
         } => {
             let ttl_minutes = match ttl_minutes {
                 Some(m) => *m,
@@ -313,13 +328,26 @@ async fn run_verb(cmd: &Cmd, core: &Core, hub: &kls_node::Hub, ctx: &ax::Ctx) ->
                     .and_then(|v| v.trim().parse().ok())
                     .unwrap_or(15),
             };
-            let t = hub.mint_token(label, ttl_minutes * 60_000).await?;
+            let kind = if *broker { "broker" } else { "node" };
+            let t = hub
+                .mint_token_kind(label, ttl_minutes * 60_000, "owner", kind)
+                .await?;
             ctx.out(&t.token);
-            eprintln!(
-                "Single use, expires in {ttl_minutes} min. On the host run: /connect <token> in belai, or belai connect <token>"
+            let next = if *broker {
+                eprintln!(
+                    "Single use, expires in {ttl_minutes} min. On the GPU host run: kls-broker join (paste the token on stdin), then kls-broker run"
+                );
+                "kls-broker join".to_string()
+            } else {
+                eprintln!(
+                    "Single use, expires in {ttl_minutes} min. On the host run: /connect <token> in belai, or belai connect <token>"
+                );
+                format!("belai connect {}", t.token)
+            };
+            let mut d = ax::Done::data(
+                json!({ "token": t.token, "ttlMinutes": ttl_minutes, "kind": kind }),
             );
-            let mut d = ax::Done::data(json!({ "token": t.token, "ttlMinutes": ttl_minutes }));
-            d.next = vec![format!("belai connect {}", t.token)];
+            d.next = vec![next];
             Ok(d)
         }
         Cmd::Nodes {
@@ -413,6 +441,7 @@ async fn run_verb(cmd: &Cmd, core: &Core, hub: &kls_node::Hub, ctx: &ax::Ctx) ->
         Cmd::Github { .. }
         | Cmd::Forge { .. }
         | Cmd::Host { .. }
+        | Cmd::Llm { .. }
         | Cmd::Open { .. }
         | Cmd::Contract { .. }
         | Cmd::InstallDesktop { .. } => Err(anyhow::anyhow!("handled in main")),
@@ -530,6 +559,7 @@ fn main() -> Result<()> {
             Cmd::Github { cmd } => Some(rt.block_on(github_cmd(&core, cmd))),
             Cmd::Forge { cmd } => Some(rt.block_on(forge_cmd::run(&core, cmd))),
             Cmd::Host { cmd } => Some(rt.block_on(host_cmd::run(&core, cmd))),
+            Cmd::Llm { cmd } => Some(rt.block_on(llm_cmd::run(&core, cmd))),
             _ => None,
         };
         let code = match foreign {

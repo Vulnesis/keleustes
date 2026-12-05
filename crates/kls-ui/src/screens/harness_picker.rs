@@ -560,6 +560,7 @@ mod tests {
         let now = 10 * 86_400_000;
         let node = |id: &str, rc: bool, seen: Option<i64>, at: i64| Node {
             id: id.into(),
+            kind: "node".into(),
             name: id.into(),
             host: kls_store::HostInfo {
                 capabilities: kls_store::Capabilities {

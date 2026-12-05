@@ -3,6 +3,7 @@
 
 pub mod attention;
 pub mod board;
+pub mod broker;
 pub mod fleet;
 pub mod forge;
 pub mod gateway;

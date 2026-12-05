@@ -125,6 +125,30 @@ pub async fn retention_at(core: &Core, now: i64) -> Result<(u64, usize)> {
     let events = s.prune_events(now - days * DAY_MS, cursor).await?;
     // Host action output lines (host-management R6), 30 days.
     let lines = s.prune_host_action_lines(now - HOST_LINES_KEEP_MS).await?;
+    // Broker log lines, metrics and per-request usage (docs/local-llm.md).
+    let llm_days = |key: &'static str, def: i64| async move {
+        s.setting(key)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .filter(|d| *d >= 1)
+            .unwrap_or(def)
+    };
+    let log_days = llm_days(
+        crate::llm::settings::LOG_RETENTION_DAYS,
+        crate::llm::DEFAULT_LOG_RETENTION_DAYS,
+    )
+    .await;
+    let metric_days = llm_days(
+        crate::llm::settings::METRICS_RETENTION_DAYS,
+        crate::llm::DEFAULT_METRICS_RETENTION_DAYS,
+    )
+    .await;
+    let broker_lines = s.prune_broker_logs(now - log_days * DAY_MS).await?;
+    s.prune_broker_metrics(now - metric_days * DAY_MS).await?;
+    s.prune_llm_usage(now - metric_days * DAY_MS).await?;
+    let lines = lines + broker_lines;
     let mut sessions = 0;
     let keep = s
         .setting(keys::PERSISTENCE_RETENTION)
