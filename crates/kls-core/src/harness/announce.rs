@@ -176,7 +176,7 @@ impl Core {
         let mut online: BTreeMap<String, bool> = BTreeMap::new();
         let ttl = self.ack_ttl_ms().await?;
         let bid = if id.is_empty() {
-            format!("a2a-{}", uuid::Uuid::now_v7().simple())
+            crate::board::new_a2a_id()
         } else {
             id.to_string()
         };
@@ -212,7 +212,7 @@ impl Core {
                 expires_at: now + ttl,
             };
             let delivery = reachable.then(|| A2aMessage {
-                id: format!("a2a-{}", uuid::Uuid::now_v7().simple()),
+                id: crate::board::new_a2a_id(),
                 from: from.into(),
                 to: p.agent_id.clone(),
                 thread_id: bid.clone(),
