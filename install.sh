@@ -615,6 +615,14 @@ main() {
 
   [ "$OS" = "linux" ] && linux_runtime_deps
 
+  # The application-menu entry and keleustes:// links, for this user. It
+  # names the binary by absolute path: a desktop session's PATH rarely holds
+  # INSTALL_DIR. Skipped as root (it would land in root's home) and for
+  # releases before the verb existed; the window also writes it at start.
+  if [ "$OS" = "linux" ] && [ "$(id -u)" != "0" ]; then
+    "$BINARY_PATH" install-desktop 2>/dev/null | sed 's/^/info: /' || true
+  fi
+
   case ":${PATH}:" in
     *":${INSTALL_DIR}:"*) ;;
     *)

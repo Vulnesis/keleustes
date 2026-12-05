@@ -15,6 +15,7 @@ mod control;
 mod desktop;
 mod forge_cmd;
 mod host_cmd;
+mod menu_entry;
 mod tray;
 
 #[derive(Parser)]
@@ -76,6 +77,14 @@ enum Cmd {
     Host {
         #[command(subcommand)]
         cmd: host_cmd::HostCmd,
+    },
+    /// Add Keleustes to the Linux application menu (and keleustes:// links)
+    /// for this user, with the entry running this binary by absolute path.
+    /// The window does this at start; packaged installs keep their own entry.
+    InstallDesktop {
+        /// Replace an entry keleustes did not write.
+        #[arg(long)]
+        force: bool,
     },
     /// The machine-readable CLI contract: verbs, exit codes, error codes and
     /// JSON Schemas. Trust it over the docs.
@@ -283,6 +292,7 @@ fn kind_of(cmd: &Cmd) -> (String, bool) {
         Cmd::Forge { .. } => (sub("forge"), false),
         Cmd::Host { .. } => (sub("host"), false),
         Cmd::Contract { .. } => ("contract".into(), false),
+        Cmd::InstallDesktop { .. } => ("install-desktop".into(), true),
         Cmd::AnalyzeUsage { .. } => ("analyze-usage".into(), false),
     }
 }
@@ -404,7 +414,8 @@ async fn run_verb(cmd: &Cmd, core: &Core, hub: &kls_node::Hub, ctx: &ax::Ctx) ->
         | Cmd::Forge { .. }
         | Cmd::Host { .. }
         | Cmd::Open { .. }
-        | Cmd::Contract { .. } => Err(anyhow::anyhow!("handled in main")),
+        | Cmd::Contract { .. }
+        | Cmd::InstallDesktop { .. } => Err(anyhow::anyhow!("handled in main")),
     }
 }
 
@@ -472,6 +483,13 @@ fn main() -> Result<()> {
             v
         };
         let code = rt.block_on(ax::finish(ctx, None, Ok(ax::Done::data(data))));
+        std::process::exit(code);
+    }
+    // The menu entry needs no data directory either.
+    if let (Some(Cmd::InstallDesktop { force }), Some(ctx)) = (&cli.cmd, &verb) {
+        let out = menu_entry::install(*force);
+        ctx.out(out.describe());
+        let code = rt.block_on(ax::finish(ctx, None, Ok(ax::Done::data(out.json()))));
         std::process::exit(code);
     }
     // Under --json, a failure to open the data directory is an envelope too.
@@ -582,6 +600,9 @@ fn main() -> Result<()> {
         })?;
         return Ok(());
     }
+
+    // The application-menu entry for installs that ship only the binary.
+    menu_entry::install_on_start();
 
     // Deep links from `keleustes open` and notification clicks (M6).
     let (links_tx, mut links_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
