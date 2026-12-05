@@ -386,7 +386,7 @@ impl Supervisor {
     pub fn plan_for(&self, p: &LaunchProfile, port: u16) -> Result<LaunchPlan> {
         let p = &self.effective(p);
         let sandbox = if p.sandbox == SandboxMode::Bwrap {
-            self.bwrap_spec()
+            self.bwrap_spec().map(|s| with_local_model(s, p))
         } else {
             None
         };
@@ -1184,6 +1184,26 @@ pub async fn cleanup_container(p: &LaunchProfile) {
     }
 }
 
+/// A profile whose model is a file or snapshot outside the broker's own
+/// models directory still has to see it: the sandbox mounts a fresh `/tmp`
+/// and binds only the broker's directories back. The model's directory (a
+/// file's parent) is bound read-only. Hidden paths are mounted after the
+/// binds, so this cannot re-expose a credential directory.
+fn with_local_model(mut s: BwrapSpec, p: &LaunchProfile) -> BwrapSpec {
+    if let ModelSource::Local { path } = &p.model {
+        let path = Path::new(path);
+        let dir = if path.is_dir() {
+            Some(path)
+        } else {
+            path.parent()
+        };
+        if let Some(d) = dir.filter(|d| d.is_absolute() && d.parent().is_some()) {
+            s.read_only.push(d.display().to_string());
+        }
+    }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1315,5 +1335,45 @@ mod tests {
         assert_eq!(s.tok_s(), 3.0);
         assert_eq!(s.requests.load(Ordering::Relaxed), 4);
         assert_eq!(s.errors.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_sandboxed_local_model_outside_the_store_is_bound_read_only() {
+        let d = tempfile::tempdir().unwrap();
+        let model = d.path().join("m.gguf");
+        std::fs::write(&model, b"x").unwrap();
+        let spec = BwrapSpec {
+            bwrap: "/usr/bin/bwrap".into(),
+            read_only: vec!["/data/models".into()],
+            writable: vec![],
+            hidden: vec![],
+            gpu: Default::default(),
+            chdir: None,
+        };
+        let mut p: LaunchProfile = serde_json::from_value(serde_json::json!({
+            "id": "x", "name": "x", "runtime": "llama-server",
+            "model": {"type": "local", "path": model.display().to_string()},
+            "served_model_name": "m", "sandbox": "bwrap"
+        }))
+        .unwrap();
+        let s = with_local_model(spec.clone(), &p);
+        assert_eq!(
+            s.read_only,
+            vec!["/data/models".to_string(), d.path().display().to_string()]
+        );
+        // A snapshot directory is bound itself; the filesystem root never is.
+        p.model = ModelSource::Local {
+            path: d.path().display().to_string(),
+        };
+        assert_eq!(
+            with_local_model(spec.clone(), &p).read_only[1],
+            d.path().display().to_string()
+        );
+        p.model = ModelSource::Local {
+            path: "/m.gguf".into(),
+        };
+        assert_eq!(with_local_model(spec.clone(), &p).read_only.len(), 1);
+        p.model = ModelSource::Named { id: "m".into() };
+        assert_eq!(with_local_model(spec, &p).read_only.len(), 1);
     }
 }
