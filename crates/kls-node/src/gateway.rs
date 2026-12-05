@@ -428,6 +428,39 @@ async fn check_dispatch(core: &Core, node: &Node, spec: &DispatchSpec) -> Result
             node.name
         ));
     }
+    let native_opts = [
+        kls_core::native::OPT_CONFIRM,
+        kls_core::native::OPT_TELEPORT_ID,
+    ];
+    if spec.native_adopt.is_empty() && native_opts.iter().any(|k| spec.options.contains_key(*k)) {
+        return Err("native adoption options come with native_adopt".into());
+    }
+    if !spec.native_adopt.is_empty() {
+        if !kls_core::native::adopts(node) {
+            return Err(format!(
+                "node {} does not adopt native sessions (update Belai on the host)",
+                node.name
+            ));
+        }
+        if kind != "session"
+            || spec.harness.is_empty()
+            || spec.native_key.is_empty()
+            || !matches!(
+                spec.native_adopt.as_str(),
+                "resume" | "follow" | "teleport_in"
+            )
+        {
+            return Err("a native adoption is a harness session naming the native session".into());
+        }
+        if spec.native_adopt == "teleport_in"
+            && spec
+                .options
+                .get(kls_core::native::OPT_TELEPORT_ID)
+                .is_none_or(|t| t.is_empty())
+        {
+            return Err("a teleport_in dispatch names its teleport".into());
+        }
+    }
     if !winds_down(spec) {
         let origin = match &spec.trigger {
             Some(t) if t.source == "node" => format!("node:{}", t.origin_node),
@@ -642,8 +675,6 @@ pub(crate) fn dispatch_pb(
         }),
         worker_id: s.worker_id,
         session_id: s.session_id,
-        native_adopt: String::new(),
-        native_key: String::new(),
         control: s.control.map(|c| pb::CrewControl {
             run: c.run,
             op: c.op,
@@ -704,6 +735,8 @@ pub(crate) fn dispatch_pb(
             .map(crate::sessions::attachment_pb)
             .collect(),
         title: s.title,
+        native_adopt: s.native_adopt,
+        native_key: s.native_key,
     }
 }
 

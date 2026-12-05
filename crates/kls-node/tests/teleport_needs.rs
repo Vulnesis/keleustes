@@ -3,7 +3,9 @@
 //! them to the target in the download header resolved against the library
 //! and installs them there (belai-counterparts #17), every step through
 //! `hosts::library_dispatch` (kill switch, A2A blackout, audit). A
-//! third-party harness session is refused, audited (harnesses.md C4.7).
+//! running third-party harness session is refused, audited (harnesses.md
+//! C4.7), native header or not; native adoption has its own tests
+//! (native_adopt.rs).
 #![allow(dead_code)]
 
 use base64::Engine;
@@ -600,6 +602,18 @@ async fn a_harness_session_is_refused_and_audited() {
     assert!(core.store().teleports(10).await.unwrap().is_empty());
     assert!(ledger_has(&core, "teleport of harness session hs refused").await);
     assert!(ledger_has(&core, &format!("node:{}", a.id)).await);
+    // The narrowed refusal: a native header does not carry a running
+    // harness session past it (only the owner's native adoption moves one).
+    let mut forged = header("hs", &b.id, &body, vec![]);
+    forged.native = Some(pb::NativeBundleMeta {
+        harness: "claude-code".into(),
+        key: "a".repeat(64),
+        ..Default::default()
+    });
+    let e = upload(&a, parts("", forged, &body, 4)).await.unwrap_err();
+    assert_eq!(e.code(), tonic::Code::InvalidArgument);
+    assert!(core.store().teleports(10).await.unwrap().is_empty());
+    assert!(ledger_has(&core, "native.teleport refused").await);
     // And from the console: refused before any job leaves.
     let e = core.teleport_request("hs", &a.id, &b.id).await.unwrap_err();
     assert!(

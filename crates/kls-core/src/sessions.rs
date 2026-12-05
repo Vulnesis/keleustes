@@ -457,6 +457,12 @@ impl Core {
         if !s.is_open() {
             return Err(refuse(Refusal::Ended));
         }
+        // A followed native session is a read-only mirror (native adoption).
+        if self.native_read_only(session_id).await? {
+            return Err(refuse(Refusal::Invalid(
+                "a followed native session is read-only".into(),
+            )));
+        }
         match &body {
             InboxBody::Prompt { text, .. } if text.trim().is_empty() => {
                 return Err(refuse(Refusal::Invalid("prompt is empty".into())));

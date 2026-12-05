@@ -76,9 +76,13 @@ pub mod keys {
     pub const LAST_VERIFY: &str = "audit.last_verify";
 }
 
-/// Why a third-party harness session is never teleported (harnesses.md C4.7).
-pub const HARNESS_TELEPORT_REFUSAL: &str = "a third-party harness session cannot be teleported: \
-its transcript and state live in the harness's own files on its host";
+/// Why a running third-party harness session is never teleported
+/// (harnesses.md C4.7). Only a native session that is not live, of a dialect
+/// its host can export, moves, and only as a native adoption
+/// ([`crate::native`]: `TeleportHeader.native` set, asked for by the owner).
+pub const HARNESS_TELEPORT_REFUSAL: &str = "a running third-party harness session cannot be teleported: \
+its transcript and state are in use by the harness on its host; once it has ended, adopt its \
+native session and teleport that";
 
 /// Largest teleport bundle accepted.
 pub const TELEPORT_MAX_BYTES: u64 = 256 * 1024 * 1024;
@@ -641,7 +645,7 @@ impl Core {
 
     // ---- teleports -----------------------------------------------------------
 
-    async fn teleport_retention_ms(&self) -> Result<i64> {
+    pub(crate) async fn teleport_retention_ms(&self) -> Result<i64> {
         let h = self
             .store()
             .setting(keys::TELEPORT_RETENTION_HOURS)
@@ -652,7 +656,7 @@ impl Core {
         Ok(h * 3_600_000)
     }
 
-    async fn live_node(&self, id: &str) -> Result<kls_store::Node> {
+    pub(crate) async fn live_node(&self, id: &str) -> Result<kls_store::Node> {
         match self.store().node(id).await? {
             Some(n) if n.revoked_at.is_none() => Ok(n),
             Some(_) => Err(refuse(TeleportRefusal::Invalid(format!(
@@ -664,7 +668,7 @@ impl Core {
         }
     }
 
-    async fn emit_teleport(&self, kind: &str, t: &Teleport) -> Result<()> {
+    pub(crate) async fn emit_teleport(&self, kind: &str, t: &Teleport) -> Result<()> {
         self.emit(
             kind,
             &t.id,
@@ -760,6 +764,165 @@ impl Core {
             });
         }
         Ok(t)
+    }
+
+    /// Asks `from_node` to bundle a native harness session for `to_node`
+    /// (native adoption; [`crate::native`] has checked the session and both
+    /// nodes). The teleport's session id is `native:<key>`; its metadata is
+    /// kept under [`crate::native::teleport_key`] until the bundle is stored.
+    /// The origin gets a `teleport` job whose payload names `nativeKey`
+    /// (and no `sessionId`) and the target directory `dstCwd`.
+    pub async fn teleport_request_native(
+        &self,
+        from_node: &str,
+        to_node: &str,
+        row: &kls_store::native::NativeSession,
+        meta: &crate::native::TeleportNative,
+    ) -> Result<Teleport> {
+        if from_node == to_node {
+            return Err(refuse(TeleportRefusal::Invalid(
+                "a teleport moves a session to another node".into(),
+            )));
+        }
+        let session_id = format!("{}{}", crate::native::TELEPORT_PREFIX, row.key);
+        crate::control::check(
+            self,
+            "job",
+            &session_id,
+            &format!("teleport:{from_node}->{to_node}"),
+        )
+        .await?;
+        self.live_node(from_node).await?;
+        self.live_node(to_node).await?;
+        let now = now_ms();
+        let title = if row.title.is_empty() {
+            format!("{} session", row.harness)
+        } else {
+            row.title.clone()
+        };
+        let t = Teleport {
+            id: uuid::Uuid::now_v7().to_string(),
+            session_id: session_id.clone(),
+            from_node: from_node.into(),
+            to_node: to_node.into(),
+            title,
+            status: "requested".into(),
+            created_at: now,
+            expires_at: now + self.teleport_retention_ms().await?,
+            ..Default::default()
+        };
+        self.store()
+            .set_setting(
+                &crate::native::teleport_key(&t.id),
+                &serde_json::to_string(meta)?,
+            )
+            .await?;
+        self.store().insert_teleport(&t).await?;
+        self.emit_teleport(kinds::TELEPORT_REQUESTED, &t).await?;
+        if let Ok(g) = self.gateway() {
+            let core = self.clone();
+            let t2 = t.clone();
+            let (native_key, dst_cwd) = (meta.key.clone(), meta.dst_cwd.clone());
+            tokio::spawn(async move {
+                // belai's native form: nativeKey in place of sessionId.
+                let payload = json!({ "task": "teleport_upload", "teleportId": t2.id,
+                                      "nativeKey": native_key, "dstCwd": dst_cwd,
+                                      "toNode": t2.to_node });
+                let r = g
+                    .job(
+                        Some(&t2.from_node),
+                        "teleport",
+                        &payload.to_string(),
+                        crate::JobNeeds::default(),
+                        TELEPORT_UPLOAD_TIMEOUT_MS,
+                    )
+                    .await;
+                let err = match r {
+                    Ok(o) if o.status == "ok" => return,
+                    Ok(o) if !o.error.is_empty() => format!("{}: {}", o.status, o.error),
+                    Ok(o) => o.status,
+                    Err(e) => format!("{e:#}"),
+                };
+                if let Ok(Some(cur)) = core.store().teleport(&t2.id).await
+                    && cur.status == "requested"
+                {
+                    let _ = core.teleport_fail(&t2.id, &err).await;
+                }
+            });
+        }
+        Ok(t)
+    }
+
+    /// Checks a native upload (`TeleportHeader.native` set) from `node_id`
+    /// against the teleport the owner asked for: it must name a requested
+    /// native teleport from this node (a node never starts one itself), for
+    /// the same session and dialect, and the session must still be reported
+    /// teleportable and not live. A refusal is emitted and audited.
+    pub async fn teleport_native_check(
+        &self,
+        node_id: &str,
+        teleport_id: &str,
+        header_key: &str,
+        header_format: &str,
+    ) -> Result<()> {
+        let why = async {
+            if teleport_id.is_empty() {
+                return Some("a native session teleport is asked for from Keleustes".to_string());
+            }
+            let t = self.store().teleport(teleport_id).await.ok().flatten()?;
+            let meta = self.teleport_native(teleport_id).await.ok().flatten();
+            let Some(meta) = meta else {
+                return Some("the teleport is not a native session teleport".into());
+            };
+            if t.from_node != node_id
+                || crate::native::native_teleport_key(&t.session_id) != Some(meta.key.as_str())
+            {
+                return Some("the upload names another session".into());
+            }
+            if !header_key.eq_ignore_ascii_case(&meta.key)
+                || (!header_format.is_empty() && header_format != meta.format)
+            {
+                return Some("the bundle names another native session".into());
+            }
+            match self
+                .store()
+                .native_session(node_id, &meta.key)
+                .await
+                .ok()
+                .flatten()
+            {
+                None => Some("the node no longer reports that native session".into()),
+                Some(r) if r.live == "live" => Some(crate::native::LIVE_REFUSAL.into()),
+                Some(r) if !r.teleportable => Some(if r.refusal.is_empty() {
+                    "this harness's sessions cannot be teleported".into()
+                } else {
+                    r.refusal
+                }),
+                Some(_) => None,
+            }
+        }
+        .await;
+        let Some(why) = why else { return Ok(()) };
+        let data = json!({ "teleportId": teleport_id, "fromNode": node_id, "key": header_key,
+                           "origin": format!("node:{node_id}"), "reason": why, "outcome": "refused" });
+        let ev = self.emit(kinds::TELEPORT_REFUSED, teleport_id, &data).await;
+        let _ = self
+            .audit_record(LedgerDraft {
+                ref_key: ev.ok().map(|e| format!("event:{}", e.id)),
+                kind: "native".into(),
+                actor: format!("node:{node_id}"),
+                actor_kind: "host".into(),
+                msg: format!("native.teleport refused: {why}"),
+                subject: json!({ "teleport": teleport_id, "key": header_key }),
+                payload: data,
+                node_id: node_id.into(),
+                ..Default::default()
+            })
+            .await;
+        if !teleport_id.is_empty() {
+            let _ = self.teleport_fail(teleport_id, &why).await;
+        }
+        Err(refuse(TeleportRefusal::Invalid(why)))
     }
 
     /// Refuses a teleport of a third-party harness session (harnesses.md

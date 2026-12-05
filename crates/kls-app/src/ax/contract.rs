@@ -262,6 +262,12 @@ fn data_doc(verb: &str) -> &'static str {
             "{broadcastId, recipients: [{agentId, nodeName, harness, status, ackId, at}]}; status pending, noop, plan, expired or unreachable"
         }
         "nodes list" => "{nodes: [{id, name, hostname, belaiVersion, state, lastSeenAt}]}",
+        "sessions native" => {
+            "{nodeId, sessions: [{key, harness, nativeId, format, cwd, title, modifiedAt, size, turns, live, resumable, teleportable, cwdOffered, refusal}]}; title and refusal are untrusted host text"
+        }
+        "sessions adopt" => {
+            "{adoptionId, dispatchId, teleportId}: resume/follow queue a session dispatch; teleport asks the source for a bundle and the target continues it once stored"
+        }
         "contract" => "the contract (or one schema with --schema, the skill with --skill)",
         "analyze-usage" => "{findings: [finding], counts, appended}",
         "install-desktop" => {

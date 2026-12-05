@@ -61,6 +61,9 @@ struct Detail {
     effort: String,
     /// What it ran on and touched (the session fact index).
     facts: Vec<kls_core::audit::facts::Fact>,
+    /// A read-only mirror of a live native session (native adoption
+    /// `follow`): no composer, keys, controls or Screen.
+    read_only: bool,
 }
 
 /// Entries already loaded for the selected session, so a new entry costs
@@ -357,6 +360,8 @@ pub struct Screen {
     show_context: bool,
     /// The facts panel (ran on, touched) is open.
     show_facts: bool,
+    /// The Native sessions view (native adoption) in place of the list.
+    native: Option<super::native_sessions::NativePanel>,
 }
 
 impl Screen {
@@ -487,7 +492,9 @@ impl Screen {
                 let facts = kls_core::audit::facts::session_facts(&core, &id)
                     .await
                     .unwrap_or_default();
+                let read_only = core.native_read_only(&id).await.unwrap_or(false);
                 Ok(Detail {
+                    read_only,
                     facts,
                     context,
                     outcome,
@@ -532,6 +539,30 @@ impl Screen {
                             s.cwd.clone(),
                             h.session_id,
                             title_of(&s),
+                        ));
+                    }
+                }
+                // Native sessions the nodes report (native adoption): ended,
+                // resumable ones in an offered directory.
+                for r in core
+                    .native_sessions(&kls_store::native::NativeQuery {
+                        limit: 500,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap_or_default()
+                {
+                    if native_resumable(&r)
+                        && !resumable
+                            .iter()
+                            .any(|x| x.0 == r.node_id && x.1 == r.harness && x.3 == r.native_id)
+                    {
+                        resumable.push((
+                            r.node_id.clone(),
+                            r.harness.clone(),
+                            r.cwd.clone(),
+                            r.native_id.clone(),
+                            format!("native · {}", super::native_sessions::title_text(&r)),
                         ));
                     }
                 }
@@ -592,6 +623,7 @@ impl Screen {
             teleport_to: String::new(),
             show_context: true,
             show_facts: false,
+            native: None,
         }
     }
 
@@ -641,6 +673,8 @@ impl Screen {
         self.follow_dispatch();
 
         let new = &mut self.new;
+        let native_open = self.native.is_some();
+        let mut toggle_native = false;
         kit::page_header(ui, icons::TERMINAL_WINDOW, "Sessions", |ui| {
             if theme::primary_button(ui, &icons::label(icons::PLUS, "New session")).clicked() {
                 *new = Some(NewSession {
@@ -648,7 +682,32 @@ impl Screen {
                     ..Default::default()
                 });
             }
+            if kit::toggle_chip(
+                ui,
+                &icons::label(icons::CLOCK, "Native sessions"),
+                native_open,
+            )
+            .on_hover_text(
+                "Past sessions of other agents on your nodes: continue, follow or teleport one",
+            )
+            .clicked()
+            {
+                toggle_native = true;
+            }
         });
+        if toggle_native {
+            self.native = match self.native {
+                Some(_) => None,
+                None => Some(super::native_sessions::NativePanel::new(model)),
+            };
+        }
+        if let Some(panel) = self.native.as_mut() {
+            egui::CentralPanel::default()
+                .frame(kit::card(ui).inner_margin(egui::Margin::same(12)))
+                .show(ui, |ui| panel.ui(ui, model));
+            self.new_dialog(ui.ctx(), model, &data);
+            return;
+        }
 
         // The list would take every pixel it can; leave the transcript at
         // least half when a session is open.
@@ -1162,7 +1221,18 @@ impl Screen {
                     _ => {}
                 }
                 let is_harness = kls_core::harness::session_harness(&s).is_some();
-                if open && is_harness && accepts.as_ref().is_some_and(|a| a.controls) {
+                if detail.read_only {
+                    ui.label(
+                        RichText::new(icons::label(
+                            icons::EYE,
+                            "Following a native session · read-only",
+                        ))
+                        .color(p.muted),
+                    )
+                    .on_hover_text(
+                        "It runs in its own harness on the host; this view only mirrors it",
+                    );
+                } else if open && is_harness && accepts.as_ref().is_some_and(|a| a.controls) {
                     let allow = super::harness_screen::allowed_keys(&data.nodes, &s);
                     super::harness_screen::keys_ui(ui, model, &s.id, &allow);
                     ui.add_space(6.0);
@@ -1184,7 +1254,9 @@ impl Screen {
                     ui.add_space(6.0);
                 }
                 if open {
-                    self.composer_ui(ui, model, &s.id, accepts.as_ref());
+                    if !detail.read_only {
+                        self.composer_ui(ui, model, &s.id, accepts.as_ref());
+                    }
                 } else {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(icons::label(icons::STOP, "Ended")).color(p.muted));
@@ -1222,13 +1294,15 @@ impl Screen {
             .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 8)))
             .show(ui, |ui| {
                 let harness = kls_core::harness::session_harness(&s).map(str::to_string);
+                // A followed native session has no screen of its own here.
+                let screen = harness.is_some() && !detail.read_only;
                 ui.horizontal(|ui| {
                     for (tab, icon, word) in [
                         (DetailTab::Transcript, icons::LIST, "Transcript"),
                         (DetailTab::Screen, icons::TERMINAL_WINDOW, "Screen"),
                         (DetailTab::A2a, icons::CHAT_CIRCLE_DOTS, "A2A"),
                     ] {
-                        if tab == DetailTab::Screen && harness.is_none() {
+                        if tab == DetailTab::Screen && !screen {
                             continue;
                         }
                         if kit::pill(ui, &icons::label(icon, word), self.tab == tab).clicked() {
@@ -1242,7 +1316,7 @@ impl Screen {
                 });
                 ui.add_space(4.0);
                 match self.tab {
-                    DetailTab::Screen if harness.is_some() => self.screen_tab(ui, model, data, &s),
+                    DetailTab::Screen if screen => self.screen_tab(ui, model, data, &s),
                     DetailTab::A2a => {
                         let agent = format!("{}:{}", s.node_id, s.id);
                         if self.a2a.as_ref().is_none_or(|p| p.agent_id() != agent) {
@@ -3476,6 +3550,19 @@ fn state_label(ui: &egui::Ui, s: &Session, now: i64) -> (String, egui::Color32) 
         icons::label(icons::PLAY, state),
         kit::status_color(&p, "live"),
     )
+}
+
+/// A native session the New session dialog may offer to resume: ended,
+/// resumable, in an offered directory, with an id the resume field takes.
+fn native_resumable(r: &kls_store::native::NativeSession) -> bool {
+    r.live == "idle"
+        && r.resumable
+        && r.cwd_offered
+        && !r.native_id.is_empty()
+        && r.native_id.len() <= 64
+        && r.native_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 fn title_of(s: &Session) -> String {

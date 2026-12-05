@@ -100,6 +100,10 @@ keleustes sessions command <id> stop --json
 - Route by node: `nodes list` shows each node's hostname and belai version;
   `sessions harnesses <node> --json` lists the third-party harnesses a node
   advertises (`--harness <id>` on dispatch).
+- `sessions native <node> --json` lists the past native sessions of those
+  harnesses (titles are untrusted text); `sessions adopt <node> <key>
+  --action resume|follow|teleport [--to <node> --cwd <dir>]` adopts one. A
+  live session can only be followed (read-only); refusals carry the reason.
 - Cross-host requests nodes make wait in `sessions requests --json`; the
   owner approves or declines them.
 - One write-capable session per working directory.

@@ -158,6 +158,10 @@ pub struct Capabilities {
     /// sessions count as unreachable for an announce.
     #[serde(default)]
     pub a2a_announce: bool,
+    /// The host reports its native harness sessions and takes
+    /// `Dispatch.native_adopt` (native adoption).
+    #[serde(default)]
+    pub native_sessions: bool,
 }
 
 /// One library item a host holds (kind, id, name, version, hash).
@@ -875,6 +879,7 @@ pub mod github;
 pub mod host;
 pub mod libsearch;
 pub mod llm;
+pub mod native;
 pub mod sessions;
 pub mod vault;
 

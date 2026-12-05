@@ -201,7 +201,7 @@ impl Sessions for Svc {
     async fn upsert(&self, req: Request<pb::SessionUpsert>) -> Result<Response<pb::Ok>, Status> {
         let node = authenticate(&self.hub, &req).await?;
         let u = req.into_inner();
-        let upd = extras_of(&u);
+        let mut upd = extras_of(&u);
         let plan = crate::status::plan_limits_of(&u.plan_limits);
         let mut s = session_of(u);
         let sid = s.id.clone();
@@ -220,7 +220,18 @@ impl Sessions for Svc {
                 s.run_id = d.run_id;
             }
         }
+        let dispatch_id = s.dispatch_id.clone();
         core.session_upsert(&node, s).await.map_err(status)?;
+        // A native adoption's session: linked to its adoption, and a
+        // `follow` mirror admits no input whatever its host says.
+        if !dispatch_id.is_empty()
+            && core
+                .native_link_session(&node, &sid, &dispatch_id)
+                .await
+                .map_err(internal)?
+        {
+            upd.accepts = Some(kls_core::belai::Accepts::default());
+        }
         core.session_extras_apply(&node, &sid, upd)
             .await
             .map_err(status)?;
