@@ -2,9 +2,10 @@
 //!
 //! The title goes to harnesses that accept a name (belai's `{thread_name}`,
 //! checked against `ThreadNameShape`), so it is held to that shape here:
-//! printable ASCII, at most 64 characters, no leading dash. When naming is
-//! off, no provider is set, the model fails or its answer does not fit, the
-//! title is the first line of the prompt, cut to fit. The prompt is the
+//! letters, digits, space and `._:-`, starting with a letter or digit, at
+//! most 64 characters. When naming is off, no provider is set, the model
+//! fails or its answer does not fit, the title is the first line of the
+//! prompt, cut to fit. The prompt is the
 //! person's own text; the reply is model output and is only ever used as
 //! this short label.
 
@@ -20,13 +21,16 @@ pub const MAX_TITLE: usize = 64;
 const SYSTEM: &str = "You name chat sessions. Reply with a title of 3 to 7 words for the user's request. \
 Plain words only: no quotes, no punctuation at the end, no emoji, no explanation.";
 
-/// belai's `harness.ThreadNameShape` (printable ASCII, 1..=64, no leading
-/// dash), so a harness gets the title as given.
+/// belai's `harness.ThreadNameShape`, `^[A-Za-z0-9][A-Za-z0-9 ._:-]{0,63}$`, so
+/// a harness gets the title as given.
 pub fn fits(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= MAX_TITLE
-        && !s.starts_with('-')
-        && s.chars().all(|c| c.is_ascii_graphic() || c == ' ')
+    s.len() <= MAX_TITLE
+        && s.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && s.chars().all(allowed)
+}
+
+fn allowed(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '_' | ':' | '-')
 }
 
 /// Cleans a model's answer into a title, or None when nothing fits.
@@ -43,7 +47,7 @@ pub fn clean(reply: &str) -> Option<String> {
     let mut s: String = line
         .chars()
         .map(|c| {
-            if c.is_ascii_graphic() || c == ' ' {
+            if allowed(c) {
                 c
             } else {
                 ' '
@@ -53,13 +57,13 @@ pub fn clean(reply: &str) -> Option<String> {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    s = s
-        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '.' | ':' | '-' | ' '))
-        .to_string();
+    let edge = |c: char| !c.is_ascii_alphanumeric();
+    s = s.trim_start_matches(edge).to_string();
     if s.len() > MAX_TITLE {
         let cut = s[..MAX_TITLE].rfind(' ').unwrap_or(MAX_TITLE);
         s.truncate(cut);
     }
+    s = s.trim_end_matches(edge).to_string();
     fits(&s).then_some(s)
 }
 
@@ -140,6 +144,9 @@ mod tests {
         );
         assert_eq!(fallback("\u{1b}[31m"), "session");
         assert!(fits("ok title") && !fits("-x") && !fits(""));
+        assert_eq!(clean("Fix it, now!").as_deref(), Some("Fix it now"));
+        assert_eq!(clean("(draft) v2: plan").as_deref(), Some("draft v2: plan"));
+        assert!(!fits("bad;title") && !fits(" lead") && fits("a.b_c:d-e"));
     }
 
     #[tokio::test]
