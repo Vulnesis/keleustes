@@ -754,11 +754,17 @@ pub async fn run(core: &Core, hub: &kls_node::Hub, cmd: &SessionsCmd, ctx: &Ctx)
                 ctx.stream(entry_json(&session, e));
             };
             loop {
-                for e in core.store().entries(&session, from, 500).await? {
+                let page = core.store().entries(&session, from, 500).await?;
+                let full = page.len() == 500;
+                for e in page {
                     from = e.idx + 1;
                     count += 1;
                     last = Some(e.idx);
                     print(&e);
+                }
+                if full {
+                    // More is stored than one page: read on before waiting.
+                    continue;
                 }
                 if !follow {
                     break;
