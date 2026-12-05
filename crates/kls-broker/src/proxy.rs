@@ -369,6 +369,11 @@ pub async fn handle(
             rb = rb.header(name, val);
         }
     }
+    // The server's own key (LiteLLM's master key), never the client's.
+    let key = server.upstream_key();
+    if !key.is_empty() {
+        rb = rb.bearer_auth(key);
+    }
     let up = match rb.send().await {
         Ok(r) => r,
         Err(e) => {
