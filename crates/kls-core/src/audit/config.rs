@@ -444,6 +444,10 @@ pub static SECTIONS: &[Section] = &[
                 .help("No run starts inside it. Day ranges and times, ; separated: Sat 02:00-06:00; Mon-Fri 23:00-01:00. Times read in the schedules timezone."),
             f(crate::control::keys::BLACKOUT, "Schedule blackout", Kind::Str, "")
                 .help("Schedule and event triggers are held inside it and fire on release. Same form as the maintenance window."),
+            f(crate::belai::bootstrap::keys::AUTO_INSTALL, "Install belai when missing", Kind::Bool, "true")
+                .help("At start, install belai and the Vulnesis CLI if either is missing: with Homebrew or Scoop when Keleustes came from one, else the checked GitHub release. An installed binary is never replaced."),
+            f(crate::belai::bootstrap::keys::RC_AUTOSTART, "Start belai rc on this machine", Kind::Bool, "true")
+                .help("At start, run belai rc on this machine, joining it to this Keleustes first when it has no node profile. A profile joined elsewhere or revoked is left alone."),
         ],
     },
     Section {

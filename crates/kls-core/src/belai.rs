@@ -17,6 +17,7 @@ pub use kls_store::belai::{
 };
 
 pub mod attention;
+pub mod bootstrap;
 pub mod budget;
 pub mod fleet;
 pub mod forge;

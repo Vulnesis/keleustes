@@ -462,8 +462,13 @@ fn host_info(h: &pb::HostAdvert) -> HostInfo {
                 startup_p95_ms: x.startup_p95_ms.max(0),
                 startup_samples: i64::from(x.startup_samples),
                 startup_measured_at_ms: x.startup_measured_at_ms.max(0),
+                a2a_via: match x.a2a_via.as_str() {
+                    v @ ("mcp" | "cli") => v.to_string(),
+                    _ => String::new(),
+                },
             })
             .collect(),
+        harnesses_at: h.harnesses_probed_at_ms.max(0),
     }
 }
 
@@ -729,6 +734,16 @@ async fn apply(hub: &Hub, node_id: &str, body: Option<node_frame::Body>) -> Resu
         Some(node_frame::Body::Heartbeat(_)) => store.touch_node(node_id).await?,
         Some(node_frame::Body::Attention(a)) => {
             crate::attention::file(hub, node_id, a).await;
+        }
+        Some(node_frame::Body::Native(n)) => {
+            // Native session lists (harnesses.md G3) are not stored yet.
+            tracing::debug!(
+                node = node_id,
+                full = n.full,
+                upsert = n.upsert.len(),
+                removed = n.removed.len(),
+                "native sessions frame ignored"
+            );
         }
         Some(node_frame::Body::Status(s)) => {
             hub.core()

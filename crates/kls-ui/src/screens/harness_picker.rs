@@ -7,6 +7,7 @@ use crate::theme::palette;
 use crate::{icons, kit};
 use egui::RichText;
 use kls_core::harness::{HarnessInfo, HarnessRequest, KeyMode, KeyPolicy};
+use kls_store::Node;
 use kls_store::vault::SecretMeta;
 
 /// The Agent row's choice: belai (None) or a harness id.
@@ -95,8 +96,9 @@ impl AgentPicker {
                     if h.logged_in {
                         text.push_str("  ✓ login");
                     }
-                    if !h.a2a {
-                        text.push_str("  ⚠ no A2A");
+                    if let Some(b) = a2a_badge(h) {
+                        text.push_str("  ");
+                        text.push_str(b);
                     }
                     if let Some(s) = startup_text(h) {
                         text.push_str("  ");
@@ -251,6 +253,130 @@ impl AgentPicker {
     }
 }
 
+/// A stale harness advert: older than this reads "advert 2d old".
+pub const STALE_ADVERT_MS: i64 = 24 * 3_600_000;
+
+/// One node in the New session dialog's Node list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NodeRow {
+    pub id: String,
+    pub name: String,
+    /// Online with remote control: it can take a session now.
+    pub usable: bool,
+    /// Why it cannot, or a warning on a usable one ("advert 2d old").
+    pub reason: Option<String>,
+}
+
+/// Every node that is not revoked, usable ones first, each with why it
+/// cannot take a session: offline (and since when), joined with
+/// `belai connect` only (no rc), or a harness advert older than a day.
+pub fn node_rows(nodes: &[Node], online: &[String], now: i64) -> Vec<NodeRow> {
+    let age = |at: i64| {
+        crate::fmt::ago(now, at)
+            .trim_end_matches(" ago")
+            .to_string()
+    };
+    let mut rows: Vec<NodeRow> = nodes
+        .iter()
+        .filter(|n| n.revoked_at.is_none())
+        .map(|n| {
+            let up = online.contains(&n.id);
+            let rc = n.host.capabilities.remote_control;
+            let at = n.host.harnesses_at;
+            let reason = if !up {
+                Some(match n.last_seen_at {
+                    Some(t) => format!("offline · last seen {}", crate::fmt::ago(now, t)),
+                    None => "offline · never seen".into(),
+                })
+            } else if !rc {
+                Some("connect-only (no rc)".into())
+            } else if at > 0 && now - at > STALE_ADVERT_MS {
+                Some(format!("advert {} old", age(at)))
+            } else {
+                None
+            };
+            NodeRow {
+                id: n.id.clone(),
+                name: n.name.clone(),
+                usable: up && rc,
+                reason,
+            }
+        })
+        .collect();
+    rows.sort_by_key(|r| !r.usable);
+    rows
+}
+
+/// The New session dialog's empty state: each node and why it is unusable,
+/// then where the belai bootstrap stands, with the button that runs it.
+pub fn no_node_ui(ui: &mut egui::Ui, model: &Model, rows: &[NodeRow]) {
+    use kls_core::belai::bootstrap::{self, Phase};
+    let p = palette(ui.ctx());
+    ui.weak(icons::label(icons::HARD_DRIVES, "No rc nodes online"))
+        .on_hover_text("Run `belai rc` on a joined host");
+    for r in rows {
+        ui.label(
+            RichText::new(format!(
+                "{}  {}",
+                r.name,
+                r.reason.as_deref().unwrap_or("ready")
+            ))
+            .small()
+            .color(p.muted),
+        );
+    }
+    let st = bootstrap::status();
+    ui.separator();
+    match st.phase {
+        _ if st.busy() => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(&st.message);
+            });
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(500));
+        }
+        Phase::Failed => {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                icons::label(icons::WARNING, &st.message),
+            );
+        }
+        _ if !st.message.is_empty() => {
+            ui.label(RichText::new(&st.message).small().color(p.muted));
+        }
+        _ => {}
+    }
+    for c in &st.manual {
+        ui.label(RichText::new(c).monospace().small());
+    }
+    for n in &st.notes {
+        ui.label(
+            RichText::new(icons::label(icons::INFO, n))
+                .small()
+                .color(p.amber),
+        );
+    }
+    if st.busy() {
+        return;
+    }
+    let (icon, text) = match st.phase {
+        Phase::Idle | Phase::Disabled => (icons::PLAY, "Set up belai"),
+        _ if st.belai.is_empty() => (icons::DOWNLOAD_SIMPLE, "Install belai"),
+        _ => (icons::PLAY, "Start belai rc"),
+    };
+    if ui
+        .button(icons::label(icon, text))
+        .on_hover_text("Install what is missing, join this machine and start belai rc; audited")
+        .clicked()
+    {
+        model.act(|m| async move {
+            bootstrap::run(m.core(), &m.hub, bootstrap::Trigger::Owner).await;
+            Ok(None)
+        });
+    }
+}
+
 /// The key-mode setting: global, per harness, per vault key. Saving is
 /// audited with who set it (`Core::set_harness_key_policy`).
 #[derive(Default)]
@@ -355,6 +481,18 @@ impl KeyPolicyEditor {
     }
 }
 
+/// How the harness takes part in A2A: the bridge route when the host names
+/// one, a warning when it has none, nothing for an older host that only says
+/// it bridges.
+pub fn a2a_badge(h: &HarnessInfo) -> Option<&'static str> {
+    match h.a2a_via.as_str() {
+        "mcp" => Some("A2A via MCP"),
+        "cli" => Some("A2A via CLI"),
+        _ if !h.a2a => Some("⚠ no A2A"),
+        _ => None,
+    }
+}
+
 /// "~1.6 s start (p95 4.0 s, 12 runs)" from the node's measured startups.
 pub fn startup_text(h: &HarnessInfo) -> Option<String> {
     if h.startup_samples <= 0 || h.startup_p50_ms <= 0 {
@@ -415,6 +553,74 @@ mod tests {
             note: "POSIX only".into(),
         });
         assert!(caveats_text(&x).contains("posix_only: POSIX only"));
+    }
+
+    #[test]
+    fn node_rows_list_every_node_with_why() {
+        let now = 10 * 86_400_000;
+        let node = |id: &str, rc: bool, seen: Option<i64>, at: i64| Node {
+            id: id.into(),
+            name: id.into(),
+            host: kls_store::HostInfo {
+                capabilities: kls_store::Capabilities {
+                    remote_control: rc,
+                    ..Default::default()
+                },
+                harnesses_at: at,
+                ..Default::default()
+            },
+            cert_serial: String::new(),
+            created_at: 0,
+            last_seen_at: seen,
+            revoked_at: None,
+            revoked_reason: None,
+            node_seq: 0,
+            server_acked: 0,
+        };
+        let mut revoked = node("gone", true, None, 0);
+        revoked.revoked_at = Some(1);
+        let nodes = vec![
+            node("dakwara", false, Some(now - 3 * 3_600_000), 0),
+            node("conn", false, Some(now), now),
+            revoked,
+            node("stale", true, Some(now), now - 2 * 86_400_000),
+            node("ok", true, Some(now), now - 60_000),
+            node("ghost", true, None, 0),
+        ];
+        let online: Vec<String> = ["conn", "stale", "ok", "gone"].map(String::from).to_vec();
+        let rows = node_rows(&nodes, &online, now);
+        let got: Vec<(&str, bool, Option<&str>)> = rows
+            .iter()
+            .map(|r| (r.id.as_str(), r.usable, r.reason.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("stale", true, Some("advert 2d old")),
+                ("ok", true, None),
+                ("dakwara", false, Some("offline · last seen 3h ago")),
+                ("conn", false, Some("connect-only (no rc)")),
+                ("ghost", false, Some("offline · never seen")),
+            ],
+            "revoked nodes are left out; usable ones come first"
+        );
+    }
+
+    #[test]
+    fn a2a_badge_names_the_route() {
+        let mut x = h();
+        assert_eq!(a2a_badge(&x), Some("⚠ no A2A"));
+        x.a2a_via = "cli".into();
+        assert_eq!(
+            a2a_badge(&x),
+            Some("A2A via CLI"),
+            "the route wins over a2a"
+        );
+        x.a2a_via = "mcp".into();
+        assert_eq!(a2a_badge(&x), Some("A2A via MCP"));
+        x.a2a_via.clear();
+        x.a2a = true;
+        assert_eq!(a2a_badge(&x), None);
     }
 
     #[test]

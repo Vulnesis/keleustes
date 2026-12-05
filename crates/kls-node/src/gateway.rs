@@ -621,6 +621,8 @@ pub(crate) fn dispatch_pb(
         }),
         worker_id: s.worker_id,
         session_id: s.session_id,
+        native_adopt: String::new(),
+        native_key: String::new(),
         control: s.control.map(|c| pb::CrewControl {
             run: c.run,
             op: c.op,

@@ -2311,14 +2311,11 @@ impl Screen {
         let Some(n) = self.new.as_mut() else {
             return;
         };
-        let rc_nodes: Vec<&Node> = data
-            .nodes
+        let rows = super::harness_picker::node_rows(&data.nodes, &data.online, now_ms());
+        let rc_nodes: Vec<&Node> = rows
             .iter()
-            .filter(|x| {
-                x.revoked_at.is_none()
-                    && x.host.capabilities.remote_control
-                    && data.online.contains(&x.id)
-            })
+            .filter(|r| r.usable)
+            .filter_map(|r| data.nodes.iter().find(|x| x.id == r.id))
             .collect();
         if n.node_id.is_empty()
             && let Some(first) = rc_nodes.first()
@@ -2372,8 +2369,7 @@ impl Screen {
                     return;
                 }
                 if rc_nodes.is_empty() {
-                    ui.weak(icons::label(icons::HARD_DRIVES, "No rc nodes online"))
-                        .on_hover_text("Run `belai rc` on a joined host");
+                    super::harness_picker::no_node_ui(ui, model, &rows);
                     return;
                 }
                 egui::Grid::new("new_session_grid")
@@ -2384,8 +2380,16 @@ impl Screen {
                         egui::ComboBox::from_id_salt("new_session_node")
                             .selected_text(node.map(|x| x.name.as_str()).unwrap_or("choose"))
                             .show_ui(ui, |ui| {
-                                for x in &rc_nodes {
-                                    ui.selectable_value(&mut n.node_id, x.id.clone(), &x.name);
+                                for r in &rows {
+                                    let text = match &r.reason {
+                                        Some(why) => format!("{}  · {why}", r.name),
+                                        None => r.name.clone(),
+                                    };
+                                    if r.usable {
+                                        ui.selectable_value(&mut n.node_id, r.id.clone(), text);
+                                    } else {
+                                        ui.add_enabled(false, egui::Button::new(text));
+                                    }
                                 }
                             });
                         ui.end_row();

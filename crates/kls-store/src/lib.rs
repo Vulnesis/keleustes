@@ -236,6 +236,8 @@ pub struct HarnessInfo {
     pub startup_p95_ms: i64,
     pub startup_samples: i64,
     pub startup_measured_at_ms: i64,
+    /// How the A2A bridge reaches the harness: "mcp", "cli" or "" (none).
+    pub a2a_via: String,
 }
 
 /// One machine-readable harness caveat.
@@ -267,6 +269,9 @@ pub struct HostInfo {
     pub crews: Vec<String>,
     /// Third-party harnesses on the host (HostAdvert.harnesses).
     pub harnesses: Vec<HarnessInfo>,
+    /// When the host last detected `harnesses` (unix ms; 0: never, or an
+    /// older host). The picker greys out a stale advert.
+    pub harnesses_at: i64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -309,8 +314,8 @@ pub enum RedeemError {
 }
 
 const NODE_COLS: &str = "id, name, hostname, os, arch, belai_version, host_id, capabilities_json, \
-     trusted_dirs_json, agents_json, crews_json, harnesses_json, cert_serial, created_at, last_seen_at, \
-     revoked_at, revoked_reason, node_seq, server_acked";
+     trusted_dirs_json, agents_json, crews_json, harnesses_json, harnesses_at, cert_serial, created_at, \
+     last_seen_at, revoked_at, revoked_reason, node_seq, server_acked";
 
 fn node_from_row(r: &AnyRow) -> Result<Node> {
     let caps: String = r.try_get("capabilities_json")?;
@@ -332,6 +337,7 @@ fn node_from_row(r: &AnyRow) -> Result<Node> {
             agents: serde_json::from_str(&agents).unwrap_or_default(),
             crews: serde_json::from_str(&crews).unwrap_or_default(),
             harnesses: serde_json::from_str(&harnesses).unwrap_or_default(),
+            harnesses_at: r.try_get("harnesses_at")?,
         },
         cert_serial: r.try_get("cert_serial")?,
         created_at: r.try_get("created_at")?,
@@ -548,8 +554,8 @@ impl Store {
     ) -> Result<()> {
         sqlx::query(self.sql(
             "INSERT INTO nodes (id, name, hostname, os, arch, belai_version, host_id, capabilities_json, \
-             trusted_dirs_json, agents_json, crews_json, harnesses_json, cert_serial, joined_via_token, \
-             created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             trusted_dirs_json, agents_json, crews_json, harnesses_json, harnesses_at, cert_serial, \
+             joined_via_token, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         ))
         .bind(id)
         .bind(name)
@@ -563,6 +569,7 @@ impl Store {
         .bind(serde_json::to_string(&host.agents)?)
         .bind(serde_json::to_string(&host.crews)?)
         .bind(serde_json::to_string(&host.harnesses)?)
+        .bind(host.harnesses_at)
         .bind(cert_serial)
         .bind(token_id)
         .bind(now_ms())
@@ -575,7 +582,7 @@ impl Store {
         sqlx::query(self.sql(
             "UPDATE nodes SET hostname = ?, os = ?, arch = ?, belai_version = ?, host_id = ?, \
              capabilities_json = ?, trusted_dirs_json = ?, agents_json = ?, crews_json = ?, \
-             harnesses_json = ?, last_seen_at = ? WHERE id = ?",
+             harnesses_json = ?, harnesses_at = ?, last_seen_at = ? WHERE id = ?",
         ))
         .bind(&host.hostname)
         .bind(&host.os)
@@ -587,6 +594,7 @@ impl Store {
         .bind(serde_json::to_string(&host.agents)?)
         .bind(serde_json::to_string(&host.crews)?)
         .bind(serde_json::to_string(&host.harnesses)?)
+        .bind(host.harnesses_at)
         .bind(now_ms())
         .bind(id)
         .execute(&self.pool)

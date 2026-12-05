@@ -220,6 +220,13 @@ and T3 (IDE), so the four tiers hold 85 rows for 84 ids. The T2 count of 41
 is a coincidence. The registry does not mark it, and H0 will move ids between
 tiers.
 
+These are the tiers the design assigns, not what belai can start today. 16 of
+the 41 T2 ids have no launch block in belai's `tools/gen-harnesses/launch.json`
+yet (codebuff, vtcode, nanocoder, kode, neovate, junie, tabnine-cli, cortex,
+command-code, adal, deepagents, autohand-code, dexto, g3, octofriend, bob).
+belai detects them but cannot start them until a `conf:"L"` block lands. When
+that changes, take these counts from the generator's tier summary.
+
 **Interactive input.** Only a T1 or T2 harness gets prompts typed into its own
 TUI, which is what ask 2 wants. A T3 GUI or IDE has no supported way to inject
 input.

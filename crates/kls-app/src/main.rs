@@ -589,6 +589,22 @@ fn main() -> Result<()> {
         kls_core::sweeps::start(&core)
     };
 
+    // belai and the Vulnesis CLI on this machine, and a local `belai rc`
+    // (kls_core::belai::bootstrap), on a background task: the window never
+    // waits for it. Not under --headless: a server or container should not
+    // install binaries or join itself as a node unasked.
+    if !cli.headless {
+        let hub = hub.clone();
+        rt.spawn(async move {
+            kls_core::belai::bootstrap::run(
+                hub.core(),
+                &hub,
+                kls_core::belai::bootstrap::Trigger::Startup,
+            )
+            .await;
+        });
+    }
+
     if cli.headless {
         tracing::info!(data = %data.display(), "running headless; Ctrl-C to stop");
         rt.block_on(async {
