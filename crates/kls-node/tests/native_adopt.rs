@@ -143,6 +143,7 @@ async fn join(h: &Harness, name: &str, native: bool) -> TestNode {
         .unwrap();
     let joined = NodeClient::new(channel(&h.addr, &ca, None).await)
         .join(pb::JoinRequest {
+            kind: String::new(),
             token_id: p.t,
             secret: URL_SAFE_NO_PAD.decode(p.s).unwrap(),
             csr_der: csr.der().to_vec(),

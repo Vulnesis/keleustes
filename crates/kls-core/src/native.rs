@@ -719,6 +719,7 @@ mod tests {
             revoked_reason: None,
             node_seq: 0,
             server_acked: 0,
+            kind: "node".into(),
         }
     }
 
