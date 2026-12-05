@@ -151,6 +151,42 @@ keleustes llm switch gemma gemma-4-e2b-vllm-cpu-bf16
 keleustes llm rotate-key gemma
 ```
 
+## Model library
+
+The Local models screen's **Model library** lists the snapshots on every
+broker's disk (repository, revision, size, and the providers running from
+each), and pulls new ones:
+
+1. Pick a broker, type a Hugging Face repository and **Fetch card**. The card
+   is kept, so it is listed under **Kept cards** and opens while the broker is
+   offline.
+2. Pick an artifact (format and quant, with its size) and **Preview
+   download**. The broker answers with the files, the bytes and the
+   destination, and checks free disk again when the download starts.
+3. Type the broker's name and **Download**. Progress shows on the broker's
+   card; the files are checked against the card's sizes and SHA-256.
+
+A launch profile with a Hugging Face source runs from the pulled copy once it
+is on disk, so the server starts offline. **Remove** deletes a snapshot after a
+second click; the broker refuses while a running server uses it, and the
+screen offers no Remove for a model a provider is running from.
+
+The same steps on the command line (a broker by name or node id):
+
+```sh
+keleustes llm card gpu-box unsloth/gemma-4-E2B-it-GGUF
+keleustes llm cards
+keleustes llm pull gpu-box unsloth/gemma-4-E2B-it-GGUF --quant Q4_K_M            # preview
+keleustes llm pull gpu-box unsloth/gemma-4-E2B-it-GGUF --quant Q4_K_M --confirm gpu-box
+keleustes llm models
+keleustes llm rm gpu-box unsloth/gemma-4-E2B-it-GGUF@<revision>                    # preview
+keleustes llm rm gpu-box unsloth/gemma-4-E2B-it-GGUF@<revision> --yes
+```
+
+`pull` waits for the download (`--wait 0` returns once it is queued). Like
+every host action these need the running app or `keleustes --headless` to
+deliver them to the broker.
+
 ## How belai reaches a model
 
 The provider document installed on a host has kind `keleustes-broker` and

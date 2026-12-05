@@ -6,8 +6,47 @@
 use anyhow::Result;
 use clap::Subcommand;
 use kls_core::Core;
+use kls_core::hosts::Origin;
+use kls_core::llm::models;
+use kls_core::llm::models::ModelCard;
 use kls_core::llm::providers::{self, ProviderInput};
 use serde_json::json;
+use std::time::Duration;
+
+fn origin() -> Origin {
+    Origin::owner("llm")
+}
+
+/// A broker by node id or name.
+async fn broker_id(core: &Core, s: &str) -> Result<String> {
+    let brokers: Vec<_> = core
+        .store()
+        .nodes()
+        .await?
+        .into_iter()
+        .filter(|n| n.kind == "broker")
+        .collect();
+    if let Some(n) = brokers.iter().find(|n| n.id == s) {
+        return Ok(n.id.clone());
+    }
+    let named: Vec<_> = brokers.iter().filter(|n| n.name == s).collect();
+    match named.as_slice() {
+        [n] => Ok(n.id.clone()),
+        [] => anyhow::bail!("no broker {s}"),
+        _ => anyhow::bail!("{} brokers are named {s}; use the node id", named.len()),
+    }
+}
+
+fn card_json(c: &ModelCard) -> serde_json::Value {
+    json!({
+        "key": c.key(), "meta": c.meta,
+        "artifacts": c.artifacts.iter().map(|a| json!({
+            "format": a.format, "repo": a.repo, "quant": a.quant, "bytes": a.size(),
+            "files": a.files.len(), "mmproj": a.mmproj.is_some(),
+        })).collect::<Vec<_>>(),
+        "readme_bytes": c.readme.len(),
+    })
+}
 
 #[derive(Subcommand)]
 pub enum LlmCmd {
@@ -46,6 +85,50 @@ pub enum LlmCmd {
     Remove { id: String },
     /// Suggest a session title for a prompt (naming check).
     Title { prompt: String },
+    /// Models on each broker's disk and downloads in progress.
+    Models,
+    /// Model cards Keleustes holds.
+    Cards,
+    /// Fetch a model card from Hugging Face through a broker and keep it.
+    Card {
+        /// Broker node id or name.
+        broker: String,
+        /// Hugging Face repository, such as unsloth/gemma-4-E2B-it-GGUF.
+        repo: String,
+        #[arg(long, default_value = "main")]
+        revision: String,
+        /// Ask Hugging Face again instead of the broker's 24 h cache.
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Download a model artifact to a broker. Without --confirm it prints what
+    /// would be fetched; pass the broker's name to --confirm to start.
+    Pull {
+        broker: String,
+        repo: String,
+        #[arg(long, default_value = "main")]
+        revision: String,
+        /// gguf, awq, gptq, fp8 or bf16.
+        #[arg(long, default_value = "gguf")]
+        format: String,
+        /// GGUF quant such as Q4_K_M (default: the first of the format).
+        #[arg(long, default_value = "")]
+        quant: String,
+        /// The broker's name, typed to confirm the download.
+        #[arg(long, default_value = "")]
+        confirm: String,
+        /// Seconds to wait for the download (0: return once it is queued).
+        #[arg(long, default_value_t = 3600)]
+        wait: u64,
+    },
+    /// Remove a model (repo@revision) from a broker's disk. Without --yes it
+    /// prints the path and size.
+    Rm {
+        broker: String,
+        key: String,
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 pub async fn run(core: &Core, cmd: &LlmCmd) -> Result<i32> {
@@ -150,6 +233,73 @@ pub async fn run(core: &Core, cmd: &LlmCmd) -> Result<i32> {
             "{}",
             kls_core::llm::naming::suggest_title(core, prompt).await
         ),
+        LlmCmd::Models => {
+            let (disk, dl) = models::library(core).await?;
+            out(json!({ "models": disk, "downloads": dl }));
+        }
+        LlmCmd::Cards => {
+            let rows: Vec<_> = models::cards(core)
+                .await?
+                .into_iter()
+                .map(|c| card_json(&c))
+                .collect();
+            out(json!(rows));
+        }
+        LlmCmd::Card {
+            broker,
+            repo,
+            revision,
+            refresh,
+        } => {
+            let node = broker_id(core, broker).await?;
+            let c = models::fetch_card(core, &node, repo, revision, *refresh, origin()).await?;
+            out(card_json(&c));
+        }
+        LlmCmd::Pull {
+            broker,
+            repo,
+            revision,
+            format,
+            quant,
+            confirm,
+            wait,
+        } => {
+            let node = broker_id(core, broker).await?;
+            let p = models::Pull {
+                node_id: node,
+                repo: repo.clone(),
+                revision: revision.clone(),
+                format: format.clone(),
+                quant: quant.clone(),
+            };
+            let pre = models::preview_pull(core, &p, origin()).await?;
+            let preview: serde_json::Value =
+                serde_json::from_str(&pre.preview_json).unwrap_or_default();
+            if confirm.is_empty() {
+                out(json!({ "preview": preview }));
+                eprintln!("Run again with --confirm <broker name> to download.");
+                return Ok(0);
+            }
+            let row = models::confirm(core, &pre.id, confirm, origin()).await?;
+            if *wait == 0 {
+                out(json!({ "action": row.id, "state": row.state }));
+                return Ok(0);
+            }
+            let r = models::wait(core, &row.id, Duration::from_secs(*wait)).await?;
+            out(json!({ "action": r.id, "state": r.state, "error": r.error,
+                "result": serde_json::from_str::<serde_json::Value>(&r.result_json).unwrap_or_default() }));
+            return Ok(if r.state == "done" { 0 } else { 1 });
+        }
+        LlmCmd::Rm { broker, key, yes } => {
+            let node = broker_id(core, broker).await?;
+            let r = models::remove(core, &node, key, !*yes, origin()).await?;
+            let v = if *yes {
+                &r.result_json
+            } else {
+                &r.preview_json
+            };
+            out(serde_json::from_str(v).unwrap_or_default());
+        }
     }
     Ok(0)
 }
