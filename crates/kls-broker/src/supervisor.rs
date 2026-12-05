@@ -369,7 +369,14 @@ impl Supervisor {
     }
 
     /// The plan a profile would run, for a dry run's preview.
+    /// The profile as it will run: a Hugging Face model this broker has
+    /// already pulled runs from that copy (`download::localize`).
+    pub fn effective(&self, p: &LaunchProfile) -> LaunchProfile {
+        crate::download::localize(self.models_dir(), p).unwrap_or_else(|| p.clone())
+    }
+
     pub fn plan_for(&self, p: &LaunchProfile, port: u16) -> Result<LaunchPlan> {
+        let p = &self.effective(p);
         let sandbox = if p.sandbox == SandboxMode::Bwrap {
             self.bwrap_spec()
         } else {
@@ -658,7 +665,10 @@ impl Supervisor {
         env.insert("TMPDIR".into(), self.dirs.scratch.display().to_string());
         env.insert("VLLM_NO_USAGE_STATS".into(), "1".into());
         env.insert("DO_NOT_TRACK".into(), "1".into());
-        if matches!(spec.profile.model, ModelSource::Local { .. }) {
+        if matches!(
+            self.effective(&spec.profile).model,
+            ModelSource::Local { .. }
+        ) {
             env.insert("HF_HUB_OFFLINE".into(), "1".into());
         } else if let Some(t) = &spec.hf_token {
             env.insert("HF_TOKEN".into(), t.clone());

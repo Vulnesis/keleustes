@@ -348,6 +348,8 @@ pub async fn main() -> Result<()> {
             port,
         } => {
             let p = load_profile(seed.as_deref(), profile.as_ref())?;
+            // As the supervisor would run it: a pulled model from its copy.
+            let p = kls_broker::download::localize(&paths.models(), &p).unwrap_or(p);
             let spec = if p.sandbox == kls_llm_presets::SandboxMode::Bwrap {
                 probe::probe_bwrap().await
             } else {
