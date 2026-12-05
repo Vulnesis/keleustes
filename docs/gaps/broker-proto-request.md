@@ -49,7 +49,7 @@ The belai side lands in its own PR:
 
 - regenerate `internal/factorylink/nodev1`;
 - provider kind `keleustes-broker`, whose base URL may be
-  `keleustes-relay://<id>`, served by a `factorylink` relay transport over
+  `keleustes-relay://<id>/v1`, served by a `factorylink` relay transport over
   `Llm.Complete`;
 - `X-Vulnetix-Nonce-Mode` on requests to a `keleustes-broker` provider;
 - `Dispatch.title` names an rc session and becomes a harness thread name when
