@@ -437,6 +437,10 @@ impl LaunchProfile {
                     .map(String::from),
                 ),
                 Runtime::VllmCuda => c.extend(["--gpus", "all", "--ipc", "host"].map(String::from)),
+                // The CPU engine's workers share tensors through /dev/shm, and
+                // an engine's default 64 MiB is too small for vLLM to start. A
+                // sized shm keeps the host's IPC namespace out of the container.
+                Runtime::VllmCpu => c.extend(["--shm-size", "4g"].map(String::from)),
                 _ => {}
             }
             if let ModelSource::Local { path } = &self.model {
@@ -748,6 +752,19 @@ mod tests {
         );
         assert!(line.contains("--host 0.0.0.0 --port 8001"), "{line}");
         assert!(plan.env.is_empty());
+
+        // CPU gets a sized /dev/shm (vLLM refuses to start in 64 MiB), no devices.
+        p.runtime = Runtime::VllmCpu;
+        p.runner = Runner::Container {
+            engine: "podman".into(),
+            image: "vllm-cpu".into(),
+        };
+        let line = p.plan(&PlanContext::loopback(8001)).unwrap().display();
+        assert!(line.contains("--shm-size 4g"), "{line}");
+        assert!(
+            !line.contains("/dev/kfd") && !line.contains("--ipc"),
+            "{line}"
+        );
 
         p.runner = Runner::Container {
             engine: "sh".into(),

@@ -149,6 +149,9 @@ pub fn profiles(m: &SeedModel) -> Vec<LaunchProfile> {
         ("max_model_len", &ctx),
         ("max_num_seqs", "4"),
         ("cpu_kvcache_space", "16"),
+        // vLLM 0.29 reserves this share of all RAM on the CPU backend (the
+        // default 0.92 refuses to start on a machine already using 8%).
+        ("gpu_memory_utilization", "0.5"),
     ]);
     cpu.labels = vec!["slow at 128K".into(), "testing".into()];
 
@@ -227,7 +230,7 @@ mod tests {
         assert_eq!(
             plan.display(),
             "VLLM_CPU_KVCACHE_SPACE=16 VLLM_TARGET_DEVICE=cpu vllm serve google/gemma-4-E2B-it --served-model-name gemma-4-e2b \
-             --dtype bfloat16 --max-model-len 131072 --max-num-seqs 4 --host 127.0.0.1 --port 8000"
+             --dtype bfloat16 --gpu-memory-utilization 0.5 --max-model-len 131072 --max-num-seqs 4 --host 127.0.0.1 --port 8000"
         );
     }
 
