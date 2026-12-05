@@ -183,8 +183,12 @@ fn valid_served_name(s: &str) -> bool {
 
 impl LaunchProfile {
     /// Every check a profile must pass before it is saved or run.
+    /// Whether bwrap works is the host's fact, checked when the server
+    /// starts, so a sandboxed profile is checked here as if unsandboxed.
     pub fn validate(&self) -> Result<()> {
-        self.plan(&PlanContext::loopback(self.runtime.preset().default_port))
+        let mut p = self.clone();
+        p.sandbox = SandboxMode::Off;
+        p.plan(&PlanContext::loopback(self.runtime.preset().default_port))
             .map(|_| ())
     }
 
@@ -599,6 +603,14 @@ pub fn split_args(s: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sandboxed_profile_validates_but_never_plans_bare() {
+        let mut p = crate::seeds::all().into_iter().next().unwrap();
+        p.sandbox = SandboxMode::Bwrap;
+        p.validate().unwrap();
+        assert!(p.plan(&PlanContext::loopback(8080)).is_err());
+    }
 
     fn vals(kv: &[(&str, &str)]) -> BTreeMap<String, String> {
         kv.iter()

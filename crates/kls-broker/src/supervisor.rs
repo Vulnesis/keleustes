@@ -1,0 +1,1113 @@
+//! Runs and watches model servers. A port of belai's `localinfer.Launch`,
+//! `tryLaunch`, `serverReady` and `makeStop` and of `decisionserver`'s
+//! supervisor: the argv comes only from a validated
+//! [`kls_llm_presets::LaunchPlan`], the child gets the scrubbed environment
+//! and its own process group, readiness is `/health` (503 means still
+//! loading) then the models route, a busy port is retried on a fresh one,
+//! stop is TERM then KILL, and a crash restarts with backoff until too many
+//! crashes in a window mark it `crashed` with the log's class.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use kls_llm_presets::profile::PlanContext;
+use kls_llm_presets::{
+    BwrapSpec, LaunchPlan, LaunchProfile, ModelSource, Runner, Runtime, SandboxMode,
+};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::{Notify, Semaphore, watch};
+
+use crate::audit::{Chain, Fact};
+use crate::logs::{LogHub, classify, level_of};
+
+/// Crashes within [`CRASH_WINDOW`] before a server is left `crashed`.
+const MAX_CRASHES: usize = 5;
+const CRASH_WINDOW: Duration = Duration::from_secs(600);
+/// Output kept for classifying a failure.
+const TAIL_BYTES: usize = 64 * 1024;
+
+/// belai's `proc.ScrubbedEnv`: the parent's environment without provider
+/// keys, tokens, secrets or belai's and Keleustes's own variables.
+pub fn scrubbed_env() -> Vec<(String, String)> {
+    scrub(std::env::vars())
+}
+
+pub fn scrub(vars: impl Iterator<Item = (String, String)>) -> Vec<(String, String)> {
+    vars.filter(|(k, _)| {
+        let u = k.to_ascii_uppercase();
+        let sensitive = [
+            "OPENAI_",
+            "ANTHROPIC_",
+            "CLOUDFLARE_",
+            "BELAI_",
+            "KELEUSTES_",
+            "KLS_",
+            "HF_",
+            "HUGGING_FACE_",
+            "AWS_",
+            "CF_",
+            "GITHUB_",
+            "GH_",
+            "AZURE_",
+            "GOOGLE_",
+            "GCP_",
+            "VAULT_",
+            "CLAUDE_",
+        ]
+        .iter()
+        .any(|p| u.starts_with(p))
+            || [
+                "_API_KEY",
+                "_TOKEN",
+                "_SECRET",
+                "_PASSWORD",
+                "_KEY",
+                "_CREDENTIALS",
+            ]
+            .iter()
+            .any(|s| u.ends_with(s));
+        // Agent sockets would let the server sign or decrypt as the user.
+        !sensitive
+            && !matches!(
+                u.as_str(),
+                "LD_PRELOAD"
+                    | "LD_AUDIT"
+                    | "PYTHONSTARTUP"
+                    | "BASH_ENV"
+                    | "SSH_AUTH_SOCK"
+                    | "SSH_AGENT_PID"
+                    | "GPG_AGENT_INFO"
+                    | "DBUS_SESSION_BUS_ADDRESS"
+                    | "NETRC"
+            )
+    })
+    .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    Stopped,
+    Starting,
+    Loading,
+    Ready,
+    Degraded,
+    Crashed,
+}
+
+impl State {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            State::Stopped => "stopped",
+            State::Starting => "starting",
+            State::Loading => "loading",
+            State::Ready => "ready",
+            State::Degraded => "degraded",
+            State::Crashed => "crashed",
+        }
+    }
+}
+
+/// What Keleustes asks the broker to serve.
+#[derive(Clone, Debug)]
+pub struct ServerSpec {
+    pub provider_id: String,
+    pub profile: LaunchProfile,
+    /// False: attach to a server already running at `attach_url`.
+    pub managed: bool,
+    pub attach_url: Option<String>,
+    /// SHA-256 (hex) of each client key the proxy accepts for this model.
+    pub key_hashes: Vec<String>,
+    /// A granted Hugging Face token, held for this start only.
+    pub hf_token: Option<String>,
+}
+
+/// Live request figures for one server.
+#[derive(Default)]
+pub struct Stats {
+    pub in_flight: AtomicU32,
+    pub queued: AtomicU32,
+    pub requests: AtomicU64,
+    pub errors: AtomicU64,
+    ttft: Mutex<VecDeque<u32>>,
+    tokens: Mutex<VecDeque<(Instant, u64)>>,
+}
+
+impl Stats {
+    pub fn record(&self, ttft_ms: Option<u32>, completion_tokens: u64, ok: bool) {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        if !ok {
+            self.errors.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(t) = ttft_ms {
+            let mut q = self.ttft.lock().unwrap();
+            q.push_back(t);
+            if q.len() > 128 {
+                q.pop_front();
+            }
+        }
+        if completion_tokens > 0 {
+            self.tokens
+                .lock()
+                .unwrap()
+                .push_back((Instant::now(), completion_tokens));
+        }
+    }
+
+    pub fn ttft_p50(&self) -> u32 {
+        let mut v: Vec<u32> = self.ttft.lock().unwrap().iter().copied().collect();
+        if v.is_empty() {
+            return 0;
+        }
+        v.sort_unstable();
+        v[v.len() / 2]
+    }
+
+    /// Completion tokens per second over the last minute.
+    pub fn tok_s(&self) -> f32 {
+        let mut q = self.tokens.lock().unwrap();
+        let cut = Instant::now() - Duration::from_secs(60);
+        while q.front().is_some_and(|(t, _)| *t < cut) {
+            q.pop_front();
+        }
+        q.iter().map(|(_, n)| *n).sum::<u64>() as f32 / 60.0
+    }
+}
+
+/// One server's shared state.
+pub struct Server {
+    pub provider_id: String,
+    pub profile_id: String,
+    pub runtime: Runtime,
+    pub served_model_name: String,
+    pub key_hashes: Mutex<Vec<String>>,
+    pub stats: Stats,
+    pub permits: Arc<Semaphore>,
+    pub sandboxed: bool,
+    inner: Mutex<Inner>,
+    stop: watch::Sender<bool>,
+    changed: Arc<Notify>,
+}
+
+#[derive(Clone, Default)]
+struct Inner {
+    state: Option<State>,
+    pid: u32,
+    port: u16,
+    upstream: String,
+    max_model_len: u64,
+    last_error_class: String,
+    load_pct: u32,
+}
+
+/// A copy of a server's state for the status frame.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Snapshot {
+    pub provider_id: String,
+    pub profile_id: String,
+    pub runtime: String,
+    pub state: State,
+    pub pid: u32,
+    pub port: u16,
+    pub served_model_name: String,
+    pub max_model_len: u64,
+    pub in_flight: u32,
+    pub queued: u32,
+    pub tok_s: f32,
+    pub ttft_p50_ms: u32,
+    pub last_error_class: String,
+    pub sandboxed: bool,
+    pub requests: u64,
+    pub errors: u64,
+    pub load_pct: u32,
+}
+
+impl Server {
+    fn set(&self, f: impl FnOnce(&mut Inner)) {
+        f(&mut self.inner.lock().unwrap());
+        self.changed.notify_one();
+    }
+
+    pub fn state(&self) -> State {
+        self.inner.lock().unwrap().state.unwrap_or(State::Stopped)
+    }
+
+    /// The upstream root (`http://127.0.0.1:port`), once launched.
+    pub fn upstream(&self) -> String {
+        self.inner.lock().unwrap().upstream.clone()
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        let i = self.inner.lock().unwrap().clone();
+        Snapshot {
+            provider_id: self.provider_id.clone(),
+            profile_id: self.profile_id.clone(),
+            runtime: self.runtime.id().into(),
+            state: i.state.unwrap_or(State::Stopped),
+            pid: i.pid,
+            port: i.port,
+            served_model_name: self.served_model_name.clone(),
+            max_model_len: i.max_model_len,
+            in_flight: self.stats.in_flight.load(Ordering::Relaxed),
+            queued: self.stats.queued.load(Ordering::Relaxed),
+            tok_s: self.stats.tok_s(),
+            ttft_p50_ms: self.stats.ttft_p50(),
+            last_error_class: i.last_error_class,
+            sandboxed: self.sandboxed,
+            requests: self.stats.requests.load(Ordering::Relaxed),
+            errors: self.stats.errors.load(Ordering::Relaxed),
+            load_pct: i.load_pct,
+        }
+    }
+
+    /// Whether `key_sha256` may use this server.
+    pub fn accepts(&self, key_sha256: &str) -> bool {
+        let keys = self.key_hashes.lock().unwrap();
+        keys.iter()
+            .any(|k| constant_eq(k.as_bytes(), key_sha256.as_bytes()))
+    }
+}
+
+fn constant_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Directories the supervisor gives a server.
+#[derive(Clone, Debug)]
+pub struct Dirs {
+    /// Downloaded models (read-only inside the sandbox).
+    pub models: PathBuf,
+    /// Hugging Face and llama.cpp caches (writable).
+    pub cache: PathBuf,
+    /// Scratch space (writable).
+    pub scratch: PathBuf,
+    /// The broker's own state (hidden inside the sandbox).
+    pub state: PathBuf,
+}
+
+pub struct Supervisor {
+    servers: Mutex<HashMap<String, Arc<Server>>>,
+    logs: LogHub,
+    audit: Arc<Chain>,
+    dirs: Dirs,
+    bwrap: Option<String>,
+    devices: kls_llm_presets::GpuDevices,
+    pub changed: Arc<Notify>,
+}
+
+/// A free loopback port (belai's `localinfer.FreePort`).
+pub fn free_port() -> Result<u16> {
+    let l = std::net::TcpListener::bind("127.0.0.1:0")?;
+    Ok(l.local_addr()?.port())
+}
+
+impl Supervisor {
+    pub fn new(
+        logs: LogHub,
+        audit: Arc<Chain>,
+        dirs: Dirs,
+        bwrap: Option<String>,
+        devices: kls_llm_presets::GpuDevices,
+    ) -> Arc<Self> {
+        for d in [&dirs.models, &dirs.cache, &dirs.scratch] {
+            let _ = std::fs::create_dir_all(d);
+        }
+        Arc::new(Supervisor {
+            servers: Mutex::default(),
+            logs,
+            audit,
+            dirs,
+            bwrap,
+            devices,
+            changed: Arc::new(Notify::new()),
+        })
+    }
+
+    pub fn sandbox_available(&self) -> bool {
+        self.bwrap.is_some()
+    }
+
+    /// The sandbox spec for a server: models read-only, caches writable,
+    /// secrets and the broker's state hidden.
+    pub fn bwrap_spec(&self) -> Option<BwrapSpec> {
+        let bwrap = self.bwrap.clone()?;
+        let home = std::env::var("HOME").unwrap_or_default();
+        let mut hidden: Vec<String> = [
+            ".ssh",
+            ".gnupg",
+            ".aws",
+            ".kube",
+            ".docker",
+            ".netrc",
+            ".vulnetix",
+            ".config/gh",
+            ".local/share/keleustes",
+            ".config/keleustes",
+            ".password-store",
+        ]
+        .iter()
+        .filter(|_| !home.is_empty())
+        .map(|p| format!("{home}/{p}"))
+        .collect();
+        hidden.push(self.dirs.state.display().to_string());
+        Some(BwrapSpec {
+            bwrap,
+            read_only: vec![self.dirs.models.display().to_string()],
+            writable: vec![
+                self.dirs.cache.display().to_string(),
+                self.dirs.scratch.display().to_string(),
+            ],
+            hidden,
+            gpu: self.devices.clone(),
+            chdir: Some(self.dirs.scratch.display().to_string()),
+        })
+    }
+
+    /// The plan a profile would run, for a dry run's preview.
+    pub fn plan_for(&self, p: &LaunchProfile, port: u16) -> Result<LaunchPlan> {
+        let sandbox = if p.sandbox == SandboxMode::Bwrap {
+            self.bwrap_spec()
+        } else {
+            None
+        };
+        p.plan(&PlanContext {
+            host: "127.0.0.1".into(),
+            port,
+            sandbox,
+        })
+    }
+
+    pub fn get(&self, provider_id: &str) -> Option<Arc<Server>> {
+        self.servers.lock().unwrap().get(provider_id).cloned()
+    }
+
+    /// The ready (or degraded) server serving `model`.
+    pub fn route(&self, model: &str) -> Option<Arc<Server>> {
+        self.servers
+            .lock()
+            .unwrap()
+            .values()
+            .find(|s| {
+                s.served_model_name == model && matches!(s.state(), State::Ready | State::Degraded)
+            })
+            .cloned()
+    }
+
+    pub fn all(&self) -> Vec<Arc<Server>> {
+        let mut v: Vec<_> = self.servers.lock().unwrap().values().cloned().collect();
+        v.sort_by(|a, b| a.provider_id.cmp(&b.provider_id));
+        v
+    }
+
+    pub fn snapshots(&self) -> Vec<Snapshot> {
+        self.all().iter().map(|s| s.snapshot()).collect()
+    }
+
+    /// Replaces the keys a provider's server accepts.
+    pub fn set_keys(&self, provider_id: &str, keys: Vec<String>) -> bool {
+        match self.get(provider_id) {
+            Some(s) => {
+                *s.key_hashes.lock().unwrap() = keys;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Starts (or restarts) a provider's server. Returns once the child is
+    /// launched; readiness is tracked in the background.
+    pub async fn start(self: &Arc<Self>, spec: ServerSpec) -> Result<Arc<Server>> {
+        spec.profile.validate().context("launch profile")?;
+        if spec.profile.sandbox == SandboxMode::Bwrap && self.bwrap.is_none() {
+            bail!(
+                "the profile asks for the bubblewrap sandbox and bwrap is not available on this host"
+            );
+        }
+        self.stop(&spec.provider_id).await;
+        let p = &spec.profile;
+        let concurrency = p
+            .values
+            .get(p.runtime.preset().concurrency_field.unwrap_or(""))
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(32)
+            .clamp(1, 4096);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let server = Arc::new(Server {
+            provider_id: spec.provider_id.clone(),
+            profile_id: p.id.clone(),
+            runtime: p.runtime,
+            served_model_name: p.served_model_name.clone(),
+            key_hashes: Mutex::new(spec.key_hashes.clone()),
+            stats: Stats::default(),
+            permits: Arc::new(Semaphore::new(concurrency)),
+            sandboxed: p.sandbox == SandboxMode::Bwrap,
+            inner: Mutex::new(Inner {
+                state: Some(State::Starting),
+                ..Default::default()
+            }),
+            stop: stop_tx,
+            changed: self.changed.clone(),
+        });
+        self.servers
+            .lock()
+            .unwrap()
+            .insert(spec.provider_id.clone(), server.clone());
+        let me = self.clone();
+        let s2 = server.clone();
+        tokio::spawn(async move { me.run(s2, spec, stop_rx).await });
+        self.changed.notify_one();
+        Ok(server)
+    }
+
+    /// Stops a provider's server and forgets it.
+    pub async fn stop(&self, provider_id: &str) -> bool {
+        let Some(s) = self.servers.lock().unwrap().remove(provider_id) else {
+            return false;
+        };
+        let _ = s.stop.send(true);
+        // Give the run loop time to TERM and reap the child.
+        for _ in 0..150 {
+            if matches!(s.state(), State::Stopped | State::Crashed) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        self.changed.notify_one();
+        true
+    }
+
+    pub async fn stop_all(&self) {
+        let ids: Vec<String> = self.servers.lock().unwrap().keys().cloned().collect();
+        for id in ids {
+            self.stop(&id).await;
+        }
+    }
+
+    fn src(provider_id: &str) -> String {
+        format!("server:{provider_id}")
+    }
+
+    fn record(&self, f: Fact) {
+        if let Err(e) = self.audit.record(f) {
+            tracing::warn!("audit: {e:#}");
+        }
+    }
+
+    async fn run(
+        self: Arc<Self>,
+        server: Arc<Server>,
+        spec: ServerSpec,
+        mut stop: watch::Receiver<bool>,
+    ) {
+        let src = Self::src(&spec.provider_id);
+        if !spec.managed {
+            self.attach(&server, &spec, &mut stop).await;
+            return;
+        }
+        let mut crashes: VecDeque<Instant> = VecDeque::new();
+        let mut backoff = Duration::from_secs(2);
+        let mut port_tries = 0;
+        let mut port = match free_port() {
+            Ok(p) => p,
+            Err(e) => {
+                self.logs.push(&src, "error", &format!("no free port: {e}"));
+                server.set(|i| i.state = Some(State::Crashed));
+                return;
+            }
+        };
+        loop {
+            if *stop.borrow() {
+                break;
+            }
+            let outcome = self.launch_once(&server, &spec, port, &mut stop).await;
+            match outcome {
+                Outcome::Stopped => break,
+                Outcome::Failed {
+                    class,
+                    ready_before,
+                } => {
+                    if class == "port" && port_tries < 3 {
+                        port_tries += 1;
+                        if let Ok(p) = free_port() {
+                            port = p;
+                        }
+                        continue;
+                    }
+                    crashes.push_back(Instant::now());
+                    while crashes.front().is_some_and(|t| t.elapsed() > CRASH_WINDOW) {
+                        crashes.pop_front();
+                    }
+                    self.record(
+                        Fact::new("broker.server_crashed")
+                            .with("provider", &spec.provider_id)
+                            .with("runtime", spec.profile.runtime.id())
+                            .with("class", class),
+                    );
+                    server.set(|i| {
+                        i.last_error_class = class.into();
+                        i.state = Some(State::Crashed);
+                        i.pid = 0;
+                    });
+                    // A config problem (unknown architecture, corrupt file, no
+                    // GPU) will not fix itself: stop at once.
+                    let fatal = matches!(class, "upgrade" | "corrupt") && !ready_before;
+                    if fatal || crashes.len() >= MAX_CRASHES {
+                        self.logs.push(
+                            &src,
+                            "error",
+                            &format!("giving up after {} crash(es): {class}", crashes.len()),
+                        );
+                        return;
+                    }
+                    if ready_before {
+                        backoff = Duration::from_secs(2);
+                    }
+                    self.logs.push(
+                        &src,
+                        "warn",
+                        &format!("restarting in {}s ({class})", backoff.as_secs()),
+                    );
+                    tokio::select! {
+                        _ = tokio::time::sleep(backoff) => {}
+                        _ = stop.changed() => break,
+                    }
+                    backoff = (backoff * 2).min(Duration::from_secs(60));
+                }
+            }
+        }
+        server.set(|i| {
+            i.state = Some(State::Stopped);
+            i.pid = 0;
+        });
+        self.record(Fact::new("broker.server_stopped").with("provider", &spec.provider_id));
+    }
+
+    async fn attach(
+        &self,
+        server: &Arc<Server>,
+        spec: &ServerSpec,
+        stop: &mut watch::Receiver<bool>,
+    ) {
+        let url = spec.attach_url.clone().unwrap_or_default();
+        let root = url
+            .trim_end_matches('/')
+            .trim_end_matches("/v1")
+            .to_string();
+        let health = spec.profile.runtime.preset().models_path;
+        server.set(|i| i.upstream = root.clone());
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let mut fails = 0;
+        loop {
+            let ok = client
+                .get(format!("{root}{health}"))
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+                .map(|r| r.status().is_success())
+                .unwrap_or(false);
+            fails = if ok { 0 } else { fails + 1 };
+            let st = if ok {
+                State::Ready
+            } else if fails < 3 {
+                State::Degraded
+            } else {
+                State::Crashed
+            };
+            if server.state() != st {
+                server.set(|i| i.state = Some(st));
+                if st == State::Ready {
+                    self.record(
+                        Fact::new("broker.server_ready")
+                            .with("provider", &spec.provider_id)
+                            .with("mode", "attach"),
+                    );
+                }
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                _ = stop.changed() => break,
+            }
+        }
+        server.set(|i| i.state = Some(State::Stopped));
+    }
+
+    fn child_env(&self, spec: &ServerSpec, plan: &LaunchPlan) -> Vec<(String, String)> {
+        let mut env: BTreeMap<String, String> = scrubbed_env().into_iter().collect();
+        let hf = self.dirs.cache.join("huggingface");
+        env.insert("HF_HOME".into(), hf.display().to_string());
+        env.insert(
+            "LLAMA_CACHE".into(),
+            self.dirs.cache.join("llama.cpp").display().to_string(),
+        );
+        env.insert(
+            "VLLM_CACHE_ROOT".into(),
+            self.dirs.cache.join("vllm").display().to_string(),
+        );
+        env.insert(
+            "XDG_CACHE_HOME".into(),
+            self.dirs.cache.display().to_string(),
+        );
+        env.insert("TMPDIR".into(), self.dirs.scratch.display().to_string());
+        env.insert("VLLM_NO_USAGE_STATS".into(), "1".into());
+        env.insert("DO_NOT_TRACK".into(), "1".into());
+        if matches!(spec.profile.model, ModelSource::Local { .. }) {
+            env.insert("HF_HUB_OFFLINE".into(), "1".into());
+        } else if let Some(t) = &spec.hf_token {
+            env.insert("HF_TOKEN".into(), t.clone());
+        }
+        for (k, v) in &plan.env {
+            env.insert(k.clone(), v.clone());
+        }
+        env.into_iter().collect()
+    }
+
+    async fn launch_once(
+        &self,
+        server: &Arc<Server>,
+        spec: &ServerSpec,
+        port: u16,
+        stop: &mut watch::Receiver<bool>,
+    ) -> Outcome {
+        let src = Self::src(&spec.provider_id);
+        let plan = match self.plan_for(&spec.profile, port) {
+            Ok(p) => p,
+            Err(e) => {
+                self.logs
+                    .push(&src, "error", &format!("launch plan: {e:#}"));
+                return Outcome::Failed {
+                    class: "exit",
+                    ready_before: false,
+                };
+            }
+        };
+        let env = self.child_env(spec, &plan);
+        if let Some(pre) = &plan.preload {
+            self.logs.info(&src, &format!("preload: {}", pre.join(" ")));
+            let mut cmd = tokio::process::Command::new(&pre[0]);
+            cmd.args(&pre[1..])
+                .env_clear()
+                .envs(env.clone())
+                .kill_on_drop(true);
+            match tokio::time::timeout(Duration::from_secs(600), cmd.output()).await {
+                Ok(Ok(o)) => {
+                    for l in String::from_utf8_lossy(&o.stdout)
+                        .lines()
+                        .chain(String::from_utf8_lossy(&o.stderr).lines())
+                    {
+                        self.logs.push(&src, level_of(l), l);
+                    }
+                    if !o.status.success() {
+                        return Outcome::Failed {
+                            class: "exit",
+                            ready_before: false,
+                        };
+                    }
+                }
+                _ => {
+                    return Outcome::Failed {
+                        class: "exit",
+                        ready_before: false,
+                    };
+                }
+            }
+        }
+        self.logs
+            .info(&src, &format!("starting: {}", redact_plan(&plan)));
+        let mut cmd = tokio::process::Command::new(&plan.program);
+        cmd.args(&plan.args)
+            .env_clear()
+            .envs(env)
+            .current_dir(&self.dirs.scratch)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .process_group(0);
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                self.logs
+                    .push(&src, "error", &format!("spawn {}: {e}", plan.program));
+                return Outcome::Failed {
+                    class: "exit",
+                    ready_before: false,
+                };
+            }
+        };
+        let pid = child.id().unwrap_or(0);
+        let upstream = format!("http://127.0.0.1:{port}");
+        server.set(|i| {
+            i.pid = pid;
+            i.port = port;
+            i.upstream = upstream.clone();
+            i.state = Some(State::Loading);
+            i.load_pct = 0;
+        });
+        self.record(
+            Fact::new("broker.server_started")
+                .with("provider", &spec.provider_id)
+                .with("profile", &spec.profile.id)
+                .with("runtime", spec.profile.runtime.id())
+                .with("port", port)
+                .with("sandbox", plan.sandboxed),
+        );
+        let tail = Arc::new(Mutex::new(String::new()));
+        if let Some(o) = child.stdout.take() {
+            tokio::spawn(pump(
+                o,
+                self.logs.clone(),
+                src.clone(),
+                tail.clone(),
+                server.clone(),
+            ));
+        }
+        if let Some(e) = child.stderr.take() {
+            tokio::spawn(pump(
+                e,
+                self.logs.clone(),
+                src.clone(),
+                tail.clone(),
+                server.clone(),
+            ));
+        }
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        // vLLM compiles graphs and llama-server may download the model first:
+        // allow a long warm-up, but a dead child ends it at once.
+        let deadline = Instant::now()
+            + Duration::from_secs(if spec.profile.runtime.is_vllm() {
+                1800
+            } else {
+                1200
+            });
+        let mut ready = false;
+        let mut fails = 0;
+        loop {
+            tokio::select! {
+                status = child.wait() => {
+                    let class = classify(&tail.lock().unwrap());
+                    let code = status.ok().and_then(|s| s.code()).unwrap_or(-1);
+                    // `lms server start` and other launchers that detach exit 0
+                    // once their daemon is up: keep watching the endpoint.
+                    if code == 0 && spec.profile.runtime == Runtime::Lmstudio {
+                        return self.watch_detached(server, spec, &upstream, &plan, stop).await;
+                    }
+                    self.logs.push(&src, "error", &format!("exited with code {code} ({class})"));
+                    return Outcome::Failed { class, ready_before: ready };
+                }
+                _ = stop.changed() => {
+                    terminate(&mut child, pid, spec.profile.runtime).await;
+                    return Outcome::Stopped;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(if ready { 10_000 } else { 500 })) => {}
+            }
+            let ok = probe_ready(&client, &upstream, &plan).await;
+            if !ready {
+                if ok {
+                    ready = true;
+                    let mml = max_model_len(&client, &upstream, &plan).await;
+                    server.set(|i| {
+                        i.state = Some(State::Ready);
+                        i.max_model_len = mml;
+                        i.load_pct = 100;
+                        i.last_error_class.clear();
+                    });
+                    self.logs
+                        .info(&src, &format!("ready on {upstream} (context {mml})"));
+                    self.record(
+                        Fact::new("broker.server_ready")
+                            .with("provider", &spec.provider_id)
+                            .with("runtime", spec.profile.runtime.id())
+                            .with("port", port),
+                    );
+                } else if Instant::now() > deadline {
+                    self.logs
+                        .push(&src, "error", "did not become ready in time");
+                    terminate(&mut child, pid, spec.profile.runtime).await;
+                    return Outcome::Failed {
+                        class: "exit",
+                        ready_before: false,
+                    };
+                }
+            } else {
+                fails = if ok { 0 } else { fails + 1 };
+                let st = if fails == 0 {
+                    State::Ready
+                } else {
+                    State::Degraded
+                };
+                if server.state() != st {
+                    server.set(|i| i.state = Some(st));
+                }
+            }
+        }
+    }
+
+    async fn watch_detached(
+        &self,
+        server: &Arc<Server>,
+        spec: &ServerSpec,
+        upstream: &str,
+        plan: &LaunchPlan,
+        stop: &mut watch::Receiver<bool>,
+    ) -> Outcome {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let mut ready = false;
+        loop {
+            let ok = probe_ready(&client, upstream, plan).await;
+            if ok && !ready {
+                ready = true;
+                server.set(|i| i.state = Some(State::Ready));
+                self.record(
+                    Fact::new("broker.server_ready")
+                        .with("provider", &spec.provider_id)
+                        .with("runtime", spec.profile.runtime.id()),
+                );
+            } else if !ok && ready {
+                return Outcome::Failed {
+                    class: "exit",
+                    ready_before: true,
+                };
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                _ = stop.changed() => {
+                    if let Some(p) = crate::probe::which("lms") {
+                        let _ = crate::probe::run(&p, &["server", "stop"], Duration::from_secs(20)).await;
+                    }
+                    return Outcome::Stopped;
+                }
+            }
+        }
+    }
+
+    /// Downloaded models under the models directory: `(key, bytes, path)`.
+    pub fn local_models(&self) -> Vec<(String, u64, PathBuf)> {
+        crate::download::local_models(&self.dirs.models)
+    }
+
+    pub fn models_dir(&self) -> &Path {
+        &self.dirs.models
+    }
+}
+
+enum Outcome {
+    Stopped,
+    Failed {
+        class: &'static str,
+        ready_before: bool,
+    },
+}
+
+/// belai's `proc.LineTee`: each line of a child's output goes to the log
+/// hub and a bounded tail kept for classifying a failure.
+async fn pump<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
+    r: R,
+    logs: LogHub,
+    src: String,
+    tail: Arc<Mutex<String>>,
+    server: Arc<Server>,
+) {
+    let mut lines = BufReader::new(r).lines();
+    while let Ok(Some(l)) = lines.next_line().await {
+        if let Some(p) = load_pct(&l) {
+            server.set(|i| i.load_pct = p);
+        }
+        logs.push(&src, level_of(&l), &l);
+        let mut t = tail.lock().unwrap();
+        t.push_str(&l);
+        t.push('\n');
+        if t.len() > TAIL_BYTES {
+            let cut = t.len() - TAIL_BYTES;
+            let cut = (cut..t.len())
+                .find(|i| t.is_char_boundary(*i))
+                .unwrap_or(t.len());
+            t.drain(..cut);
+        }
+    }
+}
+
+/// The plan as a log line, with any token-shaped value hidden.
+fn redact_plan(p: &LaunchPlan) -> String {
+    p.display()
+        .split(' ')
+        .map(|w| {
+            let up = w.to_ascii_uppercase();
+            if up.starts_with("HF_TOKEN=") || up.contains("_KEY=") || up.contains("TOKEN=") {
+                format!("{}=[redacted]", w.split('=').next().unwrap_or(""))
+            } else {
+                w.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A loading percentage in a line: vLLM's shard progress, llama.cpp's
+/// download bar.
+pub fn load_pct(line: &str) -> Option<u32> {
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)(?:loading|shards|download|completed)[^%]{0,80}?(\d{1,3})%|(\d{1,3})% ?completed",
+        )
+        .unwrap()
+    });
+    let c = RE.captures(line)?;
+    let n: u32 = c.get(1).or(c.get(2))?.as_str().parse().ok()?;
+    (n <= 100).then_some(n)
+}
+
+/// belai's `serverReady`: `/health` 200 is ready, 503 is loading; then the
+/// models route must answer.
+async fn probe_ready(client: &reqwest::Client, root: &str, plan: &LaunchPlan) -> bool {
+    let health = client
+        .get(format!("{root}{}", plan.health_path))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await;
+    match health {
+        Ok(r) if r.status().is_success() => {}
+        _ => return false,
+    }
+    if plan.health_path == plan.models_path {
+        return true;
+    }
+    client
+        .get(format!("{root}{}", plan.models_path))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .map(|r| r.status().is_success())
+        .unwrap_or(false)
+}
+
+/// The served context length: vLLM's `/v1/models` `max_model_len`, or
+/// llama-server's `/props` `n_ctx`.
+async fn max_model_len(client: &reqwest::Client, root: &str, plan: &LaunchPlan) -> u64 {
+    if let Ok(r) = client
+        .get(format!("{root}{}", plan.models_path))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        && let Ok(v) = r.json::<serde_json::Value>().await
+        && let Some(n) = v["data"]
+            .as_array()
+            .and_then(|a| a.iter().find_map(|m| m["max_model_len"].as_u64()))
+    {
+        return n;
+    }
+    if let Ok(r) = client
+        .get(format!("{root}/props"))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        && let Ok(v) = r.json::<serde_json::Value>().await
+    {
+        if let Some(n) = v["default_generation_settings"]["n_ctx"].as_u64() {
+            return n;
+        }
+        if let Some(n) = v["n_ctx"].as_u64() {
+            return n;
+        }
+    }
+    0
+}
+
+/// belai's `makeStop`: TERM the process group, wait, then KILL.
+async fn terminate(child: &mut tokio::process::Child, pid: u32, runtime: Runtime) {
+    if pid > 0 {
+        // SAFETY: signalling a process group we created.
+        unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
+    }
+    let grace = if runtime.is_vllm() { 15 } else { 5 };
+    if tokio::time::timeout(Duration::from_secs(grace), child.wait())
+        .await
+        .is_err()
+    {
+        if pid > 0 {
+            unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+        }
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
+}
+
+/// Containers are named after the served model; a container left behind
+/// by a crash is removed before a new start.
+pub async fn cleanup_container(p: &LaunchProfile) {
+    if let Runner::Container { engine, .. } = &p.runner
+        && let Some(e) = crate::probe::which(engine)
+    {
+        let name = format!("kls-{}", p.served_model_name.replace(['/', ':', '@'], "-"));
+        let _ = crate::probe::run(&e, &["rm", "-f", &name], Duration::from_secs(30)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrub_drops_secrets_and_loader_variables() {
+        let vars = [
+            ("PATH", "/usr/bin"),
+            ("HOME", "/home/u"),
+            ("OPENAI_API_KEY", "x"),
+            ("HF_TOKEN", "x"),
+            ("GITHUB_TOKEN", "x"),
+            ("KELEUSTES_VAULT_BACKEND", "x"),
+            ("LD_PRELOAD", "x"),
+            ("MY_SECRET", "x"),
+            ("SSH_AUTH_SOCK", "/run/agent"),
+            ("CF_ACCOUNT_ID", "x"),
+            ("LANG", "C"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()));
+        let kept: Vec<String> = scrub(vars.into_iter())
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(kept, ["PATH", "HOME", "LANG"]);
+    }
+
+    #[test]
+    fn load_percentages_are_read() {
+        assert_eq!(
+            load_pct("Loading safetensors checkpoint shards:  50% Completed | 1/2"),
+            Some(50)
+        );
+        assert_eq!(
+            load_pct("common_download_file_single: download 37% of gemma.gguf"),
+            Some(37)
+        );
+        assert_eq!(load_pct("GPU KV cache usage: 3.0%"), None);
+        assert_eq!(load_pct("nothing"), None);
+    }
+
+    #[test]
+    fn stats_report_percentiles_and_rate() {
+        let s = Stats::default();
+        for t in [100, 300, 200] {
+            s.record(Some(t), 60, true);
+        }
+        s.record(None, 0, false);
+        assert_eq!(s.ttft_p50(), 200);
+        assert_eq!(s.tok_s(), 3.0);
+        assert_eq!(s.requests.load(Ordering::Relaxed), 4);
+        assert_eq!(s.errors.load(Ordering::Relaxed), 1);
+    }
+}

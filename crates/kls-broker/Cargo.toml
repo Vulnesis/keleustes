@@ -1,0 +1,48 @@
+[package]
+name = "kls-broker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Keleustes local model server broker: runs vLLM, llama-server, ollama and other OpenAI-compatible servers for Keleustes and belai"
+
+[[bin]]
+name = "kls-broker"
+path = "src/main.rs"
+
+[dependencies]
+kls-proto.workspace = true
+kls-llm-presets.workspace = true
+anyhow.workspace = true
+tokio = { workspace = true, features = ["process", "io-util"] }
+tokio-stream.workspace = true
+futures.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+base64.workspace = true
+rand.workspace = true
+uuid.workspace = true
+prost.workspace = true
+tonic.workspace = true
+rcgen.workspace = true
+x509-parser.workspace = true
+pem.workspace = true
+reqwest = { workspace = true, features = ["stream", "json"] }
+axum.workspace = true
+bytes.workspace = true
+hmac.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+hyper-util.workspace = true
+tower.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+libc.workspace = true
+regex.workspace = true
+clap.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -6,7 +6,8 @@
 //! command sandbox the server keeps the network (it must listen), and GPU
 //! device nodes are bound in so Vulkan, ROCm and CUDA still work. Secret
 //! directories (the user's SSH and GPG keys, Keleustes's and the broker's
-//! own state) are hidden behind empty tmpfs mounts.
+//! own state) are hidden: directories behind empty tmpfs mounts, files
+//! behind /dev/null.
 
 use serde::{Deserialize, Serialize};
 
@@ -55,7 +56,7 @@ pub struct BwrapSpec {
     pub read_only: Vec<String>,
     /// Paths bound writable (the server's cache and scratch directories).
     pub writable: Vec<String>,
-    /// Paths hidden behind an empty tmpfs.
+    /// Paths hidden: a directory behind an empty tmpfs, a file behind /dev/null.
     pub hidden: Vec<String>,
     pub gpu: GpuDevices,
     pub chdir: Option<String>,
@@ -112,9 +113,13 @@ impl BwrapSpec {
         for p in uniq(&self.writable) {
             a.extend(["--bind-try".into(), p.clone(), p]);
         }
+        // A directory is covered by an empty tmpfs; a file (`.netrc`) by
+        // /dev/null, since bwrap cannot mount a tmpfs on a file.
         for p in uniq(&self.hidden) {
-            if std::path::Path::new(&p).exists() {
-                a.extend(["--tmpfs".into(), p]);
+            match std::fs::metadata(&p) {
+                Ok(m) if m.is_dir() => a.extend(["--tmpfs".into(), p]),
+                Ok(_) => a.extend(["--ro-bind".into(), "/dev/null".into(), p]),
+                Err(_) => {}
             }
         }
         if let Some(d) = &self.chdir {
@@ -146,7 +151,11 @@ mod tests {
             bwrap: "/usr/bin/bwrap".into(),
             read_only: vec!["/srv/models/gemma/".into()],
             writable: vec!["/srv/cache".into(), "/srv/cache".into()],
-            hidden: vec!["/nonexistent-secret-dir".into()],
+            hidden: vec![
+                "/nonexistent-secret-dir".into(),
+                "/etc/hostname".into(),
+                "/etc".into(),
+            ],
             gpu: GpuDevices {
                 dri: true,
                 kfd: true,
@@ -170,6 +179,14 @@ mod tests {
         assert!(
             !a.contains("nonexistent-secret-dir"),
             "missing hidden paths are skipped"
+        );
+        assert!(
+            a.contains("--ro-bind /dev/null /etc/hostname"),
+            "a hidden file is masked with /dev/null"
+        );
+        assert!(
+            a.contains("--tmpfs /etc "),
+            "a hidden directory gets a tmpfs"
         );
         assert!(a.ends_with("--chdir /srv/cache --"));
     }

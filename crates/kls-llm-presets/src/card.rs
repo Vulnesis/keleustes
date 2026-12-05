@@ -223,6 +223,14 @@ impl ModelCard {
     }
 }
 
+/// Speculative-decoding heads (MTP, draft models) ship beside the weights
+/// and are not a quant of the model.
+fn is_aux(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.split('/')
+        .any(|s| s == "mtp" || s.starts_with("mtp-") || s.contains("draft"))
+}
+
 fn is_mmproj(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     n.ends_with(".gguf") && n.contains("mmproj")
@@ -286,7 +294,7 @@ fn artifacts_from(
         .cloned();
     for f in files
         .iter()
-        .filter(|f| f.name.ends_with(".gguf") && !is_mmproj(&f.name))
+        .filter(|f| f.name.ends_with(".gguf") && !is_mmproj(&f.name) && !is_aux(&f.name))
     {
         let Some(q) = gguf_quant(&f.name) else {
             continue;
@@ -402,7 +410,9 @@ mod tests {
                 {"rfilename": "README.md"},
                 {"rfilename": "gemma-4-E4B-it-Q4_K_M.gguf", "lfs": {"size": 2_600_000_000u64, "sha256": "aa"}},
                 {"rfilename": "gemma-4-E4B-it-Q8_0.gguf", "lfs": {"size": 4_100_000_000u64, "sha256": "bb"}},
-                {"rfilename": "mmproj-F16.gguf", "lfs": {"size": 900_000_000u64, "sha256": "cc"}}
+                {"rfilename": "mmproj-F16.gguf", "lfs": {"size": 900_000_000u64, "sha256": "cc"}},
+                {"rfilename": "MTP/mtp-gemma-4-E4B-it-F16.gguf", "lfs": {"size": 170_000_000u64, "sha256": "dd"}},
+                {"rfilename": "draft/gemma-4-E4B-it-Q8_0.gguf", "lfs": {"size": 1u64, "sha256": "ee"}}
             ]
         })
     }
