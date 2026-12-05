@@ -200,6 +200,9 @@ struct Inner {
     pid: u32,
     port: u16,
     upstream: String,
+    /// The key the broker gave the server (LiteLLM's master key), sent on
+    /// every upstream request. Never in a snapshot, a log or a fact.
+    upstream_key: String,
     max_model_len: u64,
     last_error_class: String,
     load_pct: u32,
@@ -240,6 +243,11 @@ impl Server {
     /// The upstream root (`http://127.0.0.1:port`), once launched.
     pub fn upstream(&self) -> String {
         self.inner.lock().unwrap().upstream.clone()
+    }
+
+    /// The key to send upstream, empty when the server takes none.
+    pub fn upstream_key(&self) -> String {
+        self.inner.lock().unwrap().upstream_key.clone()
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -698,7 +706,26 @@ impl Supervisor {
                 };
             }
         };
-        let env = self.child_env(spec, &plan);
+        let mut env = self.child_env(spec, &plan);
+        // LiteLLM refuses to start without a master key. The broker makes one
+        // per launch (or keeps the profile's), sends it upstream itself and
+        // conceals it in the log; clients still use their own broker keys.
+        let upstream_key = if spec.profile.runtime == Runtime::Litellm {
+            match env.iter().find(|(k, _)| k == "LITELLM_MASTER_KEY") {
+                Some((_, v)) => v.clone(),
+                None => {
+                    use rand::RngCore;
+                    let mut b = [0u8; 24];
+                    rand::rng().fill_bytes(&mut b);
+                    let k = format!("sk-kls-{}", hex::encode(b));
+                    env.push(("LITELLM_MASTER_KEY".into(), k.clone()));
+                    k
+                }
+            }
+        } else {
+            String::new()
+        };
+        self.logs.redact(&upstream_key);
         if let Some(pre) = &plan.preload {
             self.logs.info(&src, &format!("preload: {}", pre.join(" ")));
             let mut cmd = tokio::process::Command::new(&pre[0]);
@@ -758,6 +785,7 @@ impl Supervisor {
             i.pid = pid;
             i.port = port;
             i.upstream = upstream.clone();
+            i.upstream_key = upstream_key.clone();
             i.state = Some(State::Loading);
             i.load_pct = 0;
         });
@@ -829,7 +857,7 @@ impl Supervisor {
                 }
                 _ = tokio::time::sleep(Duration::from_millis(if ready { 10_000 } else { 500 })) => {}
             }
-            let mut ok = probe_ready(&client, &upstream, &plan).await;
+            let mut ok = probe_ready(&client, &upstream, &plan, &upstream_key).await;
             if let (Some(tag), true, false) = (&ollama_tag, ok, ready)
                 && !ollama_has(&client, &upstream, tag).await
             {
@@ -865,7 +893,7 @@ impl Supervisor {
             if !ready {
                 if ok {
                     ready = true;
-                    let mml = max_model_len(&client, &upstream, &plan).await;
+                    let mml = max_model_len(&client, &upstream, &plan, &upstream_key).await;
                     server.set(|i| {
                         i.state = Some(State::Ready);
                         i.max_model_len = mml;
@@ -917,7 +945,7 @@ impl Supervisor {
             .unwrap();
         let mut ready = false;
         loop {
-            let ok = probe_ready(&client, upstream, plan).await;
+            let ok = probe_ready(&client, upstream, plan, &server.upstream_key()).await;
             if ok && !ready {
                 ready = true;
                 server.set(|i| i.state = Some(State::Ready));
@@ -1022,10 +1050,18 @@ pub fn load_pct(line: &str) -> Option<u32> {
 
 /// belai's `serverReady`: `/health` 200 is ready, 503 is loading; then the
 /// models route must answer.
-async fn probe_ready(client: &reqwest::Client, root: &str, plan: &LaunchPlan) -> bool {
-    let health = client
-        .get(format!("{root}{}", plan.health_path))
-        .timeout(Duration::from_secs(5))
+/// A GET to the server, with its key when it takes one.
+fn get(client: &reqwest::Client, url: String, key: &str) -> reqwest::RequestBuilder {
+    let rb = client.get(url).timeout(Duration::from_secs(5));
+    if key.is_empty() {
+        rb
+    } else {
+        rb.bearer_auth(key)
+    }
+}
+
+async fn probe_ready(client: &reqwest::Client, root: &str, plan: &LaunchPlan, key: &str) -> bool {
+    let health = get(client, format!("{root}{}", plan.health_path), key)
         .send()
         .await;
     match health {
@@ -1035,9 +1071,7 @@ async fn probe_ready(client: &reqwest::Client, root: &str, plan: &LaunchPlan) ->
     if plan.health_path == plan.models_path {
         return true;
     }
-    client
-        .get(format!("{root}{}", plan.models_path))
-        .timeout(Duration::from_secs(5))
+    get(client, format!("{root}{}", plan.models_path), key)
         .send()
         .await
         .map(|r| r.status().is_success())
@@ -1096,10 +1130,8 @@ async fn ollama_pull(client: &reqwest::Client, root: &str, tag: &str) -> Result<
 
 /// The served context length: vLLM's `/v1/models` `max_model_len`, or
 /// llama-server's `/props` `n_ctx`.
-async fn max_model_len(client: &reqwest::Client, root: &str, plan: &LaunchPlan) -> u64 {
-    if let Ok(r) = client
-        .get(format!("{root}{}", plan.models_path))
-        .timeout(Duration::from_secs(5))
+async fn max_model_len(client: &reqwest::Client, root: &str, plan: &LaunchPlan, key: &str) -> u64 {
+    if let Ok(r) = get(client, format!("{root}{}", plan.models_path), key)
         .send()
         .await
         && let Ok(v) = r.json::<serde_json::Value>().await
@@ -1109,11 +1141,7 @@ async fn max_model_len(client: &reqwest::Client, root: &str, plan: &LaunchPlan) 
     {
         return n;
     }
-    if let Ok(r) = client
-        .get(format!("{root}/props"))
-        .timeout(Duration::from_secs(5))
-        .send()
-        .await
+    if let Ok(r) = get(client, format!("{root}/props"), key).send().await
         && let Ok(v) = r.json::<serde_json::Value>().await
     {
         if let Some(n) = v["default_generation_settings"]["n_ctx"].as_u64() {
@@ -1202,6 +1230,26 @@ mod tests {
         let root = format!("http://{}", l.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(l, app).await });
         root
+    }
+
+    #[test]
+    fn probes_send_the_server_key_only_when_there_is_one() {
+        let c = reqwest::Client::new();
+        let with = get(&c, "http://127.0.0.1:1/v1/models".into(), "sk-kls-abc")
+            .build()
+            .unwrap();
+        assert_eq!(
+            with.headers()[reqwest::header::AUTHORIZATION],
+            "Bearer sk-kls-abc"
+        );
+        let without = get(&c, "http://127.0.0.1:1/health".into(), "")
+            .build()
+            .unwrap();
+        assert!(
+            !without
+                .headers()
+                .contains_key(reqwest::header::AUTHORIZATION)
+        );
     }
 
     #[tokio::test]
