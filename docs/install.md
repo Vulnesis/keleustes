@@ -239,7 +239,48 @@ sudo -u keleustes keleustes --data /var/lib/keleustes token new --label build-bo
 ```
 
 With no OS keyring for the service user, the vault master key is the
-0600 `vault.key` file in `dataDir`.
+0600 `vault.key` file in `dataDir`. A server can keep it sealed instead
+(see [Vault key backends](#vault-key-backends)).
+
+## Vault key backends
+
+The vault seals provider keys under one 256-bit master key.
+`KELEUSTES_VAULT_BACKEND` chooses where that key lives; an unknown value
+stops Keleustes rather than falling back.
+
+| Backend | Where the master key is | Needs |
+| --- | --- | --- |
+| `keyring` (default) | the OS keyring, else `vault.key` with a warning | a keyring for the user |
+| `file` | `vault.key` in the data directory, mode 0600 | nothing |
+| `pem` | `vault.key.wrapped`, sealed to an X25519 private key | the PEM key file |
+| `tpm` | `vault-tpm/seal.pub` and `seal.priv`, sealed to this machine's TPM 2.0 | `tpm2-tools` and access to `/dev/tpmrm0` |
+
+The `pem` backend reads its private key from `KELEUSTES_VAULT_PEM_KEY`, or
+`vault-key.pem` in the data directory. Any PKCS#8 X25519 key works, so the key
+can come from `openssl genpkey -algorithm X25519` or `keleustes vault keygen`,
+and can live on removable or separately backed-up storage. The wrapped file
+uses an ephemeral X25519 key, HKDF-SHA256 and XChaCha20-Poly1305; it holds no
+plain key.
+
+The `tpm` backend runs `tpm2_createprimary`, `tpm2_create`, `tpm2_load` and
+`tpm2_unseal` with a fixed argv and an environment holding only `PATH` and
+`TPM2TOOLS_TCTI`. The master key travels on stdin and stdout, never argv. The
+sealed blob opens only on the TPM that made it, so back up the vault with
+another backend first.
+
+Move an existing vault between backends:
+
+```sh
+keleustes vault status
+keleustes vault keygen                     # pem only; never replaces a file
+keleustes vault migrate-backend --to pem   # or tpm, file, keyring
+export KELEUSTES_VAULT_BACKEND=pem
+```
+
+`migrate-backend` opens the vault with the current backend, copies the key
+into the new one (refusing a backend that already holds a key), then opens the
+database with the new backend and checks the sealed key check before it
+reports success. The old copy is left in place for you to remove.
 
 ## From source
 
