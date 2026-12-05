@@ -85,9 +85,32 @@ removed. `HF_TOKEN` is added only for a gated download.
 3. On the model machine, pass the token on stdin, never as an argument:
 
    ```sh
-   kls-broker join          # paste the token, then Ctrl-D
-   kls-broker run           # link to Keleustes and serve on 127.0.0.1:18090
+   kls-broker join             # paste the token, then Ctrl-D
+   kls-broker service install  # run it as your service on 127.0.0.1:18090
    ```
+
+   `kls-broker run` serves in the foreground instead. `kls-broker status`
+   shows the version, the join and the service; `kls-broker service
+   uninstall` stops and removes the service.
+
+Two shortcuts skip the copying:
+
+- **This machine.** When `kls-broker` is installed beside `keleustes` (Homebrew
+  and Nix install both) or on PATH, the Add broker panel offers **Install on
+  this machine**. It runs `kls-broker join` with the token on stdin, then
+  `kls-broker service install`.
+- **A belai host.** On a host joined with `--keleustes-manage=provision`, the
+  host's Products list has **Model broker** → **Install**. The host downloads
+  the `kls-broker` asset of the version you pin (this server's by default),
+  checks it against the release's `checksums.txt`, joins with a single-use
+  broker token Keleustes mints when the action is sent (in the action's grant,
+  written to `kls-broker join` on stdin, never argv), and installs the service.
+  Upgrade and uninstall are there too.
+
+The service is a systemd user unit (`~/.config/systemd/user/kls-broker.service`)
+on Linux, which stops at logout unless `loginctl enable-linger` is set, and a
+launchd agent (`~/Library/LaunchAgents/is.vulnes.kls-broker.plist`) on macOS. No
+step needs root.
 
 The Add broker panel follows the steps (token issued, joined, linked, GPU
 found, ready) from the broker's own reports. Each broker card shows the link

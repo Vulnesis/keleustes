@@ -170,6 +170,40 @@ async fn drive_actions(
     }
 }
 
+/// The grant a broker install carries: a single-use broker join token minted
+/// at send time, never stored, which the host writes to `kls-broker join` on
+/// stdin (env name [`hosts::BROKER_TOKEN_ENV`]). A preview carries none.
+async fn broker_join_grant(hub: &Hub, row: &HostActionRow) -> Option<pb::VaultGrant> {
+    use kls_core::hosts::HostActionRowExt;
+    if row.kind != "product_install"
+        || row.dry_run
+        || row.params().get("product").map(String::as_str) != Some(hosts::BROKER_PRODUCT)
+    {
+        return None;
+    }
+    let label = format!("host-install:{}", row.node_id);
+    let by = format!("keleustes:host-action:{}", row.id);
+    match hub
+        .mint_token_kind(&label, hosts::AUTH_GRANT_TTL_MS, &by, "broker")
+        .await
+    {
+        Ok(t) => Some(pb::VaultGrant {
+            grant_id: format!("join:{}", t.id),
+            secrets: vec![pb::VaultSecret {
+                provider: "keleustes".into(),
+                env: hosts::BROKER_TOKEN_ENV.into(),
+                value: t.token,
+            }],
+            expires_at_ms: t.expires_at,
+            mcp: Vec::new(),
+        }),
+        Err(e) => {
+            tracing::warn!("broker join token for a host action: {e:#}");
+            None
+        }
+    }
+}
+
 async fn action_frame(hub: &Hub, row: &HostActionRow) -> pb::HostAction {
     use kls_core::hosts::HostActionRowExt;
     let o = row.origin();
@@ -200,7 +234,7 @@ async fn action_frame(hub: &Hub, row: &HostActionRow) -> pb::HostAction {
             expires_at_ms: g.expires_at_ms,
             mcp: Vec::new(),
         }),
-        Ok(None) => None,
+        Ok(None) => broker_join_grant(hub, row).await,
         Err(e) => {
             tracing::warn!("vault grant for a host action: {e:#}");
             None
