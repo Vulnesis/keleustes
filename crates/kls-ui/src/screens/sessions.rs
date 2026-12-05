@@ -154,6 +154,10 @@ struct HarnessCtx {
     policy: kls_core::harness::KeyPolicy,
     keys: Vec<kls_store::vault::SecretMeta>,
     resumable: Vec<(String, String, String, String, String)>,
+    /// The native sessions among `resumable`: (node, harness, native id,
+    /// key). Starting one goes through `adopt_native` (live refusal, kill
+    /// switch, audit), not a plain harness resume.
+    native_keys: Vec<(String, String, String, String)>,
     /// Measured startup per (node, harness) from stored end facts.
     startup: kls_core::harness::StartupTable,
     /// Stored MCP bindings (names only) the dialog may attach.
@@ -544,6 +548,7 @@ impl Screen {
                 }
                 // Native sessions the nodes report (native adoption): ended,
                 // resumable ones in an offered directory.
+                let mut native_keys = Vec::new();
                 for r in core
                     .native_sessions(&kls_store::native::NativeQuery {
                         limit: 500,
@@ -564,6 +569,12 @@ impl Screen {
                             r.native_id.clone(),
                             format!("native · {}", super::native_sessions::title_text(&r)),
                         ));
+                        native_keys.push((
+                            r.node_id.clone(),
+                            r.harness.clone(),
+                            r.native_id.clone(),
+                            r.key.clone(),
+                        ));
                     }
                 }
                 Ok(HarnessCtx {
@@ -572,6 +583,7 @@ impl Screen {
                         .await
                         .unwrap_or_default(),
                     resumable,
+                    native_keys,
                     startup: core.harness_startup().await?,
                     mcp: kls_core::sessions::start::mcp_bindings(&core)
                         .await
@@ -2702,6 +2714,16 @@ impl Screen {
             let node_id = n.node_id.clone();
             let spec = n.spec();
             let harness = n.picker.request(&n.node_id, &n.cwd, &n.prompt);
+            // A native session picked under Resume is an adoption.
+            let native_key = harness
+                .as_ref()
+                .filter(|r| !r.resume.is_empty())
+                .and_then(|r| {
+                    hctx.native_keys
+                        .iter()
+                        .find(|k| k.0 == r.node_id && k.1 == r.harness && k.2 == r.resume)
+                        .map(|k| k.3.clone())
+                });
             let fields = if harness.is_some() {
                 StartFields::default()
             } else {
@@ -2724,6 +2746,18 @@ impl Screen {
             let slot = self.dispatched.clone();
             model.act(move |m| async move {
                 let r = match (harness, m.core().gateway()) {
+                    // A native session: the adoption checks and audit.
+                    (Some(req), _) if native_key.is_some() => m
+                        .core()
+                        .adopt_native(&kls_core::native::AdoptRequest {
+                            node_id: req.node_id.clone(),
+                            key: native_key.unwrap_or_default(),
+                            action: "resume".into(),
+                            actor: "owner".into(),
+                            ..Default::default()
+                        })
+                        .await
+                        .map(|a| a.dispatch_id),
                     // A harness: the audited plan, key mode and dispatch.
                     (Some(req), _) => {
                         m.core()
