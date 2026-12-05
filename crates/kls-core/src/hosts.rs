@@ -905,7 +905,7 @@ pub async fn inventory(core: &Core, node_id: &str) -> Result<Option<(i64, Invent
 /// `keleustes host` command beside the running app, whose own hub has no
 /// links) counts by its last heartbeat; the app's action stream delivers
 /// what is queued.
-async fn online(core: &Core, node_id: &str) -> bool {
+pub(crate) async fn online(core: &Core, node_id: &str) -> bool {
     if let Ok(g) = core.gateway()
         && g.online().await.iter().any(|n| n == node_id)
     {

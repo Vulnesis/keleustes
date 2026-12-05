@@ -220,6 +220,12 @@ pub enum SessionsCmd {
     },
     /// Send an A2A message as the owner (keleustes:owner).
     A2aSend { to: String, text: String },
+    /// Announce to every live session as the owner; each must ack (noop or
+    /// plan). Prints the broadcast id.
+    A2aAnnounce { text: String },
+    /// Where each recipient of an announce stands (pending, noop, plan,
+    /// expired, unreachable).
+    A2aAcks { broadcast: String },
     /// Store a vault key read from standard input; prints its id.
     VaultKey {
         #[arg(long)]
@@ -254,6 +260,8 @@ impl SessionsCmd {
             SessionsCmd::HarnessKeys { .. } => "sessions.harness-keys",
             SessionsCmd::A2aBlackout { .. } => "sessions.a2a-blackout",
             SessionsCmd::A2aSend { .. } => "sessions.a2a-send",
+            SessionsCmd::A2aAnnounce { .. } => "sessions.a2a-announce",
+            SessionsCmd::A2aAcks { .. } => "sessions.a2a-acks",
             SessionsCmd::VaultKey { .. } => "sessions.vault-key",
         }
     }
@@ -266,6 +274,7 @@ impl SessionsCmd {
             | SessionsCmd::Harnesses { .. }
             | SessionsCmd::Transcript { .. }
             | SessionsCmd::Show { .. }
+            | SessionsCmd::A2aAcks { .. }
             | SessionsCmd::Requests { .. } => false,
             SessionsCmd::HarnessKeys { set } => set.is_some(),
             _ => true,
@@ -325,6 +334,20 @@ pub async fn node_id(core: &Core, id_or_name: &str) -> Result<String> {
 
 fn timeout_of(s: &str) -> Result<Duration> {
     ax::parse_duration(s).map_err(|e| fail(Code::UsageError, e))
+}
+
+/// An announce's recipients for the envelope's `data`.
+fn recipients_json(list: &[kls_store::board::A2aRecipient]) -> Value {
+    Value::Array(
+        list.iter()
+            .map(|r| {
+                json!({
+                    "agentId": r.agent_id, "nodeName": r.node_name, "harness": r.harness,
+                    "status": r.status, "ackId": r.ack_id, "at": r.at,
+                })
+            })
+            .collect(),
+    )
 }
 
 fn entry_json(session: &str, e: &kls_store::sessions::Entry) -> Value {
@@ -868,6 +891,38 @@ pub async fn run(core: &Core, hub: &kls_node::Hub, cmd: &SessionsCmd, ctx: &Ctx)
             let id = s.message.map(|m| m.id).unwrap_or_default();
             ctx.out(&id);
             Ok(Done::data(json!({ "messageId": id })))
+        }
+        SessionsCmd::A2aAnnounce { text } => {
+            let st = kls_core::control::state(core).await?;
+            let s = core.send_owner_a2a("", text, "").await?;
+            if !s.delivered {
+                let code = if st.a2a_blackout || !st.mode.running() {
+                    Code::RefusedA2a
+                } else {
+                    Code::RefusedPolicy
+                };
+                return Err(fail(code, format!("refused: {}", s.refused)));
+            }
+            ctx.out(&s.broadcast_id);
+            Ok(Done::data(json!({
+                "broadcastId": s.broadcast_id,
+                "recipients": recipients_json(&s.recipients),
+            })))
+        }
+        SessionsCmd::A2aAcks { broadcast } => {
+            if core
+                .store()
+                .a2a_message(broadcast)
+                .await?
+                .is_none_or(|m| !m.is_announce_parent())
+            {
+                return Err(fail(Code::NotFound, format!("no announce {broadcast}")));
+            }
+            let list = recipients_json(&core.a2a_ack_status(broadcast).await?);
+            ctx.out(&list);
+            Ok(Done::data(
+                json!({ "broadcastId": broadcast, "recipients": list }),
+            ))
         }
         SessionsCmd::HarnessKeys { set } => {
             if let Some(j) = set {
