@@ -507,6 +507,8 @@ async fn live_refuses_resume_but_allows_a_read_only_follow() {
         .await
         .unwrap_err();
     assert!(e.to_string().contains("read-only"));
+    // The owner can stop the mirror (not the session it follows).
+    core.queue_command("mirror", "stop", &[]).await.unwrap();
 
     // Uncertain: refused unless the owner confirms, and the confirmation is audited.
     let e = core

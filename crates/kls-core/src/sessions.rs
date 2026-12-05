@@ -457,8 +457,11 @@ impl Core {
         if !s.is_open() {
             return Err(refuse(Refusal::Ended));
         }
-        // A followed native session is a read-only mirror (native adoption).
-        if self.native_read_only(session_id).await? {
+        // A followed native session is a read-only mirror (native adoption):
+        // it takes the owner's stop (which ends the mirror, not the session
+        // it follows) and nothing else.
+        let stop = matches!(&body, InboxBody::Command { name, .. } if name == "stop");
+        if !stop && self.native_read_only(session_id).await? {
             return Err(refuse(Refusal::Invalid(
                 "a followed native session is read-only".into(),
             )));
