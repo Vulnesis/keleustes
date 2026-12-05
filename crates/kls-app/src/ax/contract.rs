@@ -255,6 +255,12 @@ fn data_doc(verb: &str) -> &'static str {
         }
         "sessions answer" | "sessions prompt" | "sessions command" => "{itemId}",
         "sessions list" => "{sessions: [session]}",
+        "sessions a2a-announce" => {
+            "{broadcastId, recipients: [{agentId, nodeName, harness, status, ackId, at}]}; status pending or unreachable"
+        }
+        "sessions a2a-acks" => {
+            "{broadcastId, recipients: [{agentId, nodeName, harness, status, ackId, at}]}; status pending, noop, plan, expired or unreachable"
+        }
         "nodes list" => "{nodes: [{id, name, hostname, belaiVersion, state, lastSeenAt}]}",
         "contract" => "the contract (or one schema with --schema, the skill with --skill)",
         "analyze-usage" => "{findings: [finding], counts, appended}",

@@ -95,6 +95,51 @@ pub struct A2aMessage {
     pub text: String,
     pub meta_json: String,
     pub at: i64,
+    /// "" or "message", "reply", "ack", "announce" (migration 0271).
+    #[serde(default)]
+    pub kind: String,
+    /// The envelope this one answers (reply, ack).
+    #[serde(default)]
+    pub reply_to: String,
+    /// ack only: "noop" or "plan" for an announce; legacy belai decisions
+    /// otherwise.
+    #[serde(default)]
+    pub decision: String,
+    /// An announce's delivery rows carry the parent announce's id.
+    #[serde(default)]
+    pub broadcast_id: String,
+}
+
+impl A2aMessage {
+    /// The parent row of an announce: kept for the sender and the recipient
+    /// table, never delivered (each recipient gets its own addressed row).
+    pub fn is_announce_parent(&self) -> bool {
+        self.kind == "announce" && self.to.is_empty()
+    }
+
+    /// One recipient's addressed copy of an announce.
+    pub fn is_announce_delivery(&self) -> bool {
+        self.kind == "announce" && !self.to.is_empty() && !self.broadcast_id.is_empty()
+    }
+}
+
+/// One recipient of an announce and where its ack stands (migration 0271).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct A2aRecipient {
+    pub broadcast_id: String,
+    /// `<nodeId>:<sessionId>`.
+    pub agent_id: String,
+    pub node_id: String,
+    pub node_name: String,
+    pub harness: String,
+    /// "pending", "noop", "plan", "expired", "unreachable".
+    pub status: String,
+    /// The ack envelope's id, once acked.
+    pub ack_id: String,
+    /// When the status last changed.
+    pub at: i64,
+    /// When a pending recipient expires.
+    pub expires_at: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -119,7 +164,10 @@ pub struct FactoryControl {
 const CARD_COLS: &str = "id, key, title, body, status, priority, labels_json, assignee, repo, branch, \
      pr_url, meta_json, created_at, updated_at, version, deleted, changed_at";
 const NOTE_COLS: &str = "id, scope, text, tags_json, author, created_at, updated_at, deleted, changed_at, host, a2a_ref";
-const A2A_COLS: &str = "seq, id, from_agent, to_agent, thread_id, text, meta_json, at";
+const A2A_COLS: &str = "seq, id, from_agent, to_agent, thread_id, text, meta_json, at, kind, reply_to, \
+     decision, broadcast_id";
+const RECIPIENT_COLS: &str =
+    "broadcast_id, agent_id, node_id, node_name, harness, status, ack_id, at, expires_at";
 
 fn card_from_row(r: &AnyRow) -> Result<Card> {
     let labels: String = r.try_get("labels_json")?;
@@ -171,6 +219,24 @@ fn a2a_from_row(r: &AnyRow) -> Result<A2aMessage> {
         text: r.try_get("text")?,
         meta_json: r.try_get("meta_json")?,
         at: r.try_get("at")?,
+        kind: r.try_get("kind")?,
+        reply_to: r.try_get("reply_to")?,
+        decision: r.try_get("decision")?,
+        broadcast_id: r.try_get("broadcast_id")?,
+    })
+}
+
+fn recipient_from_row(r: &AnyRow) -> Result<A2aRecipient> {
+    Ok(A2aRecipient {
+        broadcast_id: r.try_get("broadcast_id")?,
+        agent_id: r.try_get("agent_id")?,
+        node_id: r.try_get("node_id")?,
+        node_name: r.try_get("node_name")?,
+        harness: r.try_get("harness")?,
+        status: r.try_get("status")?,
+        ack_id: r.try_get("ack_id")?,
+        at: r.try_get("at")?,
+        expires_at: r.try_get("expires_at")?,
     })
 }
 
@@ -558,9 +624,29 @@ impl Store {
     /// Stores an envelope, idempotently on `id`. Returns the stored copy
     /// (with its seq) and whether it was new.
     pub async fn insert_a2a(&self, m: &A2aMessage) -> Result<(A2aMessage, bool)> {
+        let mut conn = self.pool.acquire().await?;
+        let row = self.insert_a2a_on(&mut conn, m).await?;
+        if let Some(stored) = row {
+            return Ok((stored, true));
+        }
+        let q = format!("SELECT {A2A_COLS} FROM a2a_messages WHERE id = ?");
+        let r = sqlx::query(self.sql(&q))
+            .bind(&m.id)
+            .fetch_one(&mut *conn)
+            .await?;
+        Ok((a2a_from_row(&r)?, false))
+    }
+
+    /// The insert itself: the stored row, or None when `id` was there.
+    async fn insert_a2a_on(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        m: &A2aMessage,
+    ) -> Result<Option<A2aMessage>> {
         let q = format!(
-            "INSERT INTO a2a_messages (id, from_agent, to_agent, thread_id, text, meta_json, at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING RETURNING {A2A_COLS}"
+            "INSERT INTO a2a_messages (id, from_agent, to_agent, thread_id, text, meta_json, at, \
+             kind, reply_to, decision, broadcast_id) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING RETURNING {A2A_COLS}"
         );
         let row = sqlx::query(self.sql(&q))
             .bind(&m.id)
@@ -570,17 +656,174 @@ impl Store {
             .bind(&m.text)
             .bind(json_or(&m.meta_json, "{}"))
             .bind(m.at)
-            .fetch_optional(&self.pool)
+            .bind(&m.kind)
+            .bind(&m.reply_to)
+            .bind(&m.decision)
+            .bind(&m.broadcast_id)
+            .fetch_optional(&mut *conn)
             .await?;
-        if let Some(r) = row {
-            return Ok((a2a_from_row(&r)?, true));
-        }
+        row.as_ref().map(a2a_from_row).transpose()
+    }
+
+    /// One envelope by id.
+    pub async fn a2a_message(&self, id: &str) -> Result<Option<A2aMessage>> {
         let q = format!("SELECT {A2A_COLS} FROM a2a_messages WHERE id = ?");
         let r = sqlx::query(self.sql(&q))
-            .bind(&m.id)
-            .fetch_one(&self.pool)
+            .bind(id)
+            .fetch_optional(&self.pool)
             .await?;
-        Ok((a2a_from_row(&r)?, false))
+        r.as_ref().map(a2a_from_row).transpose()
+    }
+
+    /// Stores an announce in one transaction: the parent row, then for each
+    /// recipient its status row and, for a reachable one (`Some`), its
+    /// addressed delivery row. Idempotent on the parent's id and on
+    /// (broadcast_id, agent_id): a recipient already recorded gets no second
+    /// delivery. Returns the stored parent, the delivery rows written now,
+    /// and whether the parent was new.
+    pub async fn insert_announce(
+        &self,
+        parent: &A2aMessage,
+        recipients: &[(A2aRecipient, Option<A2aMessage>)],
+    ) -> Result<(A2aMessage, Vec<A2aMessage>, bool)> {
+        let mut tx = self.begin_write().await?;
+        let new = self.insert_a2a_on(&mut tx, parent).await?;
+        let is_new = new.is_some();
+        let stored = match new {
+            Some(m) => m,
+            None => {
+                let q = format!("SELECT {A2A_COLS} FROM a2a_messages WHERE id = ?");
+                let r = sqlx::query(self.sql(&q))
+                    .bind(&parent.id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                a2a_from_row(&r)?
+            }
+        };
+        let mut delivered = Vec::new();
+        for (r, delivery) in recipients {
+            let q = format!(
+                "INSERT INTO a2a_recipients ({RECIPIENT_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT (broadcast_id, agent_id) DO NOTHING"
+            );
+            let res = sqlx::query(self.sql(&q))
+                .bind(&stored.id)
+                .bind(&r.agent_id)
+                .bind(&r.node_id)
+                .bind(&r.node_name)
+                .bind(&r.harness)
+                .bind(&r.status)
+                .bind(&r.ack_id)
+                .bind(r.at)
+                .bind(r.expires_at)
+                .execute(&mut *tx)
+                .await?;
+            if res.rows_affected() == 0 {
+                continue;
+            }
+            if let Some(d) = delivery {
+                let mut d = d.clone();
+                d.broadcast_id = stored.id.clone();
+                if let Some(m) = self.insert_a2a_on(&mut tx, &d).await? {
+                    delivered.push(m);
+                }
+            }
+        }
+        tx.commit().await?;
+        Ok((stored, delivered, is_new))
+    }
+
+    /// Records a recipient's ack. The first ack wins: a recipient that has
+    /// acked (noop or plan) keeps it. Returns whether the row changed.
+    pub async fn record_ack(
+        &self,
+        broadcast_id: &str,
+        agent_id: &str,
+        status: &str,
+        ack_id: &str,
+        at: i64,
+    ) -> Result<bool> {
+        let res = sqlx::query(self.sql(
+            "UPDATE a2a_recipients SET status = ?, ack_id = ?, at = ? \
+             WHERE broadcast_id = ? AND agent_id = ? AND status NOT IN ('noop', 'plan')",
+        ))
+        .bind(status)
+        .bind(ack_id)
+        .bind(at)
+        .bind(broadcast_id)
+        .bind(agent_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    /// Marks every pending recipient due by `now` expired; returns them.
+    pub async fn expire_recipients(&self, now: i64) -> Result<Vec<A2aRecipient>> {
+        let q = format!(
+            "UPDATE a2a_recipients SET status = 'expired', at = ? \
+             WHERE status = 'pending' AND expires_at <= ? RETURNING {RECIPIENT_COLS}"
+        );
+        let rows = sqlx::query(self.sql(&q))
+            .bind(now)
+            .bind(now)
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(recipient_from_row).collect()
+    }
+
+    /// An announce's recipients, in agent order.
+    pub async fn recipients(&self, broadcast_id: &str) -> Result<Vec<A2aRecipient>> {
+        let q = format!(
+            "SELECT {RECIPIENT_COLS} FROM a2a_recipients WHERE broadcast_id = ? ORDER BY agent_id"
+        );
+        let rows = sqlx::query(self.sql(&q))
+            .bind(broadcast_id)
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(recipient_from_row).collect()
+    }
+
+    /// One recipient's row.
+    pub async fn recipient(
+        &self,
+        broadcast_id: &str,
+        agent_id: &str,
+    ) -> Result<Option<A2aRecipient>> {
+        let q = format!(
+            "SELECT {RECIPIENT_COLS} FROM a2a_recipients WHERE broadcast_id = ? AND agent_id = ?"
+        );
+        let r = sqlx::query(self.sql(&q))
+            .bind(broadcast_id)
+            .bind(agent_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        r.as_ref().map(recipient_from_row).transpose()
+    }
+
+    /// How many announces `from` sent after `since` (the rate limit).
+    pub async fn announces_since(&self, from: &str, since: i64) -> Result<i64> {
+        let r = sqlx::query(self.sql(
+            "SELECT COUNT(*) AS n FROM a2a_messages \
+             WHERE from_agent = ? AND kind = 'announce' AND to_agent = '' AND at > ?",
+        ))
+        .bind(from)
+        .bind(since)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(r.try_get("n")?)
+    }
+
+    /// The newest announces (parent rows), newest first.
+    pub async fn recent_announces(&self, limit: i64) -> Result<Vec<A2aMessage>> {
+        let q = format!(
+            "SELECT {A2A_COLS} FROM a2a_messages WHERE kind = 'announce' AND to_agent = '' \
+             ORDER BY seq DESC LIMIT ?"
+        );
+        let rows = sqlx::query(self.sql(&q))
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(a2a_from_row).collect()
     }
 
     /// Envelopes after `after`, oldest first.
@@ -705,6 +948,7 @@ mod tests {
                 "kanban_activity",
                 "memory_notes",
                 "a2a_messages",
+                "a2a_recipients",
             ] {
                 sqlx::query(AssertSqlSafe(format!("DELETE FROM {t}")))
                     .execute(&s.pool)
@@ -924,6 +1168,113 @@ mod tests {
                 (2, 10, 20)
             );
             assert_eq!(s.a2a_thread("a2a-1").await.unwrap().len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn announce_fan_out_acks_and_expiry() {
+        for (s, _d) in stores().await {
+            let parent = A2aMessage {
+                id: "b1".into(),
+                from: "n1:s1".into(),
+                thread_id: "b1".into(),
+                text: "I am renaming src/a.go".into(),
+                kind: "announce".into(),
+                at: 100,
+                ..Default::default()
+            };
+            let rcpt = |agent: &str, status: &str| A2aRecipient {
+                agent_id: agent.into(),
+                node_id: agent.split(':').next().unwrap().into(),
+                status: status.into(),
+                at: 100,
+                expires_at: 1_000,
+                ..Default::default()
+            };
+            let delivery = |id: &str, to: &str| A2aMessage {
+                id: id.into(),
+                from: "n1:s1".into(),
+                to: to.into(),
+                thread_id: "b1".into(),
+                text: parent.text.clone(),
+                kind: "announce".into(),
+                at: 100,
+                ..Default::default()
+            };
+            let list = vec![
+                (rcpt("n2:s2", "pending"), Some(delivery("d2", "n2:s2"))),
+                (rcpt("n3:s3", "pending"), Some(delivery("d3", "n3:s3"))),
+                (rcpt("n4:s4", "unreachable"), None),
+            ];
+            let (p, rows, new) = s.insert_announce(&parent, &list).await.unwrap();
+            assert!(new && p.is_announce_parent());
+            assert_eq!(rows.len(), 2);
+            assert!(
+                rows.iter()
+                    .all(|r| r.broadcast_id == "b1" && r.is_announce_delivery())
+            );
+            // Idempotent on the parent and on (broadcast_id, agent_id).
+            let (_, again, new) = s.insert_announce(&parent, &list).await.unwrap();
+            assert!(!new && again.is_empty());
+            assert_eq!(s.a2a_after(0, 100).await.unwrap().len(), 3);
+            assert_eq!(s.announces_since("n1:s1", 50).await.unwrap(), 1);
+            assert_eq!(s.announces_since("n1:s1", 100).await.unwrap(), 0);
+            assert_eq!(s.recent_announces(10).await.unwrap()[0].id, "b1");
+
+            let ack = A2aMessage {
+                id: "k2".into(),
+                from: "n2:s2".into(),
+                to: "n1:s1".into(),
+                thread_id: "b1".into(),
+                text: "nothing to do".into(),
+                kind: "ack".into(),
+                reply_to: "d2".into(),
+                decision: "noop".into(),
+                at: 200,
+                ..Default::default()
+            };
+            let (k, _) = s.insert_a2a(&ack).await.unwrap();
+            assert_eq!((k.reply_to.as_str(), k.decision.as_str()), ("d2", "noop"));
+            assert_eq!(s.a2a_message("k2").await.unwrap().unwrap().kind, "ack");
+            assert!(
+                s.record_ack("b1", "n2:s2", "noop", "k2", 200)
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                !s.record_ack("b1", "n2:s2", "plan", "k9", 300)
+                    .await
+                    .unwrap(),
+                "the first ack wins"
+            );
+            assert!(
+                !s.record_ack("b1", "n9:s9", "noop", "k9", 300)
+                    .await
+                    .unwrap()
+            );
+
+            assert!(s.expire_recipients(999).await.unwrap().is_empty());
+            let gone = s.expire_recipients(1_000).await.unwrap();
+            assert_eq!(gone.len(), 1);
+            assert_eq!(gone[0].agent_id, "n3:s3");
+            let all = s.recipients("b1").await.unwrap();
+            let st: Vec<(&str, &str)> = all
+                .iter()
+                .map(|r| (r.agent_id.as_str(), r.status.as_str()))
+                .collect();
+            assert_eq!(
+                st,
+                [
+                    ("n2:s2", "noop"),
+                    ("n3:s3", "expired"),
+                    ("n4:s4", "unreachable")
+                ]
+            );
+            assert_eq!(all[0].ack_id, "k2");
+            assert_eq!(
+                s.recipient("b1", "n3:s3").await.unwrap().unwrap().status,
+                "expired"
+            );
         }
     }
 

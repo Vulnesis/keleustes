@@ -150,6 +150,11 @@ pub struct Capabilities {
     /// "session_actions"). An older host lists none.
     #[serde(default)]
     pub dispatch_features: Vec<String>,
+    /// The host takes A2A announces and answers them with acks
+    /// (Capabilities.a2a_announce). An older host sends false and its
+    /// sessions count as unreachable for an announce.
+    #[serde(default)]
+    pub a2a_announce: bool,
 }
 
 /// One library item a host holds (kind, id, name, version, hash).

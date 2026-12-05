@@ -386,6 +386,7 @@ impl Teleport for Svc {
                 // The profile and crews the session ran under, as the
                 // library holds them (#17).
                 needs: needs.iter().cloned().map(ref_pb).collect(),
+                // A native harness bundle (P3.0): set by the native adoption work.
                 native: None,
             });
             let mut left = t.size.max(0) as u64;

@@ -7,7 +7,7 @@
 use crate::server::{Hub, authenticate, internal};
 use kls_core::board::{self as domain, PushOutcome, VersionConflict};
 use kls_proto::v1::{self as pb, board_server::Board, server_frame};
-use kls_store::board::{A2aMessage, Card, FactoryControl, MemoryNote};
+use kls_store::board::{A2aMessage, A2aRecipient, Card, FactoryControl, MemoryNote};
 use std::pin::Pin;
 use tokio::sync::mpsc;
 use tokio_stream::Stream;
@@ -92,10 +92,21 @@ pub fn envelope_to_pb(m: &A2aMessage) -> pb::A2aEnvelope {
         at_ms: m.at,
         seq: m.seq as u64,
         meta_json: m.meta_json.clone(),
-        kind: String::new(),
-        reply_to: String::new(),
-        decision: String::new(),
-        broadcast_id: String::new(),
+        kind: m.kind.clone(),
+        reply_to: m.reply_to.clone(),
+        decision: m.decision.clone(),
+        broadcast_id: m.broadcast_id.clone(),
+    }
+}
+
+pub fn recipient_to_pb(r: &A2aRecipient) -> pb::A2aRecipient {
+    pb::A2aRecipient {
+        agent_id: r.agent_id.clone(),
+        status: r.status.clone(),
+        at_ms: r.at,
+        ack_id: r.ack_id.clone(),
+        node_name: r.node_name.clone(),
+        harness: r.harness.clone(),
     }
 }
 
@@ -261,10 +272,13 @@ impl Board for Svc {
                 "from must be an agent on this node (<nodeId>:<sessionId>)",
             ));
         }
-        let sent = self
-            .hub
-            .core()
-            .send_a2a(A2aMessage {
+        let core = self.hub.core();
+        let sent = if e.kind == "announce" {
+            // To every other live session; Keleustes fans it out.
+            core.send_announce(&e.from, &e.text, &e.meta_json, &e.id, "node")
+                .await
+        } else {
+            core.send_a2a(A2aMessage {
                 seq: 0,
                 id: e.id.clone(),
                 from: e.from,
@@ -273,15 +287,48 @@ impl Board for Svc {
                 text: e.text,
                 meta_json: e.meta_json,
                 at: e.at_ms,
+                kind: e.kind,
+                reply_to: e.reply_to,
+                decision: e.decision,
+                broadcast_id: e.broadcast_id,
             })
             .await
-            .map_err(bad_request)?;
+        }
+        .map_err(bad_request)?;
         Ok(Response::new(pb::A2aSendResult {
             id: sent.message.map(|m| m.id).unwrap_or(e.id),
             delivered: sent.delivered,
             refused: sent.refused,
-            recipients: Vec::new(),
-            broadcast_id: String::new(),
+            recipients: sent.recipients.iter().map(recipient_to_pb).collect(),
+            broadcast_id: sent.broadcast_id,
+        }))
+    }
+
+    /// Where each recipient of an announce stands. Only the node of the
+    /// announce's sender may ask (the owner reads it in Keleustes).
+    async fn a2a_ack_status(
+        &self,
+        req: Request<pb::A2aAckStatusRequest>,
+    ) -> Result<Response<pb::A2aAckStatusList>, Status> {
+        let node = authenticate(&self.hub, &req).await?;
+        let bid = req.into_inner().broadcast_id;
+        let core = self.hub.core();
+        let parent = core
+            .store()
+            .a2a_message(&bid)
+            .await
+            .map_err(internal)?
+            .filter(|m| m.is_announce_parent())
+            .ok_or_else(|| Status::not_found("no such announce"))?;
+        if !own_agent(&node, &parent.from) {
+            return Err(Status::permission_denied(
+                "only the announce's sender may read its acks",
+            ));
+        }
+        let recipients = core.a2a_ack_status(&bid).await.map_err(internal)?;
+        Ok(Response::new(pb::A2aAckStatusList {
+            broadcast_id: bid,
+            recipients: recipients.iter().map(recipient_to_pb).collect(),
         }))
     }
 
@@ -396,18 +443,6 @@ impl Board for Svc {
             accepted: acc.iter().map(crate::schedules::to_pb).collect(),
             conflicts: conf.iter().map(crate::schedules::to_pb).collect(),
         }))
-    }
-
-    /// Where each recipient of an announce stands. Announces are not fanned
-    /// out yet (harnesses.md, A2A announce), so there is nothing to report.
-    async fn a2a_ack_status(
-        &self,
-        req: Request<pb::A2aAckStatusRequest>,
-    ) -> Result<Response<pb::A2aAckStatusList>, Status> {
-        let _node = authenticate(&self.hub, &req).await?;
-        Err(Status::unimplemented(
-            "A2A announce acks are not tracked yet",
-        ))
     }
 
     /// Live sessions any node may message (harnesses.md). Empty under the

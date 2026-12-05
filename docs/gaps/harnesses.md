@@ -719,6 +719,36 @@ input.
   posture and provider. If the classifier is unavailable, `inbox` fails
   closed.
 
+### C5.1 Announce and mandatory acks (Keleustes side)
+
+Done in Keleustes (`kls-core/src/harness/announce.rs`, migration
+`0271_a2a_announce`); the belai side (WP2.2 to WP2.4) is separate.
+
+- `A2AEnvelope.kind = "announce"` with no `to`, or the owner's composer
+  ("Announce to all", `keleustes sessions a2a-announce`), sends to every
+  live session but the sender. Keleustes stores one parent row and one
+  addressed delivery row per reachable recipient (`broadcast_id` = the
+  parent id) in one transaction, and the recipient snapshot in
+  `a2a_recipients`. The parent row itself is never delivered.
+- A recipient whose node is offline, or whose host does not advertise
+  `Capabilities.a2a_announce`, is `unreachable` and gets no delivery.
+- Each recipient acks with `kind = "ack"`, `reply_to` = its delivery row
+  (or the parent), and `decision` `noop` (at most 140 characters) or
+  `plan` (the plan, at most 4 KiB). The ack is addressed to the
+  announce's sender whatever `to` it carries; the first ack wins.
+  `Board.A2AAckStatus` (the sender's node only) and
+  `keleustes sessions a2a-acks <id>` show pending, noop, plan, expired or
+  unreachable.
+- A reply or an ack takes the thread of the envelope in `reply_to`, so a
+  `crew:<name>` thread survives a host that rewrites thread ids.
+- The kill switch and the blackout refuse announces and acks. An announce
+  is at most 4 KiB and three a minute per sender. Recipients that do not
+  ack within `a2a.ack_ttl_ms` (default 30 minutes) are marked `expired`
+  by the minute sweep.
+- Audited: `a2a.announce_sent`, `a2a.announce_refused`,
+  `a2a.ack_received`, `a2a.ack_refused`, `a2a.ack_expired`, with sizes
+  and sha256 but never the text.
+
 ### C6. Security
 
 The rules are added to `belai/AGENTS.md` under a new bullet, "Third-party

@@ -18,6 +18,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+/// A2A announce and mandatory acks (Phase 2).
+pub mod announce;
+
 pub mod kinds {
     pub const HARNESS_DISPATCHED: &str = "harness.dispatched";
     pub const HARNESS_REFUSED: &str = "harness.refused";
@@ -29,6 +32,18 @@ pub mod kinds {
     pub const HARNESS_KEY_REFUSED: &str = "harness.key.refused";
     pub const A2A_OWNER_SENT: &str = "a2a.owner.sent";
     pub const A2A_OWNER_REFUSED: &str = "a2a.owner.refused";
+    /// An announce went out. Data: broadcast id, sender, recipient counts,
+    /// text bytes and sha256, surface. Never the text.
+    pub const A2A_ANNOUNCE_SENT: &str = "a2a.announce_sent";
+    /// An announce was refused (kill switch, blackout, size, rate limit).
+    pub const A2A_ANNOUNCE_REFUSED: &str = "a2a.announce_refused";
+    /// A recipient acked an announce. Data: broadcast id, acker, decision,
+    /// ack id, plan bytes and sha256. Never the text.
+    pub const A2A_ACK_RECEIVED: &str = "a2a.ack_received";
+    /// An ack to an announce was refused (not addressed, bad decision, caps).
+    pub const A2A_ACK_REFUSED: &str = "a2a.ack_refused";
+    /// Pending recipients of an announce passed `a2a.ack_ttl_ms`.
+    pub const A2A_ACK_EXPIRED: &str = "a2a.ack_expired";
     pub const SCREEN_ATTACHED: &str = "screen.attached";
     /// A prompt step belai recorded for a harness session (its host audit
     /// line). Data: node, session, line, harness, prompt hash or id, origin,
@@ -289,8 +304,31 @@ pub fn clean_line(s: &str, max: usize) -> String {
         .collect()
 }
 
+/// A block of another model's text (an action plan), made safe to show:
+/// line breaks and tabs kept, every other control and the bidi and
+/// zero-width marks dropped, capped at `max` bytes on a char boundary.
+pub fn clean_block(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        let c = match c {
+            '\r' => continue,
+            '\n' | '\t' => c,
+            c if c.is_control() => continue,
+            c if matches!(c as u32, 0x200b..=0x200f | 0x202a..=0x202e | 0x2066..=0x2069) => {
+                continue;
+            }
+            c => c,
+        };
+        if out.len() + c.len_utf8() > max {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
 impl Core {
-    async fn harness_audit(
+    pub(crate) async fn harness_audit(
         &self,
         event: &str,
         action: &str,
@@ -475,10 +513,14 @@ impl Core {
 
     /// The owner sends an A2A message as [`OWNER_AGENT`]. The kill switch and
     /// the blackout refuse it like any agent's; the receiving belai classifies
-    /// it as `KindPeer` like any peer text.
+    /// it as `KindPeer` like any peer text. An empty `to` announces to every
+    /// live session ([`Core::send_announce`]), each of which must ack.
     pub async fn send_owner_a2a(&self, to: &str, text: &str, thread_id: &str) -> Result<A2aSend> {
         let to = to.trim();
-        if to.is_empty() || to == OWNER_AGENT {
+        if to.is_empty() {
+            return self.send_announce(OWNER_AGENT, text, "", "", "owner").await;
+        }
+        if to == OWNER_AGENT {
             bail!("name the session to message");
         }
         if let Err(e) = control::check_a2a(self, OWNER_AGENT, to, "owner").await {

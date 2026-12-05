@@ -19,6 +19,9 @@
 //! - **Delivery**: every five minutes, [`delivery_tick`] runs the lifecycle
 //!   sweep and the roll-up (`github::lifecycle_sweep`, `github::rollup`,
 //!   origin `sweep`; refused under the kill switch or a schedule blackout).
+//! - **A2A acks**: every minute, [`ack_tick`] marks the recipients of an
+//!   announce that have not acked within `a2a.ack_ttl_ms` expired (audited
+//!   `a2a.ack_expired`, see [`crate::harness::announce`]).
 
 use crate::Core;
 use anyhow::Result;
@@ -187,6 +190,21 @@ pub async fn delivery_tick(
     (life, roll)
 }
 
+/// How often [`start`] expires unacked announce recipients.
+pub const ACK_SWEEP_EVERY: Duration = Duration::from_secs(60);
+
+/// One ack sweep: expires the announce recipients past their deadline.
+/// Errors are logged at warn. Returns how many expired.
+pub async fn ack_tick(core: &Core) -> usize {
+    match core.expire_acks(kls_store::now_ms()).await {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!("a2a ack sweep: {e:#}");
+            0
+        }
+    }
+}
+
 /// Starts the sweeps. Lives as long as the process.
 pub fn start(core: &Core) -> tokio::task::JoinHandle<()> {
     let core = core.clone();
@@ -198,6 +216,8 @@ pub fn start(core: &Core) -> tokio::task::JoinHandle<()> {
             DELIVERY_SWEEP_EVERY,
         );
         delivery.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut acks = tokio::time::interval(ACK_SWEEP_EVERY);
+        acks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Backfill the session fact index once at start.
         if let Err(e) = crate::audit::facts::fold_all(&core).await {
             tracing::debug!("session facts backfill: {e:#}");
@@ -211,6 +231,9 @@ pub fn start(core: &Core) -> tokio::task::JoinHandle<()> {
                 },
                 _ = delivery.tick() => {
                     delivery_tick(&core).await;
+                }
+                _ = acks.tick() => {
+                    ack_tick(&core).await;
                 }
                 _ = daily.tick() => {
                     let now = kls_store::now_ms();

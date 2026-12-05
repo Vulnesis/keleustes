@@ -392,6 +392,7 @@ fn host_info(h: &pb::HostAdvert) -> HostInfo {
                 .collect(),
             harness_sessions: caps.harness_sessions,
             dispatch_features: caps.dispatch_features.clone(),
+            a2a_announce: caps.a2a_announce,
             inventory: h
                 .inventory
                 .iter()

@@ -7,7 +7,8 @@
 use crate::Core;
 use anyhow::{Result, bail};
 use kls_store::board::{
-    A2aMessage, A2aThread, Card, CardActivity, CardWrite, FactoryControl, MemoryNote, MemoryScope,
+    A2aMessage, A2aRecipient, A2aThread, Card, CardActivity, CardWrite, FactoryControl, MemoryNote,
+    MemoryScope,
 };
 use kls_store::github::GhIssue;
 use kls_store::now_ms;
@@ -57,6 +58,8 @@ pub const TAG_MAX: usize = 64;
 pub const SCOPE_MAX: usize = 200;
 pub const REASON_MAX: usize = 500;
 pub const A2A_TEXT_MAX: usize = 4096;
+/// Envelope kinds (`A2AEnvelope.kind`); "" is a plain message.
+pub const A2A_KINDS: [&str; 5] = ["", "message", "reply", "ack", "announce"];
 pub const LABELS_MAX: usize = 32;
 /// The console author on notes and activity written from this app.
 pub const OWNER: &str = "owner";
@@ -124,6 +127,23 @@ pub struct A2aSend {
     pub delivered: bool,
     /// Why it was refused ("" when it was not).
     pub refused: String,
+    /// An announce: the recipient snapshot taken at send time.
+    pub recipients: Vec<A2aRecipient>,
+    /// An announce: its id (every delivery row carries it).
+    pub broadcast_id: String,
+}
+
+impl A2aSend {
+    /// A refusal: nothing stored.
+    pub fn refused(why: impl Into<String>) -> Self {
+        A2aSend {
+            message: None,
+            delivered: false,
+            refused: why.into(),
+            recipients: Vec::new(),
+            broadcast_id: String::new(),
+        }
+    }
 }
 
 fn clean_labels(labels: Vec<String>) -> Result<Vec<String>> {
@@ -226,8 +246,12 @@ pub fn card_prompt(c: &Card) -> String {
 
 /// Whether an envelope is for one of `agents` (ids `<nodeId>:<sessionId>`):
 /// addressed to one of them, to their node (`<nodeId>` or `<nodeId>:*`), or
-/// a broadcast (empty `to`) not sent by one of them.
+/// a broadcast (empty `to`) not sent by one of them. An announce's parent
+/// row is never delivered: each recipient has its own addressed row.
 pub fn a2a_for(m: &A2aMessage, agents: &[String]) -> bool {
+    if m.is_announce_parent() {
+        return false;
+    }
     if m.to.is_empty() || m.to == "*" {
         return !agents.iter().any(|a| a == &m.from);
     }
@@ -933,7 +957,13 @@ impl Core {
     // ---- A2A ---------------------------------------------------------------
 
     /// Relays an envelope. Refused (nothing stored) while the A2A blackout
-    /// is on. Idempotent on `id`.
+    /// is on, and an ack under the kill switch too. Idempotent on `id`.
+    ///
+    /// A reply or an ack takes the thread of the envelope it names in
+    /// `reply_to` (whatever thread the sender gave, so a `crew:<name>`
+    /// thread survives a host that rewrites thread ids). An ack to an
+    /// announce is checked and recorded ([`crate::harness::announce`]); an
+    /// announce itself goes through [`Core::send_announce`].
     pub async fn send_a2a(&self, mut m: A2aMessage) -> Result<A2aSend> {
         if self.factory_control().await?.a2a_blackout {
             self.emit(
@@ -942,11 +972,7 @@ impl Core {
                 &json!({ "from": m.from, "to": m.to }),
             )
             .await?;
-            return Ok(A2aSend {
-                message: None,
-                delivered: false,
-                refused: "a2a blackout".into(),
-            });
+            return Ok(A2aSend::refused("a2a blackout"));
         }
         if m.from.trim().is_empty() {
             bail!("an envelope needs a sender");
@@ -954,6 +980,45 @@ impl Core {
         if m.text.len() > A2A_TEXT_MAX {
             bail!("an envelope carries at most {A2A_TEXT_MAX} bytes of text");
         }
+        if !A2A_KINDS.contains(&m.kind.as_str()) {
+            bail!("unknown envelope kind {:?}", m.kind);
+        }
+        if m.kind == "announce" {
+            bail!("an announce is sent with send_announce");
+        }
+        if m.kind == "ack"
+            && let Err(e) = crate::control::check_a2a(self, &m.from, &m.to, "a2a").await
+        {
+            return Ok(A2aSend::refused(e.to_string()));
+        }
+        // belai names the parent announce in both reply_to and broadcast_id;
+        // an ack carrying only broadcast_id answers that announce.
+        if m.kind == "ack" && m.reply_to.is_empty() && !m.broadcast_id.is_empty() {
+            m.reply_to = m.broadcast_id.clone();
+        }
+        let answered = if m.reply_to.is_empty() {
+            None
+        } else {
+            self.store().a2a_message(&m.reply_to).await?
+        };
+        if let Some(a) = &answered {
+            m.thread_id = a.thread_id.clone();
+        }
+        let ack = match answered.filter(|a| a.kind == "announce" && m.kind == "ack") {
+            Some(a) => Some(self.check_announce_ack(&mut m, &a).await?),
+            None => {
+                if m.kind == "ack"
+                    && crate::harness::announce::ACK_DECISIONS.contains(&m.decision.as_str())
+                {
+                    bail!(
+                        "a {} ack answers an announce: name it in reply_to",
+                        m.decision
+                    );
+                }
+                m.broadcast_id.clear();
+                None
+            }
+        };
         if m.id.is_empty() {
             m.id = format!("a2a-{}", uuid::Uuid::now_v7().simple());
         }
@@ -971,11 +1036,16 @@ impl Core {
                 &json!({ "seq": stored.seq, "from": stored.from, "to": stored.to, "threadId": stored.thread_id }),
             )
             .await?;
+            if let Some(broadcast) = ack {
+                self.ack_received(&stored, &broadcast).await?;
+            }
         }
         Ok(A2aSend {
             message: Some(stored),
             delivered: true,
             refused: String::new(),
+            recipients: Vec::new(),
+            broadcast_id: String::new(),
         })
     }
 
