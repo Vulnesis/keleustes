@@ -60,7 +60,7 @@ pub async fn library(core: &Core) -> Result<(Vec<OnDisk>, Vec<Downloading>)> {
         .filter_map(|r| Some((r.id.clone(), serde_json::from_str(&r.profile_json).ok()?)))
         .collect();
     for n in core.store().nodes().await? {
-        if n.kind != "broker" {
+        if n.kind != "broker" || n.revoked_at.is_some() {
             continue;
         }
         let Some((_, st, _)) = core.broker_status_of(&n.id).await? else {
@@ -401,6 +401,21 @@ mod tests {
         }))
         .unwrap();
         core.broker_status_apply("b1", st).await.unwrap();
+        // A revoked broker's last status no longer counts.
+        store
+            .insert_join_token_kind("t2", "h2", "", i64::MAX, "broker")
+            .await
+            .unwrap();
+        store
+            .insert_node_kind("b2", "old box", &info, "s2", "t2", "broker")
+            .await
+            .unwrap();
+        let old: crate::llm::status::BrokerStatus = serde_json::from_value(serde_json::json!({
+            "at_ms": 1, "models": [{"key": "org/old@x", "bytes": 1, "path": "/y"}]
+        }))
+        .unwrap();
+        core.broker_status_apply("b2", old).await.unwrap();
+        store.revoke_node("b2", "gone").await.unwrap();
         let (disk, dl) = library(&core).await.unwrap();
         assert_eq!(disk.len(), 1);
         assert_eq!(
