@@ -233,11 +233,23 @@ fn s(p: &Path) -> String {
     p.display().to_string()
 }
 
+/// Runs one tpm2-tools step, then flushes the transient objects it left
+/// loaded. Each tool saves its object to a context file and keeps it loaded,
+/// so without a resource manager (/dev/tpm0, a simulator) the TPM runs out
+/// of object slots after three steps. Under /dev/tpmrm0 or tabrmd the flush
+/// finds nothing; its failure never hides the step's own result.
+fn step(run: &impl TpmRunner, program: &str, args: &[String], stdin: &[u8]) -> Result<Vec<u8>> {
+    let out = run(program, args, stdin);
+    let _ = run("tpm2_flushcontext", &["-t".into()], b"");
+    out
+}
+
 /// Creates the owner primary key in a scratch context file. The template is
 /// fixed, so the same TPM recreates the same primary each time.
 fn primary(run: &impl TpmRunner, scratch: &Path) -> Result<PathBuf> {
     let ctx = scratch.join("primary.ctx");
-    run(
+    step(
+        run,
         "tpm2_createprimary",
         &[
             "-Q".into(),
@@ -261,7 +273,8 @@ pub fn tpm_seal(run: &impl TpmRunner, dir: &Path, key: &[u8; 32]) -> Result<()> 
     let scratch = tempfile::tempdir_in(dir)?;
     let ctx = primary(run, scratch.path())?;
     let f = TpmFiles::in_dir(dir);
-    run(
+    step(
+        run,
         "tpm2_create",
         &[
             "-Q".into(),
@@ -293,7 +306,8 @@ pub fn tpm_unseal(run: &impl TpmRunner, dir: &Path) -> Result<Zeroizing<[u8; 32]
     let scratch = tempfile::tempdir_in(dir)?;
     let ctx = primary(run, scratch.path())?;
     let seal = scratch.path().join("seal.ctx");
-    run(
+    step(
+        run,
         "tpm2_load",
         &[
             "-Q".into(),
@@ -308,7 +322,7 @@ pub fn tpm_unseal(run: &impl TpmRunner, dir: &Path) -> Result<Zeroizing<[u8; 32]
         ],
         b"",
     )?;
-    let out = Zeroizing::new(run("tpm2_unseal", &["-c".into(), s(&seal)], b"")?);
+    let out = Zeroizing::new(step(run, "tpm2_unseal", &["-c".into(), s(&seal)], b"")?);
     if out.len() != 32 {
         bail!("the TPM returned a vault key of the wrong length");
     }
@@ -389,6 +403,7 @@ mod tests {
                 }
                 "tpm2_load" => std::fs::write(after("-c"), std::fs::read(after("-r"))?)?,
                 "tpm2_unseal" => return Ok(std::fs::read(after("-c"))?),
+                "tpm2_flushcontext" => assert_eq!(a, ["-t"]),
                 _ => bail!("unexpected {p}"),
             }
             Ok(Vec::new())
@@ -397,7 +412,20 @@ mod tests {
         tpm_seal(&run, d.path(), &key).unwrap();
         assert_eq!(*tpm_unseal(&run, d.path()).unwrap(), key);
         let calls = calls.into_inner().unwrap();
-        let progs: Vec<_> = calls.iter().map(|c| c.0.as_str()).collect();
+        let progs: Vec<_> = calls
+            .iter()
+            .map(|c| c.0.as_str())
+            .filter(|p| *p != "tpm2_flushcontext")
+            .collect();
+        // Every step is followed by a flush.
+        assert_eq!(calls.len(), progs.len() * 2);
+        assert!(
+            calls
+                .iter()
+                .skip(1)
+                .step_by(2)
+                .all(|c| c.0 == "tpm2_flushcontext")
+        );
         assert_eq!(
             progs,
             [
