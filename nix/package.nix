@@ -61,9 +61,12 @@ rustPlatform.buildRustPackage {
 
   cargoLock.lockFile = ../Cargo.lock;
 
+  # kls-broker (local model servers) ships beside the app on Linux and macOS.
   cargoBuildFlags = [
     "-p"
     "kls-app"
+    "-p"
+    "kls-broker"
   ];
 
   # The suite opens sockets, a keyring and Postgres when asked; it runs in CI

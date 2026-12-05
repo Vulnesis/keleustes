@@ -69,6 +69,10 @@ while [ $# -gt 0 ]; do
       REQUIRE_SIGNATURE=1
       shift
       ;;
+    --broker)
+      BINARY_NAME="kls-broker"
+      shift
+      ;;
     --help)
       cat <<EOF
 Usage: install.sh [options]
@@ -76,6 +80,8 @@ Usage: install.sh [options]
 Options:
   --install-dir DIR       Installation directory (default: /usr/local/bin)
   --version VERSION       Version to install, e.g. v0.1.0 (default: latest)
+  --broker                Install kls-broker, the local model server broker, instead
+                          of the app (Linux and macOS; see docs/local-llm.md)
   --require-provenance    Fail unless cosign is on PATH and the release's signed
                           SLSA provenance verifies for the downloaded binary
   --require-signature     Fail unless an Ed25519-capable openssl verifies
@@ -112,6 +118,7 @@ Examples:
   curl -fsSL https://raw.githubusercontent.com/Vulnesis/keleustes/main/install.sh | sh
   curl -fsSL https://raw.githubusercontent.com/Vulnesis/keleustes/main/install.sh | sh -s -- --install-dir ~/.local/bin
   curl -fsSL https://raw.githubusercontent.com/Vulnesis/keleustes/main/install.sh | sh -s -- --version v0.1.0
+  curl -fsSL https://raw.githubusercontent.com/Vulnesis/keleustes/main/install.sh | sh -s -- --broker --install-dir ~/.local/bin
   curl -fsSL https://raw.githubusercontent.com/Vulnesis/keleustes/main/install.sh | sh -s -- --require-provenance
 EOF
       exit 0
@@ -566,6 +573,10 @@ main() {
     refuse_unverified "no SHA-256 tool found (sha256sum, shasum, sha256, openssl, python, rhash or certutil)"
   fi
 
+  if [ "$BINARY_NAME" = "kls-broker" ] && [ "$OS" = "windows" ]; then
+    echo "error: kls-broker runs on Linux and macOS" >&2
+    exit 1
+  fi
   INSTALL_DIR=$(resolve_install_dir "$INSTALL_DIR")
   EXT=""
   [ "$OS" = "windows" ] && EXT=".exe"
@@ -633,6 +644,14 @@ main() {
     echo "info: verified: $INSTALLED_VER"
   else
     echo "warn: binary installed but --version produced no output"
+  fi
+
+  if [ "$BINARY_NAME" = "kls-broker" ]; then
+    echo ""
+    echo "next: on the Keleustes machine run  keleustes token new --broker"
+    echo "      then here:  kls-broker join   (paste the token)  and  kls-broker run"
+    echo "docs: https://github.com/${GITHUB_REPO}/blob/main/docs/local-llm.md"
+    return 0
   fi
 
   [ "$OS" = "linux" ] && linux_runtime_deps

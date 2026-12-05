@@ -11,6 +11,8 @@
 //! It keeps no database and makes no policy decision: Keleustes decides,
 //! the broker checks shapes and runs fixed argv.
 
+#![cfg(unix)]
+
 pub mod actions;
 pub mod audit;
 pub mod delimiters;

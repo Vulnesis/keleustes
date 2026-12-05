@@ -26,7 +26,7 @@ syntax = "proto3";
 
 package keleustes.node.v1;
 
-option go_package = "github.com/vulnetix/belai/internal/factorylink/nodev1;nodev1";
+option go_package = "github.com/vulnesis/belai/internal/factorylink/nodev1;nodev1";
 
 service Node {
   // Redeems a join token. Server-authenticated TLS only: the client pins
