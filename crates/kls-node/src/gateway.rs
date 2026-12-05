@@ -30,7 +30,41 @@ const DISPATCH_GRANT_TTL_MS: i64 = 2 * 60 * 60 * 1000;
 pub fn install(hub: &Hub) {
     hub.core().set_gateway(Arc::new(hub.clone()));
     let core = hub.core().clone();
-    tokio::spawn(delivery_sweeper(core));
+    tokio::spawn(delivery_sweeper(core.clone()));
+    tokio::spawn(provider_sweeper(core));
+}
+
+/// How often offered local-model providers are checked against the hosts'
+/// inventories, and how long after a host connects (its advert, with the
+/// inventory, follows the link) before it is checked.
+const PROVIDER_SWEEP: Duration = Duration::from_secs(60);
+const PROVIDER_SETTLE: Duration = Duration::from_secs(3);
+
+/// Installs offered local-model providers on hosts that lack them
+/// (`llm::providers::sync_hosts`): shortly after a host connects or a
+/// provider is offered here, and every minute for changes made from the CLI.
+async fn provider_sweeper(core: Core) {
+    let mut bus = core.subscribe();
+    let mut asked = std::collections::HashSet::new();
+    loop {
+        tokio::select! {
+            r = bus.recv() => match r {
+                Ok(ev) if ev.kind == core_kinds::NODE_ONLINE
+                    || ev.kind == kls_core::llm::kinds::PROVIDER_DISPATCH => {
+                    tokio::time::sleep(PROVIDER_SETTLE).await;
+                }
+                Ok(_) => continue,
+                Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => return,
+            },
+            _ = tokio::time::sleep(PROVIDER_SWEEP) => {}
+        }
+        match kls_core::llm::providers::sync_hosts(&core, &mut asked).await {
+            Ok(0) => {}
+            Ok(n) => tracing::info!("installed offered local models on {n} host(s)"),
+            Err(e) => tracing::warn!("provider sweep: {e:#}"),
+        }
+    }
 }
 
 /// Marks dispatches delivered once their outbox frame is acked. Sleeps on

@@ -565,9 +565,191 @@ impl CardCache {
     }
 }
 
+/// A launch profile that names a Hugging Face model, rewritten to run the
+/// copy a `model_pull` left in `models` when one is complete there: the
+/// GGUF file of the profile's quant (plus its mmproj, unless the profile
+/// sets one) for llama-server, or the snapshot directory for vLLM. The
+/// server then starts offline instead of downloading the model again into
+/// its own cache. Anything else, or no complete copy, is `None`.
+pub fn localize(
+    models: &Path,
+    p: &kls_llm_presets::LaunchProfile,
+) -> Option<kls_llm_presets::LaunchProfile> {
+    use kls_llm_presets::{ModelSource, Runtime};
+    let ModelSource::Hf {
+        repo,
+        revision,
+        quant,
+    } = &p.model
+    else {
+        return None;
+    };
+    let dirs: Vec<PathBuf> = match revision {
+        Some(rev) => vec![model_dir(models, repo, rev).ok()?],
+        None => {
+            checked_repo(repo).ok()?;
+            let mut v: Vec<(std::time::SystemTime, PathBuf)> =
+                std::fs::read_dir(models.join(repo.replace('/', "--")))
+                    .ok()?
+                    .flatten()
+                    .filter(|e| e.path().is_dir())
+                    .map(|e| {
+                        let t = e
+                            .metadata()
+                            .and_then(|m| m.modified())
+                            .unwrap_or(std::time::UNIX_EPOCH);
+                        (t, e.path())
+                    })
+                    .collect();
+            v.sort_by_key(|a| std::cmp::Reverse(a.0));
+            v.into_iter().map(|(_, p)| p).collect()
+        }
+    };
+    for dir in dirs.iter().filter(|d| snapshot_complete(d)) {
+        let mut out = p.clone();
+        match p.runtime {
+            Runtime::LlamaServer => {
+                let Some(file) = gguf_for(dir, quant.as_deref()) else {
+                    continue;
+                };
+                if !out.values.contains_key("mmproj")
+                    && let Some(m) = files_in(dir)
+                        .into_iter()
+                        .find(|f| f.to_ascii_lowercase().contains("mmproj"))
+                {
+                    out.values
+                        .insert("mmproj".into(), dir.join(m).display().to_string());
+                }
+                out.model = ModelSource::Local {
+                    path: dir.join(file).display().to_string(),
+                };
+            }
+            Runtime::VllmCuda | Runtime::VllmRocm | Runtime::VllmCpu => {
+                if !dir.join("config.json").is_file() {
+                    continue;
+                }
+                out.model = ModelSource::Local {
+                    path: dir.display().to_string(),
+                };
+            }
+            _ => return None,
+        }
+        return Some(out);
+    }
+    None
+}
+
+/// A snapshot directory with no download still in progress.
+fn snapshot_complete(dir: &Path) -> bool {
+    let files = files_in(dir);
+    !files.is_empty() && !files.iter().any(|f| f.ends_with(".part"))
+}
+
+fn files_in(dir: &Path) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut v: Vec<String> = rd
+        .flatten()
+        .filter(|e| e.path().is_file())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+/// The model GGUF in `dir` for `quant` (the first shard of a split file),
+/// never an mmproj.
+fn gguf_for(dir: &Path, quant: Option<&str>) -> Option<String> {
+    let q = quant.map(str::to_ascii_lowercase);
+    files_in(dir).into_iter().find(|f| {
+        let l = f.to_ascii_lowercase();
+        l.ends_with(".gguf")
+            && !l.contains("mmproj")
+            && q.as_deref().is_none_or(|q| l.contains(q))
+            && (!l.contains("-of-") || l.contains("-00001-of-"))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn seed(id: &str) -> kls_llm_presets::LaunchProfile {
+        kls_llm_presets::seeds::all()
+            .into_iter()
+            .find(|p| p.id == id)
+            .unwrap()
+    }
+
+    // A pulled GGUF snapshot replaces the runtime's own download, with its
+    // mmproj; a partial pull, another quant or no pull leaves the profile alone.
+    #[test]
+    fn a_pulled_model_runs_from_its_copy() {
+        let models = tempfile::tempdir().unwrap();
+        let p = seed("gemma-4-e2b-llama-vulkan-q4km");
+        assert!(localize(models.path(), &p).is_none());
+        let dir = models
+            .path()
+            .join("unsloth--gemma-4-E2B-it-GGUF")
+            .join("abc123");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("gemma-4-E2B-it-Q8_0.gguf"), b"x").unwrap();
+        assert!(localize(models.path(), &p).is_none(), "another quant");
+        std::fs::write(dir.join("gemma-4-E2B-it-Q4_K_M.gguf.part"), b"x").unwrap();
+        assert!(localize(models.path(), &p).is_none(), "still downloading");
+        std::fs::rename(
+            dir.join("gemma-4-E2B-it-Q4_K_M.gguf.part"),
+            dir.join("gemma-4-E2B-it-Q4_K_M.gguf"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("mmproj-F16.gguf"), b"x").unwrap();
+        let l = localize(models.path(), &p).unwrap();
+        assert_eq!(
+            l.model,
+            kls_llm_presets::ModelSource::Local {
+                path: dir.join("gemma-4-E2B-it-Q4_K_M.gguf").display().to_string()
+            }
+        );
+        assert_eq!(
+            l.values["mmproj"],
+            dir.join("mmproj-F16.gguf").display().to_string()
+        );
+        assert_eq!(l.served_model_name, p.served_model_name);
+        let plan = l
+            .plan(&kls_llm_presets::profile::PlanContext {
+                host: "127.0.0.1".into(),
+                port: 1,
+                sandbox: None,
+            })
+            .unwrap();
+        let argv = plan.display();
+        assert!(
+            argv.contains("--model") && !argv.contains("--hf-repo") && argv.contains("--mmproj"),
+            "{argv}"
+        );
+    }
+
+    // vLLM takes the snapshot directory, and only one with its config.
+    #[test]
+    fn vllm_runs_a_pulled_snapshot() {
+        let models = tempfile::tempdir().unwrap();
+        let p = seed("gemma-4-e2b-vllm-cpu-bf16");
+        let kls_llm_presets::ModelSource::Hf { repo, .. } = &p.model else {
+            panic!()
+        };
+        let dir = models.path().join(repo.replace('/', "--")).join("main");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("model.safetensors"), b"x").unwrap();
+        assert!(localize(models.path(), &p).is_none(), "no config.json");
+        std::fs::write(dir.join("config.json"), b"{}").unwrap();
+        assert_eq!(
+            localize(models.path(), &p).unwrap().model,
+            kls_llm_presets::ModelSource::Local {
+                path: dir.display().to_string()
+            }
+        );
+    }
 
     #[test]
     fn names_are_checked() {

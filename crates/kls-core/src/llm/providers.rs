@@ -317,6 +317,8 @@ pub async fn set_dispatch(core: &Core, id: &str, on: bool) -> Result<LlmProvider
 /// Saves the provider document in the library and installs it on every
 /// belai host that takes library installs. Returns how many hosts were
 /// asked; a host that refuses is recorded by the dispatch path and skipped.
+/// In a process with no node server (the CLI) nobody is asked here: the
+/// server's sweep (`sync_hosts`) installs the saved document.
 pub async fn publish(core: &Core, p: &LlmProvider) -> Result<usize> {
     let doc = dispatch_doc(core, p).await?;
     let name = vault_provider(&p.id);
@@ -334,35 +336,101 @@ pub async fn publish(core: &Core, p: &LlmProvider) -> Result<usize> {
     let live = gw.online().await;
     let mut asked = 0;
     for n in core.store().nodes().await? {
-        if n.kind != "node"
-            || n.revoked_at.is_some()
-            || !live.contains(&n.id)
-            || !n.host.capabilities.takes_dispatch("library_install")
-        {
+        if !takes_provider(&n, &live) {
             continue;
         }
-        let r = crate::hosts::library_dispatch_with(
-            core,
-            &n.id,
-            "library_install",
-            vec![crate::gateway::LibraryRef {
-                kind: "provider".into(),
-                id: item.clone(),
-                name: name.clone(),
-                version,
-                sha256: String::new(),
-            }],
-            false,
-            true,
-            origin(),
-        )
-        .await;
-        match r {
-            Ok(_) => asked += 1,
-            Err(e) => tracing::warn!("provider {} not installed on {}: {e:#}", p.id, n.name),
+        if install_on(core, &n, p, &item, &name, version).await {
+            asked += 1;
         }
     }
     Ok(asked)
+}
+
+/// Installs each offered provider's saved document on every online belai
+/// host that takes library installs and does not list it in its inventory
+/// yet: a host that joined or came back after the provider was offered, or
+/// one the CLI offered it to (the CLI has no node server to ask). `asked`
+/// remembers what was sent this run, so a host that refuses (its
+/// `sync.providers` is off) is not asked again until the document changes.
+pub async fn sync_hosts(
+    core: &Core,
+    asked: &mut std::collections::HashSet<(String, String, i64)>,
+) -> Result<usize> {
+    let offered = dispatchable(core).await?;
+    if offered.is_empty() {
+        return Ok(0);
+    }
+    let Ok(gw) = core.gateway() else { return Ok(0) };
+    let live = gw.online().await;
+    let nodes = core.store().nodes().await?;
+    let mut sent = 0;
+    for p in &offered {
+        let name = vault_provider(&p.id);
+        let Some(item) = core.store().library_item_by_name("provider", &name).await? else {
+            continue;
+        };
+        let Some(latest) = core.store().library_latest(&item.id).await? else {
+            continue;
+        };
+        for n in nodes.iter().filter(|n| takes_provider(n, &live)) {
+            let has = n
+                .host
+                .capabilities
+                .inventory
+                .iter()
+                .any(|r| r.kind == "provider" && r.name == name);
+            let key = (n.id.clone(), p.id.clone(), latest.version);
+            if has || asked.contains(&key) {
+                continue;
+            }
+            asked.insert(key);
+            if install_on(core, n, p, &item.id, &name, latest.version).await {
+                sent += 1;
+            }
+        }
+    }
+    Ok(sent)
+}
+
+/// A live belai host (not a broker) that takes library installs.
+fn takes_provider(n: &kls_store::Node, live: &[String]) -> bool {
+    n.kind == "node"
+        && n.revoked_at.is_none()
+        && live.contains(&n.id)
+        && n.host.capabilities.takes_dispatch("library_install")
+}
+
+async fn install_on(
+    core: &Core,
+    n: &kls_store::Node,
+    p: &LlmProvider,
+    item: &str,
+    name: &str,
+    version: i64,
+) -> bool {
+    let r = crate::hosts::library_dispatch_with(
+        core,
+        &n.id,
+        "library_install",
+        vec![crate::gateway::LibraryRef {
+            kind: "provider".into(),
+            id: item.to_string(),
+            name: name.to_string(),
+            version,
+            sha256: String::new(),
+        }],
+        false,
+        true,
+        origin(),
+    )
+    .await;
+    match r {
+        Ok(_) => true,
+        Err(e) => {
+            tracing::warn!("provider {} not installed on {}: {e:#}", p.id, n.name);
+            false
+        }
+    }
 }
 
 /// The provider's client key, read from the vault for one call.
@@ -435,12 +503,22 @@ pub async fn delete(core: &Core, id: &str) -> Result<bool> {
 /// The URL a client uses: the broker's advertised proxy, or the relay.
 pub async fn endpoint(core: &Core, p: &LlmProvider) -> Result<String> {
     if p.reach != "relay"
-        && let Some((_, _, caps)) = core.broker_status_of(&p.node_id).await?
-        && !caps.proxy_url.is_empty()
+        && let Some(u) = direct_url(core, p).await?
     {
-        return Ok(format!("{}/v1", caps.proxy_url.trim_end_matches('/')));
+        return Ok(u);
     }
-    Ok(format!("keleustes-relay://{}", p.id))
+    // belai accepts exactly keleustes-relay://<id>/v1 (provider.ValidRelayBaseURL).
+    Ok(format!("keleustes-relay://{}/v1", p.id))
+}
+
+/// The broker's own proxy address plus `/v1`, when its last status reported one.
+pub async fn direct_url(core: &Core, p: &LlmProvider) -> Result<Option<String>> {
+    Ok(core
+        .broker_status_of(&p.node_id)
+        .await?
+        .map(|(_, _, caps)| caps.proxy_url)
+        .filter(|u| !u.is_empty())
+        .map(|u| format!("{}/v1", u.trim_end_matches('/'))))
 }
 
 /// The `libitem.Provider` document a belai host installs when dispatch is
@@ -565,7 +643,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             doc["providers"]["local-gemma"]["base_url"],
-            "keleustes-relay://gemma"
+            "keleustes-relay://gemma/v1"
         );
         assert_eq!(
             doc["providers"]["local-gemma"]["api_key_env"],
@@ -573,5 +651,96 @@ mod tests {
         );
         assert!(!doc.to_string().contains(&key));
         assert!(delete(&core, "gemma").await.unwrap());
+    }
+
+    #[derive(Default)]
+    struct Gw {
+        sent: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::gateway::NodeGateway for Gw {
+        async fn online(&self) -> Vec<String> {
+            vec!["n1".into()]
+        }
+        async fn dispatch(&self, node: &str, _: crate::DispatchSpec) -> Result<String> {
+            self.sent.lock().unwrap().push(node.into());
+            Ok("d1".into())
+        }
+        async fn job(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            _: &str,
+            _: crate::gateway::JobNeeds,
+            _: i64,
+        ) -> Result<crate::gateway::JobOutcome> {
+            bail!("no jobs")
+        }
+    }
+
+    #[tokio::test]
+    async fn the_sweep_installs_an_offered_provider_once_on_hosts_that_lack_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open(dir.path(), None).await.unwrap();
+        ensure_seed_profiles(&core).await.unwrap();
+        let store = core.store();
+        store
+            .insert_join_token_kind("t1", "h", "", i64::MAX, "broker")
+            .await
+            .unwrap();
+        store
+            .insert_node_kind("b1", "gpu box", &Default::default(), "s1", "t1", "broker")
+            .await
+            .unwrap();
+        let mut host = kls_store::HostInfo::default();
+        host.capabilities.dispatch_kinds = vec!["library_install".into()];
+        store
+            .insert_join_token_kind("t2", "h2", "", i64::MAX, "node")
+            .await
+            .unwrap();
+        store
+            .insert_node_kind("n1", "laptop", &host, "s2", "t2", "node")
+            .await
+            .unwrap();
+        let (mut p, _) = save(
+            &core,
+            ProviderInput {
+                id: "gemma".into(),
+                node_id: "b1".into(),
+                profile_id: "gemma-4-e2b-llama-vulkan-q4km".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        p.enabled = true;
+        store.upsert_llm_provider(&p).await.unwrap();
+
+        // Offered with no node server (the CLI): saved, nobody asked.
+        set_dispatch(&core, "gemma", true).await.unwrap();
+        let gw = std::sync::Arc::new(Gw::default());
+        core.set_gateway(gw.clone());
+        let mut asked = std::collections::HashSet::new();
+        assert_eq!(sync_hosts(&core, &mut asked).await.unwrap(), 1);
+        assert_eq!(gw.sent.lock().unwrap().as_slice(), ["n1"]);
+        // Not asked again for the same version, refused or not.
+        assert_eq!(sync_hosts(&core, &mut asked).await.unwrap(), 0);
+
+        // A host that lists it in its inventory is not asked.
+        let mut asked = std::collections::HashSet::new();
+        host.capabilities.inventory = vec![kls_store::InventoryRef {
+            kind: "provider".into(),
+            name: "local-gemma".into(),
+            ..Default::default()
+        }];
+        store.update_node_host("n1", &host).await.unwrap();
+        assert_eq!(sync_hosts(&core, &mut asked).await.unwrap(), 0);
+
+        // Nothing offered, nothing sent.
+        host.capabilities.inventory.clear();
+        store.update_node_host("n1", &host).await.unwrap();
+        set_dispatch(&core, "gemma", false).await.unwrap();
+        assert_eq!(sync_hosts(&core, &mut asked).await.unwrap(), 0);
     }
 }

@@ -158,7 +158,7 @@ API `openai-chat`. Its base URL is one of:
 
 - the broker's own address plus `/v1` (`reach: direct`), when hosts can reach
   it;
-- `keleustes-relay://<id>` (`reach: relay`), when they cannot. belai sends the
+- `keleustes-relay://<id>/v1` (`reach: relay`), when they cannot. belai sends the
   request over its existing mTLS link with `Llm.Complete`; Keleustes checks
   the kill switch and that the provider is offered, drops any `authorization`
   header the host sent, adds the client key from the vault, and forwards the
