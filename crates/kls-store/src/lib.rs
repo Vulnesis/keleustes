@@ -452,6 +452,23 @@ impl Store {
         }
     }
 
+    /// Serialises read-then-write transactions on `key` until `tx` ends. SQLite
+    /// needs nothing (`begin_write` holds the write lock); Postgres runs read
+    /// committed, so two transactions would read the same `MAX(seq)`.
+    pub(crate) async fn lock_key(
+        &self,
+        tx: &mut sqlx::Transaction<'static, sqlx::Any>,
+        key: &str,
+    ) -> sqlx::Result<()> {
+        if self.dialect == Dialect::Postgres {
+            sqlx::query(self.sql("SELECT pg_advisory_xact_lock(hashtext(?))::text AS l"))
+                .bind(key)
+                .execute(&mut **tx)
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Every statement is a constant in this file (column lists included);
     /// values always travel as bind parameters, never in the text.
     pub(crate) fn sql(&self, q: &str) -> AssertSqlSafe<String> {
@@ -716,6 +733,7 @@ impl Store {
     /// Appends an encoded ServerFrame body and returns its seq.
     pub async fn outbox_push(&self, node_id: &str, frame: &[u8]) -> Result<i64> {
         let mut tx = self.begin_write().await?;
+        self.lock_key(&mut tx, &format!("outbox:{node_id}")).await?;
         let row = sqlx::query(
             self.sql("SELECT COALESCE(MAX(seq), 0) AS m FROM node_outbox WHERE node_id = ?"),
         )
