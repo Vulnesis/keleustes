@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const PREFIX: &str = "kls1.";
+/// Lifetime of the token the belai bootstrap mints and redeems at once.
+const BOOTSTRAP_TTL_MS: i64 = 5 * 60 * 1000;
 pub const DEFAULT_TTL_MS: i64 = 15 * 60 * 1000;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -136,6 +138,18 @@ pub fn advertise_addrs(configured: Option<&str>, listen: &str) -> Vec<String> {
     }
     out.push(format!("127.0.0.1:{port}"));
     out
+}
+
+/// The belai bootstrap's local join (`kls_core::belai::bootstrap`): a
+/// short-lived single-use token, minted as `keleustes:bootstrap`.
+#[tonic::async_trait]
+impl kls_core::belai::bootstrap::JoinMinter for crate::Hub {
+    async fn mint_join(&self, label: &str) -> Result<(String, String)> {
+        let m = self
+            .mint_token_by(label, BOOTSTRAP_TTL_MS, "keleustes:bootstrap")
+            .await?;
+        Ok((m.id, m.token))
+    }
 }
 
 #[cfg(test)]

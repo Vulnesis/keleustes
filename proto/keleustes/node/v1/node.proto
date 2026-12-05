@@ -78,6 +78,8 @@ service Board {
   rpc Attention(AttentionRequest) returns (AttentionReceipt);
   // Live sessions any node may message, newest first (harnesses.md).
   rpc A2APeers(A2APeersRequest) returns (A2APeerList);
+  // Where each recipient of an announce stands (sender's node only).
+  rpc A2AAckStatus(A2AAckStatusRequest) returns (A2AAckStatusList);
   // Host schedules (WP-G): the host's scheduled workers, versioned like
   // cards. The owner may edit them in Keleustes; only the host fires them
   // and writes the run record.
@@ -183,6 +185,10 @@ message NodeFrame {
     // A host asks a person (WP-J). Hosts may also file it with
     // Board.Attention, which answers with the request id.
     AttentionRequest attention = 14;
+    // Past native sessions of third-party harnesses on this host (native
+    // adoption, harnesses.md G3). Live-only (seq 0): a full list on connect,
+    // then deltas. Metadata only, never a transcript line.
+    NativeSessions native = 15;
   }
 }
 
@@ -287,6 +293,9 @@ message HostAdvert {
   repeated AgentRoute agent_routes = 11;
   // Third-party harnesses detected on the host (belai registry ids).
   repeated Harness harnesses = 12;
+  // When the harness list was last detected (0: never; the list may be a
+  // cached one from before this process started).
+  int64 harnesses_probed_at_ms = 13;
 }
 
 message Capabilities {
@@ -317,6 +326,11 @@ message Capabilities {
   // "attachments" (Dispatch.attachments and Prompt.attachments, row 53). An
   // older host sends none; Keleustes then sends none of those fields.
   repeated string dispatch_features = 12;
+  // The host takes A2A announces (kind "announce") and answers them with
+  // acks (decision "noop" or "plan"). An older host is counted unreachable.
+  bool a2a_announce = 13;
+  // The host sends NativeSessions and takes Dispatch.native_adopt.
+  bool native_sessions = 14;
 }
 
 message ForgeLogin {
@@ -477,6 +491,13 @@ message Dispatch {
   // Attachment for the caps); the host reads each with Sessions.FetchAttachment
   // naming this dispatch.
   repeated Attachment attachments = 58;
+  // Native adoption (kind "session"): "resume" (continue the native
+  // session in a new harness session), "follow" (read-only mirror of a
+  // live one) or "teleport_in" (import a teleported native bundle, then
+  // resume). native_key is NativeSession.key on this host, or for
+  // teleport_in the key of the source session (the bundle names it).
+  string native_adopt = 59;
+  string native_key = 60;
 }
 
 // A worker with no stored profile (belai `agent start -prompt`). The host
@@ -960,12 +981,45 @@ message A2AEnvelope {
   int64 at_ms = 6;
   uint64 seq = 7;
   string meta_json = 8;
+  // "" or "message", "reply", "ack", "announce". An announce has no to on
+  // send; Keleustes fans it out as one addressed row per recipient, each
+  // carrying broadcast_id = the announce id.
+  string kind = 9;
+  // The envelope this one answers (reply, ack).
+  string reply_to = 10;
+  // ack only: "noop" (acknowledged, no action) or "plan" (acknowledged; text
+  // is the action plan, <= 4 KiB). Legacy belai decisions (adjust, todo,
+  // wait, ignore) pass through for kind "ack" to a non-announce.
+  string decision = 11;
+  string broadcast_id = 12;
 }
 
 message A2ASendResult {
   string id = 1;
   bool delivered = 2;
   string refused = 3;
+  // announce: the recipient snapshot taken at send time.
+  repeated A2ARecipient recipients = 4;
+  string broadcast_id = 5;
+}
+
+// One recipient of an announce and where its ack stands.
+message A2ARecipient {
+  string agent_id = 1;
+  // "pending", "noop", "plan", "expired", "unreachable".
+  string status = 2;
+  int64 at_ms = 3;
+  // The ack envelope id, once acked.
+  string ack_id = 4;
+  string node_name = 5;
+  string harness = 6;
+}
+
+message A2AAckStatusRequest { string broadcast_id = 1; }
+
+message A2AAckStatusList {
+  string broadcast_id = 1;
+  repeated A2ARecipient recipients = 2;
 }
 
 message A2AReceiveRequest {
@@ -996,6 +1050,23 @@ message TeleportHeader {
   // Profile and crews the session ran under; the target fetches any it
   // lacks with Library.Fetch(teleport_id).
   repeated LibraryRef needs = 7;
+  // A native harness session (native adoption): the bundle carries the
+  // harness's own transcript in place of a belai session.
+  NativeBundleMeta native = 8;
+}
+
+message NativeBundleMeta {
+  string harness = 1;
+  // "jsonl-claude", "jsonl-codex", "jsonl-pi", "sqlite-goose", "sqlite-opencode".
+  string format = 2;
+  string native_id = 3;
+  string src_cwd = 4;
+  // An offered directory on the target.
+  string dst_cwd = 5;
+  // The store's schema version for sqlite dialects; the target refuses a mismatch.
+  string schema_version = 6;
+  // The source NativeSession.key.
+  string key = 7;
 }
 
 message TeleportReceipt {
@@ -1148,6 +1219,45 @@ message Harness {
   int64 startup_p95_ms = 23;
   uint32 startup_samples = 24;
   int64 startup_measured_at_ms = 25;
+  // How the A2A bridge reaches the harness: "mcp" (its MCP config), "cli"
+  // (the belai a2a command over the session socket), "" (none).
+  string a2a_via = 26;
+}
+
+// ---- Native sessions -------------------------------------------------------
+
+message NativeSessions {
+  // true: this is the whole list; drop rows not in it.
+  bool full = 1;
+  repeated NativeSession upsert = 2;
+  // Keys no longer present.
+  repeated string removed = 3;
+  int64 scanned_at_ms = 4;
+}
+
+message NativeSession {
+  // Registry id ("claude-code", "codex", ...).
+  string harness = 1;
+  string native_id = 2;
+  string format = 3;
+  string cwd = 4;
+  // First user line or the harness's own name, sanitized on the host, <= 120.
+  // Untrusted text.
+  string title = 5;
+  int64 modified_ms = 6;
+  int64 size_bytes = 7;
+  uint32 turns = 8;
+  // "live", "uncertain", "idle".
+  string live = 9;
+  int32 live_pid = 10;
+  bool resumable = 11;
+  bool teleportable = 12;
+  // cwd is a directory this host offers.
+  bool cwd_offered = 13;
+  // Why an action is not offered, <= 200.
+  string refusal = 14;
+  // sha256(harness, native_id, path) hex; the path itself is never sent.
+  string key = 15;
 }
 
 message A2APeersRequest {

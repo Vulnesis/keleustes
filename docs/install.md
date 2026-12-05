@@ -147,6 +147,27 @@ scoop update keleustes
 
 Scoop adds a Start menu shortcut, Keleustes.
 
+## belai and the Vulnesis CLI
+
+When the window opens, Keleustes installs `belai` and `vulnesis` if either
+is missing, by the channel Keleustes came from: `brew install
+vulnesis/tap/belai vulnesis/tap/vulnesis` for a Homebrew install (or any
+machine with brew), `scoop install vulnesis/belai vulnesis/vulnesis` for
+Scoop, otherwise the GitHub release binary, checked against the release's
+`checksums.txt` and saved beside `keleustes` (or in `~/.local/bin`). An
+installed binary is never replaced. It then starts `belai rc --detach`,
+first joining this machine as a node when belai has no profile here. A
+belai joined to another Keleustes, or a revoked node, is left alone. Each
+install and start is in the audit ledger, and the output of every command
+is in `belai-bootstrap.log` in the data directory. The New session dialog
+shows where this stands and the commands to run by hand. Turn either step
+off with:
+
+```sh
+keleustes config belai.auto_install false
+keleustes config belai.rc_autostart false
+```
+
 ## Nix
 
 ```sh

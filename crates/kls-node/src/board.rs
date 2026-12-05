@@ -92,6 +92,10 @@ pub fn envelope_to_pb(m: &A2aMessage) -> pb::A2aEnvelope {
         at_ms: m.at,
         seq: m.seq as u64,
         meta_json: m.meta_json.clone(),
+        kind: String::new(),
+        reply_to: String::new(),
+        decision: String::new(),
+        broadcast_id: String::new(),
     }
 }
 
@@ -276,6 +280,8 @@ impl Board for Svc {
             id: sent.message.map(|m| m.id).unwrap_or(e.id),
             delivered: sent.delivered,
             refused: sent.refused,
+            recipients: Vec::new(),
+            broadcast_id: String::new(),
         }))
     }
 
@@ -390,6 +396,18 @@ impl Board for Svc {
             accepted: acc.iter().map(crate::schedules::to_pb).collect(),
             conflicts: conf.iter().map(crate::schedules::to_pb).collect(),
         }))
+    }
+
+    /// Where each recipient of an announce stands. Announces are not fanned
+    /// out yet (harnesses.md, A2A announce), so there is nothing to report.
+    async fn a2a_ack_status(
+        &self,
+        req: Request<pb::A2aAckStatusRequest>,
+    ) -> Result<Response<pb::A2aAckStatusList>, Status> {
+        let _node = authenticate(&self.hub, &req).await?;
+        Err(Status::unimplemented(
+            "A2A announce acks are not tracked yet",
+        ))
     }
 
     /// Live sessions any node may message (harnesses.md). Empty under the
