@@ -1,0 +1,542 @@
+//! Providers: a model served by a broker under one name.
+//!
+//! A provider points at a model card, an active launch profile and a
+//! broker node. Turning it on asks the broker to start the server through
+//! a host action (`server_start`, with the kill switch, A2A, policy and
+//! audit of every host action); turning it off asks for `server_stop`.
+//! Its client key lives in the vault as provider `local-<id>`, and only its
+//! SHA-256 is sent to the broker. With dispatch on, belai hosts are offered
+//! it as a `keleustes-broker` provider document and the key rides in their
+//! grants.
+
+use anyhow::{Context, Result, anyhow, bail};
+use kls_llm_presets::{LaunchProfile, seeds};
+use kls_store::llm::{LaunchProfileRow, LlmProvider};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use super::kinds;
+use crate::Core;
+use crate::hosts::{ActionRequest, Origin, request_action};
+use kls_store::host::HostActionRow;
+
+/// `[a-z0-9-]`, 1 to 40, starting with a letter.
+pub fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 40
+        && id.starts_with(|c: char| c.is_ascii_lowercase())
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// The vault provider name holding a provider's client key.
+pub fn vault_provider(id: &str) -> String {
+    format!("local-{id}")
+}
+
+/// The env name a belai host reads the key from.
+pub fn key_env(id: &str) -> String {
+    format!(
+        "KLS_LOCAL_{}_KEY",
+        id.to_ascii_uppercase().replace('-', "_")
+    )
+}
+
+fn origin() -> Origin {
+    Origin::owner("llm")
+}
+
+/// The built-in launch profiles, saved once (a person's edits to a copy are
+/// kept; the built-ins themselves are read-only).
+pub async fn ensure_seed_profiles(core: &Core) -> Result<usize> {
+    let store = core.store();
+    let mut n = 0;
+    let now = kls_store::now_ms();
+    for p in seeds::all() {
+        if store.launch_profile(&p.id).await?.is_some() {
+            continue;
+        }
+        store
+            .upsert_launch_profile(&LaunchProfileRow {
+                id: p.id.clone(),
+                card_id: p.card.clone().unwrap_or_default(),
+                name: p.name.clone(),
+                runtime: p.runtime.id().into(),
+                profile_json: serde_json::to_string(&p)?,
+                preferred: p.preferred,
+                builtin: true,
+                verified_json: "{}".into(),
+                created_at: now,
+                updated_at: now,
+            })
+            .await?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// Saves a person's launch profile (validated whole).
+pub async fn save_profile(core: &Core, p: &LaunchProfile) -> Result<()> {
+    p.validate()?;
+    let store = core.store();
+    if let Some(old) = store.launch_profile(&p.id).await?
+        && old.builtin
+    {
+        bail!("{} is built in; save a copy under another id", p.id);
+    }
+    let now = kls_store::now_ms();
+    store
+        .upsert_launch_profile(&LaunchProfileRow {
+            id: p.id.clone(),
+            card_id: p.card.clone().unwrap_or_default(),
+            name: p.name.clone(),
+            runtime: p.runtime.id().into(),
+            profile_json: serde_json::to_string(p)?,
+            preferred: p.preferred,
+            builtin: false,
+            verified_json: "{}".into(),
+            created_at: now,
+            updated_at: now,
+        })
+        .await?;
+    core.emit(
+        kinds::PROFILE_SAVED,
+        &p.id,
+        &json!({ "runtime": p.runtime.id(), "card": p.card }),
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn profile(core: &Core, id: &str) -> Result<LaunchProfile> {
+    let row = core
+        .store()
+        .launch_profile(id)
+        .await?
+        .ok_or_else(|| anyhow!("no launch profile {id}"))?;
+    let p: LaunchProfile = serde_json::from_str(&row.profile_json).context("stored profile")?;
+    p.validate()?;
+    Ok(p)
+}
+
+/// What a person fills in.
+#[derive(Clone, Debug, Default)]
+pub struct ProviderInput {
+    pub id: String,
+    pub name: String,
+    pub node_id: String,
+    pub profile_id: String,
+    /// "auto", "direct" or "relay".
+    pub reach: String,
+}
+
+/// Creates or updates a provider. A new one gets a fresh client key in
+/// the vault; the returned key is shown to the person once and never again.
+pub async fn save(core: &Core, input: ProviderInput) -> Result<(LlmProvider, Option<String>)> {
+    if !valid_id(&input.id) {
+        bail!("a provider id is lower-case letters, digits and dashes, starting with a letter");
+    }
+    let node = core
+        .store()
+        .node(&input.node_id)
+        .await?
+        .ok_or_else(|| anyhow!("unknown broker"))?;
+    if node.kind != "broker" {
+        bail!("{} is not a broker", node.name);
+    }
+    let p = profile(core, &input.profile_id).await?;
+    let reach = match input.reach.as_str() {
+        "" | "auto" => "auto",
+        "direct" => "direct",
+        "relay" => "relay",
+        _ => bail!("reach is auto, direct or relay"),
+    };
+    let store = core.store();
+    let prev = store.llm_provider(&input.id).await?;
+    if let Some(old) = &prev
+        && old.served_model_name != p.served_model_name
+        && old.enabled
+    {
+        bail!("turn the provider off before changing its served model name");
+    }
+    let now = kls_store::now_ms();
+    let mut key = None;
+    let key_sha256 = match &prev {
+        Some(old) if !old.key_sha256.is_empty() => old.key_sha256.clone(),
+        _ => {
+            let k = new_key();
+            let h = hex::encode(Sha256::digest(k.as_bytes()));
+            crate::vault::put_secret(
+                core,
+                &vault_provider(&input.id),
+                &key_env(&input.id),
+                &format!("{} client key", input.id),
+                kls_vault::SecretString::new(k.clone()),
+            )
+            .await?;
+            key = Some(k);
+            h
+        }
+    };
+    let row = LlmProvider {
+        id: input.id.clone(),
+        name: if input.name.trim().is_empty() {
+            input.id.clone()
+        } else {
+            input.name.trim().chars().take(80).collect()
+        },
+        node_id: input.node_id.clone(),
+        card_id: p.card.clone().unwrap_or_default(),
+        profile_id: p.id.clone(),
+        served_model_name: p.served_model_name.clone(),
+        managed: true,
+        enabled: prev.as_ref().is_some_and(|o| o.enabled),
+        dispatch_enabled: prev.as_ref().is_some_and(|o| o.dispatch_enabled),
+        reach: reach.into(),
+        base_url: prev
+            .as_ref()
+            .map(|o| o.base_url.clone())
+            .unwrap_or_default(),
+        port: prev.as_ref().map(|o| o.port).unwrap_or(0),
+        key_sha256,
+        created_at: prev.as_ref().map(|o| o.created_at).unwrap_or(now),
+        updated_at: now,
+    };
+    store.upsert_llm_provider(&row).await?;
+    core.emit(
+        kinds::PROVIDER_SAVED,
+        &row.id,
+        &json!({ "node": row.node_id, "profile": row.profile_id, "model": row.served_model_name }),
+    )
+    .await?;
+    Ok((row, key))
+}
+
+fn new_key() -> String {
+    use rand::RngCore;
+    let mut b = [0u8; 24];
+    rand::rng().fill_bytes(&mut b);
+    format!("kls-local-{}", hex::encode(b))
+}
+
+async fn get(core: &Core, id: &str) -> Result<LlmProvider> {
+    core.store()
+        .llm_provider(id)
+        .await?
+        .ok_or_else(|| anyhow!("no provider {id}"))
+}
+
+/// Asks the broker to start the provider's server.
+pub async fn enable(core: &Core, id: &str) -> Result<HostActionRow> {
+    let mut p = get(core, id).await?;
+    let prof = profile(core, &p.profile_id).await?;
+    let row = request_action(
+        core,
+        ActionRequest::new(&p.node_id, "server_start", origin())
+            .param("provider_id", &p.id)
+            .param("profile", &serde_json::to_string(&prof)?)
+            .param("key_hashes", &p.key_sha256),
+    )
+    .await?;
+    p.enabled = true;
+    p.updated_at = kls_store::now_ms();
+    core.store().upsert_llm_provider(&p).await?;
+    core.emit(kinds::PROVIDER_ENABLED, id, &json!({ "action": row.id }))
+        .await?;
+    Ok(row)
+}
+
+/// Asks the broker to stop the provider's server.
+pub async fn disable(core: &Core, id: &str) -> Result<HostActionRow> {
+    let mut p = get(core, id).await?;
+    let row = request_action(
+        core,
+        ActionRequest::new(&p.node_id, "server_stop", origin()).param("provider_id", &p.id),
+    )
+    .await?;
+    p.enabled = false;
+    p.updated_at = kls_store::now_ms();
+    core.store().upsert_llm_provider(&p).await?;
+    core.emit(kinds::PROVIDER_DISABLED, id, &json!({ "action": row.id }))
+        .await?;
+    Ok(row)
+}
+
+/// Switches the active launch profile; the served model name must stay.
+pub async fn switch_profile(
+    core: &Core,
+    id: &str,
+    profile_id: &str,
+) -> Result<Option<HostActionRow>> {
+    let mut p = get(core, id).await?;
+    let prof = profile(core, profile_id).await?;
+    if prof.served_model_name != p.served_model_name {
+        bail!(
+            "{} serves {}, not {}",
+            profile_id,
+            prof.served_model_name,
+            p.served_model_name
+        );
+    }
+    let row = if p.enabled {
+        Some(
+            request_action(
+                core,
+                ActionRequest::new(&p.node_id, "profile_switch", origin())
+                    .param("provider_id", &p.id)
+                    .param("profile", &serde_json::to_string(&prof)?),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    p.profile_id = profile_id.into();
+    p.updated_at = kls_store::now_ms();
+    core.store().upsert_llm_provider(&p).await?;
+    core.emit(kinds::PROVIDER_SAVED, id, &json!({ "profile": profile_id }))
+        .await?;
+    Ok(row)
+}
+
+/// Turns belai dispatch on or off for a provider.
+pub async fn set_dispatch(core: &Core, id: &str, on: bool) -> Result<LlmProvider> {
+    let mut p = get(core, id).await?;
+    p.dispatch_enabled = on;
+    p.updated_at = kls_store::now_ms();
+    core.store().upsert_llm_provider(&p).await?;
+    core.emit(kinds::PROVIDER_DISPATCH, id, &json!({ "on": on }))
+        .await?;
+    if on {
+        publish(core, &p).await?;
+    }
+    Ok(p)
+}
+
+/// Saves the provider document in the library and installs it on every
+/// belai host that takes library installs. Returns how many hosts were
+/// asked; a host that refuses is recorded by the dispatch path and skipped.
+pub async fn publish(core: &Core, p: &LlmProvider) -> Result<usize> {
+    let doc = dispatch_doc(core, p).await?;
+    let name = vault_provider(&p.id);
+    let (item, version) = crate::vault::save_library(
+        core,
+        "",
+        "provider",
+        &name,
+        &format!("{} served by a local broker", p.served_model_name),
+        &serde_json::to_string_pretty(&doc)?,
+        "llm dispatch",
+    )
+    .await?;
+    let Ok(gw) = core.gateway() else { return Ok(0) };
+    let live = gw.online().await;
+    let mut asked = 0;
+    for n in core.store().nodes().await? {
+        if n.kind != "node" || n.revoked_at.is_some() || !live.contains(&n.id) || !n.host.capabilities.takes_dispatch("library_install") {
+            continue;
+        }
+        let r = crate::hosts::library_dispatch_with(
+            core,
+            &n.id,
+            "library_install",
+            vec![crate::gateway::LibraryRef { kind: "provider".into(), id: item.clone(), name: name.clone(), version, sha256: String::new() }],
+            false,
+            true,
+            origin(),
+        )
+        .await;
+        match r {
+            Ok(_) => asked += 1,
+            Err(e) => tracing::warn!("provider {} not installed on {}: {e:#}", p.id, n.name),
+        }
+    }
+    Ok(asked)
+}
+
+/// The vault provider a dispatch to `provider` needs in its grant, when it
+/// is a local provider that is on and offered to hosts.
+pub async fn grant_for_dispatch(core: &Core, provider: &str) -> Result<Option<String>> {
+    let Some(id) = provider.strip_prefix("local-") else { return Ok(None) };
+    Ok(core.store().llm_provider(id).await?.filter(|p| p.enabled && p.dispatch_enabled).map(|p| vault_provider(&p.id)))
+}
+
+/// Replaces the client key: a new value in the vault, its hash on the
+/// broker. Returns the new key, shown once.
+pub async fn rotate_key(core: &Core, id: &str) -> Result<String> {
+    let mut p = get(core, id).await?;
+    let k = new_key();
+    crate::vault::put_secret(
+        core,
+        &vault_provider(id),
+        &key_env(id),
+        &format!("{id} client key"),
+        kls_vault::SecretString::new(k.clone()),
+    )
+    .await?;
+    p.key_sha256 = hex::encode(Sha256::digest(k.as_bytes()));
+    p.updated_at = kls_store::now_ms();
+    core.store().upsert_llm_provider(&p).await?;
+    if p.enabled {
+        request_action(
+            core,
+            ActionRequest::new(&p.node_id, "key_rotate", origin())
+                .param("provider_id", id)
+                .param("key_hashes", &p.key_sha256),
+        )
+        .await?;
+    }
+    Ok(k)
+}
+
+pub async fn delete(core: &Core, id: &str) -> Result<bool> {
+    let p = get(core, id).await?;
+    if p.enabled {
+        bail!("turn {id} off first");
+    }
+    let gone = core.store().delete_llm_provider(id).await?;
+    if let Some(s) = crate::vault::existing_secret(core, &vault_provider(id), &key_env(id)).await? {
+        crate::vault::delete_secret(core, &s.id).await?;
+    }
+    core.emit(kinds::PROVIDER_DELETED, id, &json!({})).await?;
+    Ok(gone)
+}
+
+/// The URL a client uses: the broker's advertised proxy, or the relay.
+pub async fn endpoint(core: &Core, p: &LlmProvider) -> Result<String> {
+    if p.reach != "relay"
+        && let Some((_, _, caps)) = core.broker_status_of(&p.node_id).await?
+        && !caps.proxy_url.is_empty()
+    {
+        return Ok(format!("{}/v1", caps.proxy_url.trim_end_matches('/')));
+    }
+    Ok(format!("keleustes-relay://{}", p.id))
+}
+
+/// The `libitem.Provider` document a belai host installs when dispatch is
+/// on: a `keleustes-broker` provider whose key comes from a grant. No key
+/// value is in it.
+pub async fn dispatch_doc(core: &Core, p: &LlmProvider) -> Result<Value> {
+    // The context window the running server reported, when there is one.
+    let ctx = core
+        .broker_status_of(&p.node_id)
+        .await?
+        .and_then(|(_, s, _)| s.servers.into_iter().find(|v| v.provider_id == p.id))
+        .map(|v| v.max_model_len)
+        .filter(|n| *n > 0);
+    let mut model = json!({ "id": p.served_model_name, "name": p.name });
+    if let Some(n) = ctx {
+        model["context_window"] = json!(n);
+    }
+    Ok(json!({
+        "name": vault_provider(&p.id),
+        "providers": {
+            vault_provider(&p.id): {
+                "kind": "keleustes-broker",
+                "api": "openai-chat",
+                "base_url": endpoint(core, p).await?,
+                "api_key_env": key_env(&p.id),
+                "models": [model],
+            }
+        }
+    }))
+}
+
+/// Providers that are on and offered to belai hosts.
+pub async fn dispatchable(core: &Core) -> Result<Vec<LlmProvider>> {
+    Ok(core
+        .store()
+        .llm_providers()
+        .await?
+        .into_iter()
+        .filter(|p| p.enabled && p.dispatch_enabled)
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_and_names() {
+        assert!(valid_id("gemma-4-e4b"));
+        assert!(!valid_id("4b"));
+        assert!(!valid_id("Gemma"));
+        assert!(!valid_id(""));
+        assert_eq!(key_env("gemma-4-e4b"), "KLS_LOCAL_GEMMA_4_E4B_KEY");
+        assert_eq!(vault_provider("x"), "local-x");
+    }
+
+    #[tokio::test]
+    async fn seeds_load_once_and_builtins_are_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open(dir.path(), None).await.unwrap();
+        let n = ensure_seed_profiles(&core).await.unwrap();
+        assert_eq!(n, seeds::all().len());
+        assert_eq!(ensure_seed_profiles(&core).await.unwrap(), 0);
+        let p = profile(&core, "gemma-4-e4b-llama-vulkan-q4km")
+            .await
+            .unwrap();
+        assert!(p.preferred);
+        assert!(save_profile(&core, &p).await.is_err());
+        let mut copy = p.clone();
+        copy.id = "my-gemma".into();
+        save_profile(&core, &copy).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_provider_needs_a_broker_and_its_key_hash_matches_the_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open(dir.path(), None).await.unwrap();
+        ensure_seed_profiles(&core).await.unwrap();
+        let store = core.store();
+        let info = kls_store::HostInfo::default();
+        store
+            .insert_join_token_kind("t1", "h", "", i64::MAX, "broker")
+            .await
+            .unwrap();
+        store
+            .insert_node_kind("b1", "gpu box", &info, "s1", "t1", "broker")
+            .await
+            .unwrap();
+        store
+            .insert_join_token_kind("t2", "h2", "", i64::MAX, "node")
+            .await
+            .unwrap();
+        store
+            .insert_node_kind("n1", "laptop", &info, "s2", "t2", "node")
+            .await
+            .unwrap();
+        let input = |node: &str| ProviderInput {
+            id: "gemma".into(),
+            node_id: node.into(),
+            profile_id: "gemma-4-e2b-llama-vulkan-q4km".into(),
+            ..Default::default()
+        };
+        assert!(save(&core, input("n1")).await.is_err());
+        let (p, key) = save(&core, input("b1")).await.unwrap();
+        let key = key.unwrap();
+        assert_eq!(p.key_sha256, hex::encode(Sha256::digest(key.as_bytes())));
+        assert_eq!(p.served_model_name, "gemma-4-e2b");
+        // Saving again keeps the key.
+        let (_, again) = save(&core, input("b1")).await.unwrap();
+        assert!(again.is_none());
+        // A switch to another model's profile is refused.
+        assert!(
+            switch_profile(&core, "gemma", "gemma-4-e4b-llama-vulkan-q4km")
+                .await
+                .is_err()
+        );
+        switch_profile(&core, "gemma", "gemma-4-e2b-vllm-cpu-bf16")
+            .await
+            .unwrap();
+        let doc = dispatch_doc(&core, &get(&core, "gemma").await.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(doc["providers"]["local-gemma"]["base_url"], "keleustes-relay://gemma");
+        assert_eq!(doc["providers"]["local-gemma"]["api_key_env"], "KLS_LOCAL_GEMMA_KEY");
+        assert!(!doc.to_string().contains(&key));
+        assert!(delete(&core, "gemma").await.unwrap());
+    }
+}

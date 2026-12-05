@@ -140,6 +140,10 @@ pub struct DispatchSpec {
     /// `Sessions.FetchAttachment`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<crate::attachments::AttachmentRef>,
+    /// Session title (dispatch feature "title"), from LLM naming or the
+    /// prompt. Sent only to hosts that advertise the feature.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
 }
 
 /// A worker with no stored profile (the protocol's `AdhocWorker`, #55).
@@ -314,4 +318,29 @@ pub trait NodeGateway: Send + Sync {
         needs: JobNeeds,
         timeout_ms: i64,
     ) -> Result<JobOutcome>;
+    /// Sends one OpenAI request to a broker over its `Broker.Relay` stream and
+    /// collects the answer (docs/local-llm.md). A process without a node
+    /// server has no relay.
+    async fn llm_relay(&self, node_id: &str, req: RelayRequest) -> Result<RelayResponse> {
+        let _ = (node_id, req);
+        anyhow::bail!("no broker relay in this process")
+    }
+}
+
+/// A request relayed to a broker.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RelayRequest {
+    pub provider_id: String,
+    pub method: String,
+    pub path: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// A relayed answer, collected whole.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RelayResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
 }

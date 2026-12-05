@@ -381,6 +381,7 @@ mod tests {
     fn node(id: &str, agents: &[&str], revoked: bool) -> kls_store::Node {
         kls_store::Node {
             id: id.into(),
+            kind: "node".into(),
             name: id.into(),
             host: kls_store::HostInfo {
                 agents: agents.iter().map(|s| s.to_string()).collect(),

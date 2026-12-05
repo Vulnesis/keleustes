@@ -35,12 +35,13 @@ pub enum Screen {
     Conflicts,
     Delivery,
     Library,
+    Models,
     Fleet,
     Settings,
 }
 
 impl Screen {
-    pub const ALL: [Screen; 20] = [
+    pub const ALL: [Screen; 21] = [
         Screen::Cockpit,
         Screen::Events,
         Screen::Board,
@@ -59,6 +60,7 @@ impl Screen {
         Screen::Conflicts,
         Screen::Delivery,
         Screen::Library,
+        Screen::Models,
         Screen::Fleet,
         Screen::Settings,
     ];
@@ -95,7 +97,12 @@ impl Screen {
         ),
         (
             "System",
-            &[Screen::Library, Screen::Fleet, Screen::Settings],
+            &[
+                Screen::Library,
+                Screen::Models,
+                Screen::Fleet,
+                Screen::Settings,
+            ],
         ),
     ];
 
@@ -119,6 +126,7 @@ impl Screen {
             Screen::Audit => icons::SCROLL,
             Screen::Memory => icons::BRAIN,
             Screen::Library => icons::BOOKS,
+            Screen::Models => icons::CPU,
             Screen::Fleet => icons::HARD_DRIVES,
             Screen::Settings => icons::GEAR_SIX,
         }
@@ -144,6 +152,7 @@ impl Screen {
             Screen::Conflicts => "Conflicts",
             Screen::Delivery => "Delivery",
             Screen::Library => "Library",
+            Screen::Models => "Local models",
             Screen::Fleet => "Fleet",
             Screen::Settings => "Settings",
         }
@@ -171,6 +180,7 @@ impl Screen {
             Screen::Conflicts => conflicts::READY,
             Screen::Delivery => delivery::READY,
             Screen::Library => library::READY,
+            Screen::Models => models::READY,
             Screen::Settings => settings::READY,
         }
     }
@@ -224,6 +234,7 @@ struct Screens {
     conflicts: screens::conflicts::Screen,
     delivery: screens::delivery::Screen,
     library: screens::library::Screen,
+    models: screens::models::Screen,
     settings: screens::settings::Screen,
 }
 
@@ -298,6 +309,10 @@ macro_rules! each_screen {
                 let $s = &mut $self.library;
                 $body
             }
+            Screen::Models => {
+                let $s = &mut $self.models;
+                $body
+            }
             Screen::Settings => {
                 let $s = &mut $self.settings;
                 $body
@@ -328,6 +343,7 @@ impl Screens {
             conflicts: conflicts::Screen::new(m),
             delivery: delivery::Screen::new(m),
             library: library::Screen::new(m),
+            models: models::Screen::new(m),
             settings: settings::Screen::new(m),
         }
     }

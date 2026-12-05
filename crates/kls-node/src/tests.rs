@@ -84,6 +84,7 @@ fn join_request(token: &str, key: &KeyPair) -> pb::JoinRequest {
             }),
             ..Default::default()
         }),
+        kind: String::new(),
     }
 }
 
@@ -131,6 +132,7 @@ async fn join_link_heartbeat_revoke() {
         body: Some(node_frame::Body::Hello(pb::Hello {
             resume_after: 0,
             belai_version: "test".into(),
+            kind: String::new(),
         })),
         ..Default::default()
     })

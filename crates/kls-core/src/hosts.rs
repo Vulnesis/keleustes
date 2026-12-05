@@ -60,6 +60,17 @@ pub const AUTH_GRANT_TTL_MS: i64 = 5 * 60_000;
 /// (`VULNETIX_API_KEY`, `VULNETIX_ORG_ID`) or a SigV4 secret (`VVD_ORG`,
 /// `VVD_SECRET`).
 pub const VULNETIX_VAULT_PROVIDER: &str = "vulnetix";
+/// The vault provider whose key (`HF_TOKEN`) a broker uses for gated
+/// Hugging Face models.
+pub const HF_VAULT_PROVIDER: &str = "huggingface";
+/// Broker kinds that may read a gated Hugging Face repository.
+pub const HF_KINDS: [&str; 5] = [
+    "card_fetch",
+    "model_pull",
+    "server_start",
+    "server_restart",
+    "profile_switch",
+];
 /// Longest `Origin.reason` kept.
 const MAX_REASON: usize = 200;
 /// How long a plan step may run before the plan gives up on it.
@@ -137,7 +148,7 @@ impl Level {
 }
 
 /// The closed list of host action kinds and their class.
-pub const KINDS: [(&str, Class); 21] = [
+pub const KINDS: [(&str, Class); 32] = [
     ("inventory_refresh", Class::Read),
     ("product_probe", Class::Read),
     ("config_get", Class::Read),
@@ -158,6 +169,19 @@ pub const KINDS: [(&str, Class); 21] = [
     ("belai_upgrade", Class::Provision),
     ("rc_restart", Class::Provision),
     ("repo_clone", Class::Provision),
+    // Local model brokers (docs/local-llm.md). Offered only by a node whose
+    // inventory lists them, which only `kls-broker` does.
+    ("card_fetch", Class::Read),
+    ("log_bundle", Class::Read),
+    ("model_remove", Class::Config),
+    ("server_start", Class::Config),
+    ("server_stop", Class::Config),
+    ("server_restart", Class::Config),
+    ("profile_switch", Class::Config),
+    ("key_rotate", Class::Config),
+    ("model_pull", Class::Provision),
+    ("runtime_install", Class::Provision),
+    ("broker_upgrade", Class::Provision),
     ("shell_exec", Class::Shell),
 ];
 
@@ -1354,6 +1378,17 @@ pub async fn grant_for(
     core: &Core,
     row: &HostActionRow,
 ) -> Result<Option<crate::vault::GrantPayload>> {
+    if HF_KINDS.contains(&row.kind.as_str()) && !row.dry_run {
+        // None when the vault holds no key: a public model needs none.
+        return crate::vault::grant_for_node(
+            core,
+            &[HF_VAULT_PROVIDER.to_string()],
+            AUTH_GRANT_TTL_MS,
+            "broker_hf",
+            Some(&row.node_id),
+        )
+        .await;
+    }
     if row.kind != "product_auth" || row.dry_run {
         return Ok(None);
     }

@@ -3,7 +3,7 @@
 //! `kls_core::hosts`; this file converts the wire and authenticates the
 //! node by its certificate.
 
-use crate::server::{Hub, authenticate, internal};
+use crate::server::{Hub, authenticate_any, internal};
 use kls_core::hosts::{self, kinds};
 use kls_proto::v1::host_server::{Host, HostServer};
 use kls_proto::v1::{self as pb};
@@ -37,7 +37,7 @@ type ActionStream = Pin<Box<dyn Stream<Item = Result<pb::HostAction, Status>> + 
 #[tonic::async_trait]
 impl Host for Svc {
     async fn report(&self, req: Request<pb::HostInventory>) -> Result<Response<pb::Ok>, Status> {
-        let node_id = authenticate(&self.hub, &req).await?;
+        let (node_id, _) = authenticate_any(&self.hub, &req).await?;
         let not_after = req
             .peer_certs()
             .and_then(|c| c.first().map(|l| cert_not_after_ms(l)))
@@ -52,7 +52,7 @@ impl Host for Svc {
         &self,
         req: Request<pb::HostActionsRequest>,
     ) -> Result<Response<Self::ActionsStream>, Status> {
-        let node_id = authenticate(&self.hub, &req).await?;
+        let (node_id, _) = authenticate_any(&self.hub, &req).await?;
         let (tx, rx) = mpsc::channel(64);
         let hub = self.hub.clone();
         tokio::spawn(async move {
@@ -67,7 +67,7 @@ impl Host for Svc {
         &self,
         req: Request<pb::HostActionUpdate>,
     ) -> Result<Response<pb::Ok>, Status> {
-        let node_id = authenticate(&self.hub, &req).await?;
+        let (node_id, _) = authenticate_any(&self.hub, &req).await?;
         progress_for(&self.hub, &node_id, req.into_inner()).await?;
         Ok(Response::new(pb::Ok {}))
     }
@@ -182,6 +182,10 @@ async fn action_frame(hub: &Hub, row: &HostActionRow) -> pb::HostAction {
                 .secrets
                 .iter()
                 .filter(|s| {
+                    if hosts::HF_KINDS.contains(&row.kind.as_str()) {
+                        // A broker reads only the Hugging Face token.
+                        return s.env == "HF_TOKEN";
+                    }
                     matches!(
                         s.env.as_str(),
                         "VULNETIX_API_KEY" | "VULNETIX_ORG_ID" | "VVD_ORG" | "VVD_SECRET"

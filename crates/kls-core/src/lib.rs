@@ -29,6 +29,7 @@ pub mod github;
 pub mod harness;
 pub mod hosts;
 pub mod libsearch;
+pub mod llm;
 pub mod needs;
 pub mod repo_profile;
 pub mod sessions;
