@@ -321,6 +321,10 @@ async fn dispatch(
             if dir.exists() {
                 std::fs::remove_dir_all(&dir)?;
             }
+            // The repository directory goes too once its last revision has.
+            if let Some(repo_dir) = dir.parent() {
+                let _ = std::fs::remove_dir(repo_dir);
+            }
             let _ = b.audit.record(
                 Fact::new("broker.model_removed")
                     .with("repo", &repo)

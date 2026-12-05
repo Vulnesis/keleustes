@@ -18,6 +18,7 @@
 pub mod client;
 pub mod local;
 pub mod logs;
+pub mod models;
 pub mod naming;
 pub mod providers;
 pub mod status;
