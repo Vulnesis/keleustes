@@ -11,6 +11,8 @@ use crate::loader::Loader;
 use crate::model::{Model, Notice};
 use crate::theme::{palette, primary_button};
 use egui::RichText;
+use kls_core::hosts::Origin;
+use kls_core::llm::models::{self, ModelCard};
 use kls_core::llm::providers::{self, ProviderInput};
 use kls_core::llm::status::{BrokerCaps, BrokerStatus};
 use kls_llm_presets::{LaunchProfile, Runtime};
@@ -34,6 +36,28 @@ struct Data {
     brokers: Vec<BrokerView>,
     providers: Vec<LlmProvider>,
     profiles: Vec<LaunchProfile>,
+    on_disk: Vec<models::OnDisk>,
+    cards: Vec<ModelCard>,
+}
+
+/// A result an async step fills: nothing yet, a value, or an error to show.
+type Slot<T> = Arc<Mutex<Option<Result<T, String>>>>;
+
+/// The model library: fetch a card, preview and confirm a pull, remove a
+/// snapshot. Results land in the shared slots the async steps fill.
+#[derive(Default)]
+struct Library {
+    broker: String,
+    repo: String,
+    revision: String,
+    /// The card shown, by `repo@revision`.
+    card: Slot<ModelCard>,
+    artifact: Option<usize>,
+    /// A pull preview: the preview action id and what it would fetch.
+    preview: Slot<(String, serde_json::Value)>,
+    typed: String,
+    /// A removal waiting for its second click: (node, key).
+    remove: Option<(String, String)>,
 }
 
 #[derive(Default)]
@@ -56,6 +80,7 @@ pub struct Screen {
     key_once: Arc<Mutex<Option<(String, String)>>>,
     /// What "Install on this machine" reported (Ok text or an error).
     local: Arc<Mutex<Option<Result<String, String>>>>,
+    library: Library,
 }
 
 impl Screen {
@@ -94,10 +119,13 @@ impl Screen {
                         profiles.push(p);
                     }
                 }
+                let (on_disk, _) = models::library(&core).await?;
                 Ok(Arc::new(Data {
                     brokers,
                     providers: core.store().llm_providers().await?,
                     profiles,
+                    on_disk,
+                    cards: models::cards(&core).await?,
                 }))
             },
         );
@@ -129,6 +157,7 @@ impl Screen {
             minted: Arc::default(),
             key_once: Arc::default(),
             local: Arc::default(),
+            library: Library::default(),
         }
     }
 
@@ -179,6 +208,8 @@ impl Screen {
                     ui.add_space(12.0);
                 }
                 self.brokers_ui(ui, &data);
+                ui.add_space(12.0);
+                self.library_ui(ui, model, &data);
                 ui.add_space(12.0);
                 self.providers_ui(ui, model, &data);
                 ui.add_space(12.0);
@@ -801,4 +832,252 @@ fn steps(ui: &mut egui::Ui, names: &[&str], reached: usize) {
             kit::chip(ui, n, if i < reached { p.green } else { p.muted });
         }
     });
+}
+
+fn gib(b: u64) -> String {
+    if b >= 1 << 30 {
+        format!("{:.1} GiB", b as f64 / (1u64 << 30) as f64)
+    } else {
+        format!("{} MiB", b >> 20)
+    }
+}
+
+fn origin() -> Origin {
+    Origin::owner("models")
+}
+
+impl Screen {
+    fn library_ui(&mut self, ui: &mut egui::Ui, model: &Model, data: &Data) {
+        let p = palette(ui.ctx());
+        let lib = &mut self.library;
+        kit::section(
+            ui,
+            icons::HARD_DRIVES,
+            "Model library",
+            false,
+            |_| {},
+            |ui| {
+                // On disk, per broker.
+                if data.on_disk.is_empty() {
+                    ui.label(RichText::new("No model on any broker's disk yet.").color(p.muted));
+                }
+                for m in &data.on_disk {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(&m.repo).strong());
+                        kit::tag(ui, &m.revision.chars().take(12).collect::<String>());
+                        ui.label(RichText::new(gib(m.bytes)).color(p.muted));
+                        ui.label(RichText::new(format!("on {}", m.broker)).color(p.muted));
+                        for u in &m.in_use {
+                            kit::chip(ui, &format!("used by {u}"), p.green);
+                        }
+                        let pending =
+                            lib.remove.as_ref() == Some(&(m.node_id.clone(), m.key.clone()));
+                        if pending {
+                            if kit::danger_button(ui, "Confirm remove").clicked() {
+                                let (node, key) = (m.node_id.clone(), m.key.clone());
+                                model.act(move |m| async move {
+                                    models::remove(m.core(), &node, &key, false, origin()).await?;
+                                    Ok(Some(Notice::Info(format!("removed {key}"))))
+                                });
+                                lib.remove = None;
+                            }
+                            if kit::ghost_button(ui, "Keep").clicked() {
+                                lib.remove = None;
+                            }
+                        } else if m.in_use.is_empty()
+                            && kit::ghost_button(ui, &icons::label(icons::TRASH, "Remove"))
+                                .clicked()
+                        {
+                            lib.remove = Some((m.node_id.clone(), m.key.clone()));
+                        }
+                    });
+                }
+                ui.add_space(8.0);
+                ui.label(RichText::new("Pull a model").strong());
+                ui.horizontal_wrapped(|ui| {
+                    for b in &data.brokers {
+                        if kit::pick_chip(ui, &b.name, lib.broker == b.id, p.cyan).clicked() {
+                            lib.broker = b.id.clone();
+                        }
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    kit::field(ui, "Hugging Face repository", |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut lib.repo)
+                                .hint_text("unsloth/gemma-4-E2B-it-GGUF")
+                                .desired_width(280.0),
+                        )
+                    });
+                    kit::field(ui, "Revision", |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut lib.revision)
+                                .hint_text("main")
+                                .desired_width(120.0),
+                        )
+                    });
+                    let ok = !lib.broker.is_empty() && lib.repo.contains('/');
+                    if ui
+                        .add_enabled(
+                            ok,
+                            egui::Button::new(icons::label(icons::MAGNIFYING_GLASS, "Fetch card")),
+                        )
+                        .clicked()
+                    {
+                        let (node, repo, rev) = (
+                            lib.broker.clone(),
+                            lib.repo.trim().to_string(),
+                            lib.revision.trim().to_string(),
+                        );
+                        let slot = lib.card.clone();
+                        *slot.lock().unwrap() = None;
+                        *lib.preview.lock().unwrap() = None;
+                        lib.artifact = None;
+                        model.act(move |m| async move {
+                            let r =
+                                models::fetch_card(m.core(), &node, &repo, &rev, false, origin())
+                                    .await;
+                            *slot.lock().unwrap() = Some(r.map_err(|e| format!("{e:#}")));
+                            Ok(None)
+                        });
+                    }
+                });
+                // Cards already kept: a click fills the form.
+                if !data.cards.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Kept cards:").size(12.0).color(p.muted));
+                        for c in &data.cards {
+                            if ui.small_button(&c.repo).clicked() {
+                                lib.repo = c.repo.clone();
+                                lib.revision = c.revision.clone();
+                                *lib.card.lock().unwrap() = Some(Ok(c.clone()));
+                                *lib.preview.lock().unwrap() = None;
+                                lib.artifact = None;
+                            }
+                        }
+                    });
+                }
+                let card = lib.card.lock().unwrap().clone();
+                match card {
+                    Some(Err(e)) => {
+                        ui.colored_label(p.red, e);
+                    }
+                    Some(Ok(c)) => {
+                        kit::card(ui).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(c.key()).strong());
+                                if let Some(n) = c.meta.context_length {
+                                    kit::tag(ui, &format!("ctx {n}"));
+                                }
+                                if let Some(l) = &c.meta.license {
+                                    kit::tag(ui, l);
+                                }
+                                if c.meta.multimodal {
+                                    kit::tag(ui, "multimodal");
+                                }
+                                if c.meta.gated {
+                                    kit::chip(ui, "gated: needs an HF token", p.amber);
+                                }
+                            });
+                            for (i, a) in c.artifacts.iter().enumerate() {
+                                let label = format!(
+                                    "{:?} {} · {}{}",
+                                    a.format,
+                                    a.quant,
+                                    gib(a.size()),
+                                    if a.mmproj.is_some() { " · vision" } else { "" }
+                                );
+                                if kit::pick_chip(ui, &label, lib.artifact == Some(i), p.cyan)
+                                    .clicked()
+                                {
+                                    lib.artifact = Some(i);
+                                    *lib.preview.lock().unwrap() = None;
+                                }
+                            }
+                            if let Some(a) = lib.artifact.and_then(|i| c.artifacts.get(i))
+                                && ui.button("Preview download").clicked()
+                            {
+                                let pull = models::Pull {
+                                    node_id: lib.broker.clone(),
+                                    repo: a.repo.clone(),
+                                    revision: c.revision.clone(),
+                                    format: serde_json::to_value(a.format)
+                                        .ok()
+                                        .and_then(|v| v.as_str().map(String::from))
+                                        .unwrap_or_default(),
+                                    quant: a.quant.clone(),
+                                };
+                                let slot = lib.preview.clone();
+                                lib.typed.clear();
+                                model.act(move |m| async move {
+                                    let r = models::preview_pull(m.core(), &pull, origin())
+                                        .await
+                                        .map(|row| {
+                                            (
+                                                row.id,
+                                                serde_json::from_str(&row.preview_json)
+                                                    .unwrap_or_default(),
+                                            )
+                                        });
+                                    *slot.lock().unwrap() = Some(r.map_err(|e| format!("{e:#}")));
+                                    Ok(None)
+                                });
+                            }
+                        });
+                    }
+                    None => {}
+                }
+                let preview = lib.preview.lock().unwrap().clone();
+                match preview {
+                    Some(Err(e)) => {
+                        ui.colored_label(p.red, e);
+                    }
+                    Some(Ok((id, v))) => {
+                        let bytes = v["bytes"].as_u64().unwrap_or(0);
+                        let files = v["files"].as_array().map(|f| f.len()).unwrap_or(0);
+                        let broker = data
+                            .brokers
+                            .iter()
+                            .find(|b| b.id == lib.broker)
+                            .map(|b| b.name.clone())
+                            .unwrap_or_default();
+                        ui.label(format!(
+                            "{files} file(s), {} into {}",
+                            gib(bytes),
+                            v["dest"].as_str().unwrap_or("")
+                        ));
+                        ui.horizontal_wrapped(|ui| {
+                            kit::field(ui, &format!("Type {broker} to confirm"), |ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut lib.typed).desired_width(160.0),
+                                )
+                            });
+                            if ui
+                                .add_enabled(
+                                    !broker.is_empty() && lib.typed == broker,
+                                    egui::Button::new(icons::label(
+                                        icons::DOWNLOAD_SIMPLE,
+                                        "Download",
+                                    )),
+                                )
+                                .clicked()
+                            {
+                                let typed = lib.typed.clone();
+                                model.act(move |m| async move {
+                                    models::confirm(m.core(), &id, &typed, origin()).await?;
+                                    Ok(Some(Notice::Info(
+                                        "download started; progress shows on the broker".into(),
+                                    )))
+                                });
+                                *lib.preview.lock().unwrap() = None;
+                                lib.typed.clear();
+                            }
+                        });
+                    }
+                    None => {}
+                }
+            },
+        );
+    }
 }
