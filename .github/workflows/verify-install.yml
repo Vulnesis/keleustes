@@ -1,0 +1,115 @@
+name: Verify install
+
+# Installs a published release the way users do and checks the binary runs:
+# Homebrew and install.sh on macOS (Apple silicon and Intel), Scoop on
+# Windows, install.sh on Linux (self-hosted, in ubuntu:22.04, the oldest
+# supported glibc). Run it after a release once the tap and bucket have
+# followed it (they poll every 30 minutes):
+#   gh workflow run verify-install.yml -f version=v0.1.0-rc.6
+# With no version it expects the newest release, pre-releases included.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release to expect (e.g. v0.1.0-rc.6); empty: the newest'
+        required: false
+        type: string
+  pull_request:
+    paths: ['.github/workflows/verify-install.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  expect:
+    runs-on: [self-hosted, vulnesis-cf-small]
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          v="$INPUT_VERSION"
+          if [ -z "$v" ]; then
+            v=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=10" --jq '[.[] | select(.draft | not)] | first | .tag_name')
+          fi
+          [ -n "$v" ] || { echo "::error::no release found"; exit 1; }
+          echo "version=${v#v}" >> "$GITHUB_OUTPUT"
+          echo "Expecting ${v#v}"
+
+  macos:
+    needs: expect
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      WANT: ${{ needs.expect.outputs.version }}
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+    steps:
+      - name: Homebrew
+        run: |
+          set -euo pipefail
+          brew update --quiet
+          brew install vulnesis/tap/keleustes
+          brew test vulnesis/tap/keleustes
+          out=$(keleustes --version); echo "$out"
+          case "$out" in *"$WANT"*) ;; *) echo "::error::brew installed '$out', want $WANT"; exit 1 ;; esac
+          # No menu entry on macOS: the verb says so and exits 0.
+          keleustes install-desktop
+      - name: install.sh
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/kls"
+          curl -fsSL "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/install.sh" | sh -s -- --install-dir "$dir"
+          out=$("$dir/keleustes" --version); echo "$out"
+          case "$out" in *"$WANT"*) ;; *) echo "::error::install.sh installed '$out', want $WANT"; exit 1 ;; esac
+
+  windows:
+    needs: expect
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      WANT: ${{ needs.expect.outputs.version }}
+    steps:
+      - name: Scoop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Invoke-RestMethod -Uri https://get.scoop.sh -OutFile "$env:RUNNER_TEMP\scoop.ps1"
+          & "$env:RUNNER_TEMP\scoop.ps1" -RunAsAdmin
+          $shims = Join-Path $env:USERPROFILE 'scoop\shims'
+          $env:PATH = "$shims;$env:PATH"
+          scoop bucket add vulnesis https://github.com/Vulnesis/scoop-bucket
+          scoop install vulnesis/keleustes
+          $out = (& keleustes --version 2>&1 | Out-String).Trim()
+          Write-Output $out
+          if (-not $out.Contains($env:WANT)) { Write-Error "scoop installed '$out', want $env:WANT" }
+
+  linux:
+    needs: expect
+    runs-on: [self-hosted, vulnesis-cf]
+    container: ubuntu:22.04
+    timeout-minutes: 20
+    env:
+      WANT: ${{ needs.expect.outputs.version }}
+    steps:
+      - name: install.sh
+        shell: bash
+        run: |
+          set -euo pipefail
+          apt-get update -q
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+            ca-certificates curl openssl libgtk-3-0 libayatana-appindicator3-1
+          dir="$RUNNER_TEMP/kls"
+          curl -fsSL "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/install.sh" | sh -s -- --install-dir "$dir"
+          out=$("$dir/keleustes" --version); echo "$out"
+          case "$out" in *"$WANT"*) ;; *) echo "::error::install.sh installed '$out', want $WANT"; exit 1 ;; esac
