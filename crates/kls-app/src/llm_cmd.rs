@@ -24,7 +24,7 @@ async fn broker_id(core: &Core, s: &str) -> Result<String> {
         .nodes()
         .await?
         .into_iter()
-        .filter(|n| n.kind == "broker")
+        .filter(|n| n.kind == "broker" && n.revoked_at.is_none())
         .collect();
     if let Some(n) = brokers.iter().find(|n| n.id == s) {
         return Ok(n.id.clone());
@@ -143,7 +143,7 @@ pub async fn run(core: &Core, cmd: &LlmCmd) -> Result<i32> {
                 .nodes()
                 .await?
                 .into_iter()
-                .filter(|n| n.kind == "broker")
+                .filter(|n| n.kind == "broker" && n.revoked_at.is_none())
             {
                 let st = core.broker_status_of(&n.id).await?;
                 rows.push(json!({
