@@ -11,13 +11,18 @@ on:
         description: 'Version to release (e.g., v1.2.3)'
         required: true
         type: string
+      dry_run:
+        description: 'Build and smoke-test every asset, but publish nothing (no release, provenance or TEA)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 # Never run two releases for the same version at once.
 concurrency:
-  group: release-${{ inputs.version || github.ref }}
+  group: release-${{ inputs.version || github.ref }}${{ inputs.dry_run && '-dry-run' || '' }}
   cancel-in-progress: false
 
 env:
@@ -184,6 +189,8 @@ jobs:
 
   release:
     needs: [version, build]
+    # A dry run stops after the builds; provenance and publish-tea need this job.
+    if: ${{ !inputs.dry_run }}
     runs-on: ${{ fromJSON(vars.RELEASE_RUNS_ON || '["self-hosted","Linux","X64","vulnesis-cf"]') }}
     timeout-minutes: 20
     permissions:
