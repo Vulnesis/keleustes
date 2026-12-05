@@ -18,6 +18,7 @@ mod host_cmd;
 mod llm_cmd;
 mod menu_entry;
 mod tray;
+mod vault_cmd;
 
 #[derive(Parser)]
 #[command(name = "keleustes", version, about = "The desktop Software Factory")]
@@ -83,6 +84,11 @@ enum Cmd {
     Llm {
         #[command(subcommand)]
         cmd: llm_cmd::LlmCmd,
+    },
+    /// The vault master key's backend: status, keygen, migrate-backend.
+    Vault {
+        #[command(subcommand)]
+        cmd: vault_cmd::VaultCmd,
     },
     /// Add Keleustes to the Linux application menu (and keleustes:// links)
     /// for this user, with the entry running this binary by absolute path.
@@ -301,6 +307,7 @@ fn kind_of(cmd: &Cmd) -> (String, bool) {
         Cmd::Forge { .. } => (sub("forge"), false),
         Cmd::Host { .. } => (sub("host"), false),
         Cmd::Llm { .. } => (sub("llm"), false),
+        Cmd::Vault { .. } => (sub("vault"), false),
         Cmd::Contract { .. } => ("contract".into(), false),
         Cmd::InstallDesktop { .. } => ("install-desktop".into(), true),
         Cmd::AnalyzeUsage { .. } => ("analyze-usage".into(), false),
@@ -442,6 +449,7 @@ async fn run_verb(cmd: &Cmd, core: &Core, hub: &kls_node::Hub, ctx: &ax::Ctx) ->
         | Cmd::Forge { .. }
         | Cmd::Host { .. }
         | Cmd::Llm { .. }
+        | Cmd::Vault { .. }
         | Cmd::Open { .. }
         | Cmd::Contract { .. }
         | Cmd::InstallDesktop { .. } => Err(anyhow::anyhow!("handled in main")),
@@ -560,6 +568,7 @@ fn main() -> Result<()> {
             Cmd::Forge { cmd } => Some(rt.block_on(forge_cmd::run(&core, cmd))),
             Cmd::Host { cmd } => Some(rt.block_on(host_cmd::run(&core, cmd))),
             Cmd::Llm { cmd } => Some(rt.block_on(llm_cmd::run(&core, cmd))),
+            Cmd::Vault { cmd } => Some(rt.block_on(vault_cmd::run(&core, cmd))),
             _ => None,
         };
         let code = match foreign {

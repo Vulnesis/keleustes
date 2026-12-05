@@ -31,6 +31,8 @@ use rand::RngCore;
 use std::path::{Path, PathBuf};
 use zeroize::{Zeroize, Zeroizing};
 
+pub mod keywrap;
+
 /// Keyring service name.
 pub const KEYRING_SERVICE: &str = "keleustes";
 /// Settings key holding a sealed known value that proves the master key.
@@ -156,12 +158,63 @@ pub enum KeyBackend {
     },
     /// A `0600` key file only (tests, hosts without a keyring).
     File(PathBuf),
+    /// Sealed to an X25519 PEM private key ([`keywrap`]); the wrapped key
+    /// is in `wrapped`.
+    Pem { key_path: PathBuf, wrapped: PathBuf },
+    /// Sealed to this machine's TPM 2.0 through tpm2-tools; the blob is in
+    /// `dir`.
+    Tpm { dir: PathBuf },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeySource {
     Keyring,
     File,
+    Pem,
+    Tpm,
+}
+
+impl KeySource {
+    /// The backend's name as `KELEUSTES_VAULT_BACKEND` spells it.
+    pub fn name(self) -> &'static str {
+        match self {
+            KeySource::Keyring => "keyring",
+            KeySource::File => "file",
+            KeySource::Pem => "pem",
+            KeySource::Tpm => "tpm",
+        }
+    }
+}
+
+/// The master key of `backend` as hex, for `keleustes vault migrate-backend`
+/// only: it is zeroized on drop and never printed.
+pub fn export_key(backend: &KeyBackend) -> Result<Zeroizing<[u8; 32]>> {
+    let (k, _, _) = load_key(backend)?;
+    Ok(Zeroizing::new(*k.0))
+}
+
+/// Stores `key` in `backend`, which must not hold a key yet (for a
+/// migration; the old backend is left as it was).
+pub fn import_key(backend: &KeyBackend, key: &[u8; 32]) -> Result<()> {
+    let k = MasterKey(Zeroizing::new(*key));
+    match backend {
+        KeyBackend::File(p) => write_key_file(p, &k),
+        KeyBackend::Keyring { account, .. } => {
+            if keyring_get(account)?.is_some() {
+                bail!("the keyring already holds a vault key");
+            }
+            keyring_set(account, &k)
+        }
+        KeyBackend::Pem { key_path, wrapped } => {
+            keywrap::write_wrapped(wrapped, &keywrap::pem_wrap(key_path, key)?, false)
+        }
+        KeyBackend::Tpm { dir } => {
+            if keywrap::TpmFiles::in_dir(dir).exist() {
+                bail!("a TPM-sealed vault key already exists in {}", dir.display());
+            }
+            keywrap::tpm_seal(&keywrap::exec_tpm, dir, key)
+        }
+    }
 }
 
 fn keyring_get(account: &str) -> Result<Option<MasterKey>> {
@@ -230,6 +283,29 @@ fn file_key(path: &Path) -> Result<MasterKey> {
 fn load_key(backend: &KeyBackend) -> Result<(MasterKey, KeySource, Option<String>)> {
     match backend {
         KeyBackend::File(p) => Ok((file_key(p)?, KeySource::File, None)),
+        KeyBackend::Pem { key_path, wrapped } => {
+            let k = if wrapped.exists() {
+                let text = Zeroizing::new(
+                    std::fs::read_to_string(wrapped).context("read the wrapped vault key")?,
+                );
+                keywrap::pem_unwrap(key_path, &text)?
+            } else {
+                let k = MasterKey::generate();
+                keywrap::write_wrapped(wrapped, &keywrap::pem_wrap(key_path, &k.0)?, false)?;
+                k.0
+            };
+            Ok((MasterKey(k), KeySource::Pem, None))
+        }
+        KeyBackend::Tpm { dir } => {
+            let k = if keywrap::TpmFiles::in_dir(dir).exist() {
+                keywrap::tpm_unseal(&keywrap::exec_tpm, dir)?
+            } else {
+                let k = MasterKey::generate();
+                keywrap::tpm_seal(&keywrap::exec_tpm, dir, &k.0)?;
+                k.0
+            };
+            Ok((MasterKey(k), KeySource::Tpm, None))
+        }
         KeyBackend::Keyring {
             account,
             fallback_file,
@@ -1006,6 +1082,59 @@ mod tests {
             .await
             .unwrap();
         (v, dir)
+    }
+
+    /// file -> pem -> file again: every backend opens the same sealed
+    /// secrets, the key check refuses a different key, and an import never
+    /// replaces a key a backend already holds.
+    #[tokio::test]
+    async fn migrate_between_file_and_pem() {
+        let (v, d) = vault().await;
+        let m = v
+            .put(
+                "anthropic",
+                "ANTHROPIC_API_KEY",
+                "prod",
+                SecretString::new(KEY),
+            )
+            .await
+            .unwrap();
+        let store = v.store.clone();
+        let file = KeyBackend::File(d.path().join("vault.key"));
+        let pem_key = d.path().join("k.pem");
+        keywrap::pem_keygen(&pem_key).unwrap();
+        let pem = KeyBackend::Pem {
+            key_path: pem_key.clone(),
+            wrapped: d.path().join("vault.key.wrapped"),
+        };
+        import_key(&pem, &export_key(&file).unwrap()).unwrap();
+        assert!(import_key(&pem, &[0u8; 32]).is_err());
+        let wrapped = std::fs::read_to_string(d.path().join("vault.key.wrapped")).unwrap();
+        let raw = std::fs::read_to_string(d.path().join("vault.key")).unwrap();
+        assert!(
+            !wrapped.contains(raw.trim()),
+            "the wrapped file holds no plain key"
+        );
+
+        let vp = Vault::open(store.clone(), pem.clone()).await.unwrap();
+        assert_eq!(vp.key_source(), KeySource::Pem);
+        assert_eq!(vp.get(&m.id).await.unwrap().unwrap().expose(), KEY);
+
+        // Back to a fresh file.
+        let file2 = KeyBackend::File(d.path().join("vault2.key"));
+        import_key(&file2, &export_key(&pem).unwrap()).unwrap();
+        let vf = Vault::open(store.clone(), file2).await.unwrap();
+        assert_eq!(vf.get(&m.id).await.unwrap().unwrap().expose(), KEY);
+
+        // A pem backend with another key never opens this database.
+        let other = d.path().join("other.pem");
+        keywrap::pem_keygen(&other).unwrap();
+        let wrong = KeyBackend::Pem {
+            key_path: other,
+            wrapped: d.path().join("other.wrapped"),
+        };
+        let e = Vault::open(store, wrong).await.unwrap_err().to_string();
+        assert!(e.contains("does not match"), "{e}");
     }
 
     #[tokio::test]

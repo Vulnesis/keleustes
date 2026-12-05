@@ -22,7 +22,7 @@ pub use kls_store::vault::{
 };
 pub use kls_vault::{
     GrantSecret, KeyBackend, KeySource, SecretString, SecretVersion, Vault, VaultGrantData,
-    is_management_provider,
+    export_key, import_key, is_management_provider, keywrap,
 };
 
 pub mod connectors;
@@ -169,15 +169,59 @@ fn cached(core: &Core) -> Option<Arc<Vault>> {
         .map(|(_, v)| v.clone())
 }
 
-async fn default_backend(core: &Core) -> Result<KeyBackend> {
-    let file = core.data_dir().join(KEY_FILE);
-    if std::env::var(BACKEND_ENV).is_ok_and(|v| v == "file") {
-        return Ok(KeyBackend::File(file));
-    }
-    Ok(KeyBackend::Keyring {
-        account: core.server_id().await?,
-        fallback_file: file,
+/// The PEM backend's private key when `KELEUSTES_VAULT_PEM_KEY` names none.
+pub const PEM_KEY_FILE: &str = "vault-key.pem";
+/// The master key sealed to that PEM key.
+pub const PEM_WRAPPED_FILE: &str = "vault.key.wrapped";
+/// The TPM backend's sealed blob directory.
+pub const TPM_DIR: &str = "vault-tpm";
+/// Environment override naming the PEM backend's private key.
+pub const PEM_KEY_ENV: &str = "KELEUSTES_VAULT_PEM_KEY";
+
+/// The backend named `name` (`keyring`, `file`, `pem`, `tpm`) for this
+/// core's data directory.
+pub async fn backend_named(core: &Core, name: &str) -> Result<KeyBackend> {
+    let data = core.data_dir();
+    Ok(match name {
+        "file" => KeyBackend::File(data.join(KEY_FILE)),
+        "pem" => KeyBackend::Pem {
+            key_path: std::env::var_os(PEM_KEY_ENV)
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| data.join(PEM_KEY_FILE)),
+            wrapped: data.join(PEM_WRAPPED_FILE),
+        },
+        "tpm" => KeyBackend::Tpm {
+            dir: data.join(TPM_DIR),
+        },
+        "keyring" => KeyBackend::Keyring {
+            account: core.server_id().await?,
+            fallback_file: data.join(KEY_FILE),
+        },
+        other => anyhow::bail!("unknown vault backend {other:?} (keyring, file, pem or tpm)"),
     })
+}
+
+/// `KELEUSTES_VAULT_BACKEND`, else `keyring`. An unknown value is an error
+/// when the vault opens, never a silent fallback to another backend.
+pub fn backend_name() -> String {
+    std::env::var(BACKEND_ENV)
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "keyring".into())
+}
+
+/// Opens this database's vault with the backend `name`, uncached, so a
+/// migrated key is proven against the sealed key check before anyone
+/// switches to it.
+pub async fn check_backend(core: &Core, name: &str) -> Result<()> {
+    let backend = backend_named(core, name).await?;
+    Vault::open(core.store().clone(), backend).await?;
+    Ok(())
+}
+
+async fn default_backend(core: &Core) -> Result<KeyBackend> {
+    backend_named(core, &backend_name()).await
 }
 
 /// The vault for this core's data directory, opened once per process.

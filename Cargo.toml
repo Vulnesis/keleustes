@@ -52,6 +52,8 @@ if-addrs = "0.15"
 tempfile = "3"
 time = "0.3"
 pem = "3"
+x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
+hkdf = "0.12"
 jiff = "0.2"
 async-trait = "0.1"
 croner = { version = "4", default-features = false, features = ["jiff"] }
