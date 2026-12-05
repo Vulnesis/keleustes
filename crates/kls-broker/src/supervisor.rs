@@ -795,7 +795,7 @@ impl Supervisor {
             .unwrap();
         // vLLM compiles graphs and llama-server may download the model first:
         // allow a long warm-up, but a dead child ends it at once.
-        let deadline = Instant::now()
+        let mut deadline = Instant::now()
             + Duration::from_secs(if spec.profile.runtime.is_vllm() {
                 1800
             } else {
@@ -803,6 +803,13 @@ impl Supervisor {
             });
         let mut ready = false;
         let mut fails = 0;
+        // ollama answers before it holds the model: it is ready only once the
+        // tag is pulled, and the broker pulls a missing one itself.
+        let ollama_tag = match (&spec.profile.runtime, &spec.profile.model) {
+            (Runtime::Ollama, ModelSource::Named { id }) => Some(id.clone()),
+            _ => None,
+        };
+        let mut pull: Option<tokio::task::JoinHandle<Result<()>>> = None;
         loop {
             tokio::select! {
                 status = child.wait() => {
@@ -822,7 +829,39 @@ impl Supervisor {
                 }
                 _ = tokio::time::sleep(Duration::from_millis(if ready { 10_000 } else { 500 })) => {}
             }
-            let ok = probe_ready(&client, &upstream, &plan).await;
+            let mut ok = probe_ready(&client, &upstream, &plan).await;
+            if let (Some(tag), true, false) = (&ollama_tag, ok, ready)
+                && !ollama_has(&client, &upstream, tag).await
+            {
+                ok = false;
+                match pull.take() {
+                    None => {
+                        self.logs.info(&src, &format!("pulling {tag}"));
+                        server.set(|i| i.state = Some(State::Loading));
+                        let (c, u, t) = (client.clone(), upstream.clone(), tag.clone());
+                        pull = Some(tokio::spawn(async move { ollama_pull(&c, &u, &t).await }));
+                    }
+                    Some(h) if h.is_finished() => {
+                        let why = match h.await {
+                            Ok(Ok(())) => None,
+                            Ok(Err(e)) => Some(format!("{e:#}")),
+                            Err(e) => Some(e.to_string()),
+                        };
+                        if let Some(why) = why {
+                            self.logs
+                                .push(&src, "error", &format!("could not pull {tag}: {why}"));
+                            terminate(&mut child, pid, spec.profile.runtime).await;
+                            return Outcome::Failed {
+                                class: "model",
+                                ready_before: false,
+                            };
+                        }
+                    }
+                    Some(h) => pull = Some(h),
+                }
+                // A pull can outlast the warm-up: wait for it, not the clock.
+                deadline = Instant::now() + Duration::from_secs(1200);
+            }
             if !ready {
                 if ok {
                     ready = true;
@@ -1005,6 +1044,56 @@ async fn probe_ready(client: &reqwest::Client, root: &str, plan: &LaunchPlan) ->
         .unwrap_or(false)
 }
 
+/// ollama names an untagged model `name:latest`.
+fn ollama_name(tag: &str) -> String {
+    if tag.contains(':') {
+        tag.to_string()
+    } else {
+        format!("{tag}:latest")
+    }
+}
+
+/// Whether ollama at `root` holds `tag` (`/api/tags`).
+async fn ollama_has(client: &reqwest::Client, root: &str, tag: &str) -> bool {
+    let want = ollama_name(tag);
+    let Ok(r) = client
+        .get(format!("{root}/api/tags"))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+    else {
+        return false;
+    };
+    let Ok(v) = r.json::<serde_json::Value>().await else {
+        return false;
+    };
+    v["models"].as_array().is_some_and(|m| {
+        m.iter()
+            .any(|e| e["name"].as_str().or(e["model"].as_str()) == Some(want.as_str()))
+    })
+}
+
+/// Pulls `tag` into ollama at `root` (`/api/pull`, one blocking request).
+async fn ollama_pull(client: &reqwest::Client, root: &str, tag: &str) -> Result<()> {
+    let r = client
+        .post(format!("{root}/api/pull"))
+        .json(&serde_json::json!({ "model": tag, "stream": false }))
+        .send()
+        .await
+        .context("ollama pull")?;
+    let status = r.status();
+    let v: serde_json::Value = r.json().await.unwrap_or_default();
+    if !status.is_success() || v["status"].as_str() != Some("success") {
+        let why = v["error"].as_str().unwrap_or("no success status");
+        bail!(
+            "ollama answered {}: {}",
+            status.as_u16(),
+            why.chars().take(200).collect::<String>()
+        );
+    }
+    Ok(())
+}
+
 /// The served context length: vLLM's `/v1/models` `max_model_len`, or
 /// llama-server's `/props` `n_ctx`.
 async fn max_model_len(client: &reqwest::Client, root: &str, plan: &LaunchPlan) -> u64 {
@@ -1070,6 +1159,65 @@ pub async fn cleanup_container(p: &LaunchProfile) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fake ollama: `/api/tags` lists what `/api/pull` has pulled, and
+    /// `bad` is refused.
+    async fn fake_ollama() -> String {
+        use axum::{Json, Router, extract::State as St, routing};
+        let held = Arc::new(Mutex::new(Vec::<String>::new()));
+        let app = Router::new()
+            .route(
+                "/api/tags",
+                routing::get(|St(h): St<Arc<Mutex<Vec<String>>>>| async move {
+                    let m: Vec<_> = h
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|n| serde_json::json!({ "name": n }))
+                        .collect();
+                    Json(serde_json::json!({ "models": m }))
+                }),
+            )
+            .route(
+                "/api/pull",
+                routing::post(
+                    |St(h): St<Arc<Mutex<Vec<String>>>>, Json(b): Json<serde_json::Value>| async move {
+                        let tag = b["model"].as_str().unwrap_or("").to_string();
+                        if tag == "bad" || b["stream"] != false {
+                            return (
+                                axum::http::StatusCode::NOT_FOUND,
+                                Json(serde_json::json!({ "error": "pull model manifest: file does not exist" })),
+                            );
+                        }
+                        h.lock().unwrap().push(ollama_name(&tag));
+                        (
+                            axum::http::StatusCode::OK,
+                            Json(serde_json::json!({ "status": "success" })),
+                        )
+                    },
+                ),
+            )
+            .with_state(held);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await });
+        root
+    }
+
+    #[tokio::test]
+    async fn a_missing_ollama_model_is_pulled_before_it_counts() {
+        let root = fake_ollama().await;
+        let c = reqwest::Client::new();
+        assert!(!ollama_has(&c, &root, "gemma3:270m").await);
+        ollama_pull(&c, &root, "gemma3:270m").await.unwrap();
+        assert!(ollama_has(&c, &root, "gemma3:270m").await);
+        // An untagged name is ollama's `:latest`.
+        ollama_pull(&c, &root, "qwen3").await.unwrap();
+        assert!(ollama_has(&c, &root, "qwen3").await);
+        let e = ollama_pull(&c, &root, "bad").await.unwrap_err();
+        assert!(format!("{e:#}").contains("404"), "{e:#}");
+        assert!(!ollama_has(&c, "http://127.0.0.1:1", "x").await);
+    }
 
     #[test]
     fn scrub_drops_secrets_and_loader_variables() {
