@@ -209,6 +209,8 @@ pub fn check_native_files(files: &[NativeFileRef]) -> Option<String> {
 /// A native session that is (or may be) running: two writers would
 /// corrupt it.
 pub const LIVE_REFUSAL: &str = "the session is live in its harness: continuing or moving it now would make two writers; Follow it instead";
+pub const CWD_REFUSAL: &str =
+    "its directory is not one the host offers (start belai rc with --dir for it)";
 pub const UNCERTAIN_REFUSAL: &str = "the session may still be running (written in the last minute): confirm it has ended to continue";
 
 fn hex64(s: &str) -> bool {
@@ -312,7 +314,9 @@ pub fn refusal(
         ));
     }
     if !row.cwd_offered {
-        return why("its directory is not one the host offers");
+        // Not why(): the host's own refusal names its first reason, which
+        // for a live session is "still running", not the directory.
+        return Some(CWD_REFUSAL.into());
     }
     match action {
         AdoptAction::Follow => {
@@ -883,6 +887,15 @@ mod tests {
         let mut r = row("idle");
         r.cwd_offered = false;
         assert!(refusal(&r, Follow, false, &src, None).is_some());
+        // A live session in a directory the host does not offer names the
+        // directory, not the host's first refusal ("still running").
+        let mut r = row("live");
+        r.cwd_offered = false;
+        r.refusal = "the session is still running; follow it read-only instead".into();
+        assert_eq!(
+            refusal(&r, Follow, false, &src, None).as_deref(),
+            Some(CWD_REFUSAL)
+        );
     }
     #[test]
     fn native_file_lists_are_plain_names_with_sums() {
