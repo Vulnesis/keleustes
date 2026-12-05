@@ -241,8 +241,30 @@ fetch_optional() {
 }
 
 # resolve_latest_tag turns the /releases/latest redirect into a concrete tag,
-# with no token and no API rate limit. Prints nothing when it cannot resolve.
+# with no token and no API rate limit. GitHub's "latest" skips pre-releases,
+# so while every release is one (0.1.0-rc.N) /latest is a 404: then the
+# newest published release comes from the releases feed. Prints nothing when
+# it cannot resolve.
 resolve_latest_tag() {
+  tag=$(resolve_latest_redirect)
+  [ -n "$tag" ] || tag=$(resolve_newest_release)
+  printf '%s' "$tag"
+}
+
+resolve_newest_release() {
+  # The releases Atom feed lists pre-releases too, newest first, with no API
+  # rate limit (the REST API allows 60 unauthenticated calls an hour per IP).
+  feed="https://github.com/${GITHUB_REPO}/releases.atom"
+  body=""
+  if command -v curl >/dev/null 2>&1; then
+    body=$(curl -fsSL --retry 2 "$feed" 2>/dev/null || true)
+  elif command -v wget >/dev/null 2>&1; then
+    body=$(wget -qO- "$feed" 2>/dev/null || true)
+  fi
+  printf '%s' "$body" | grep -o 'releases/tag/v[^"<]*' | head -n1 | sed 's|^releases/tag/||'
+}
+
+resolve_latest_redirect() {
   url=""
   if command -v curl >/dev/null 2>&1; then
     url=$(curl -fsSLI -o /dev/null -w '%{url_effective}' --retry 2 \

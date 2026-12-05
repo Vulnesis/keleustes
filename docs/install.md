@@ -127,8 +127,8 @@ writing it.
 ## Homebrew (macOS, Linux)
 
 ```sh
-brew install vulnetix/tap/keleustes
-brew upgrade vulnetix/tap/keleustes
+brew install vulnesis/tap/keleustes
+brew upgrade vulnesis/tap/keleustes
 ```
 
 A formula, not a cask, as for belai and the CLI: it installs the release
@@ -140,7 +140,7 @@ so the formula cannot add it itself.
 ## Scoop (Windows)
 
 ```powershell
-scoop bucket add vulnetix https://github.com/Vulnesis/scoop-bucket
+scoop bucket add vulnesis https://github.com/Vulnesis/scoop-bucket
 scoop install keleustes
 scoop update keleustes
 ```
