@@ -143,7 +143,14 @@ pub async fn snapshot(core: &Core, id: &str) -> Result<Snapshot> {
         });
     let terminal = session.as_ref().is_some_and(|s| !s.is_open())
         || (session.is_none() && matches!(axes.delivery.as_str(), "refused" | "failed"));
-    let ask_live = axes.agent == "asking" && ask_id.is_some_and(|id| !answered.contains(&id));
+    // An ask is live once its structured record is stored: the node server
+    // writes the session row (agent "asking", pending_question_id) and then
+    // its extras (the ask with its options; a host that predates them gets a
+    // free-text ask there too), so between the two writes a wait for the ask
+    // returned one with no options to answer.
+    let ask_live = axes.agent == "asking"
+        && extras.pending_ask.is_some()
+        && ask_id.is_some_and(|id| !answered.contains(&id));
     let turn_done = axes.agent == "idle" && !unsettled_prompt && last_role != "user";
     let harness = extras.harness.clone().unwrap_or_default();
     let view = json!({
