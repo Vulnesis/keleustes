@@ -24,6 +24,7 @@ pub mod nonce;
 pub mod probe;
 pub mod proxy;
 pub mod relay;
+pub mod service;
 pub mod supervisor;
 pub mod usage;
 

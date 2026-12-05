@@ -1175,7 +1175,7 @@ impl HostScreen {
                             return;
                         }
                         let absent = st.state.is_empty() || st.state == "absent";
-                        let installable = matches!(id, "cli" | "sensor");
+                        let installable = matches!(id, "cli" | "sensor" | "broker");
                         if installable
                             && absent
                             && self.gated(
@@ -1193,7 +1193,12 @@ impl HostScreen {
                                 } else {
                                     st.install_method.clone()
                                 },
-                                version: st.latest.clone(),
+                                version: if id == "broker" && st.latest.is_empty() {
+                                    // The broker matches this server's release.
+                                    format!("v{}", env!("CARGO_PKG_VERSION"))
+                                } else {
+                                    st.latest.clone()
+                                },
                                 profile: String::new(),
                             });
                         }
@@ -3865,6 +3870,7 @@ fn product_name(id: &str) -> &'static str {
         "package_firewall" => "Package firewall",
         "ai_firewall" => "AI firewall",
         "sensor" => "Sensor",
+        "broker" => "Model broker",
         _ => "Product",
     }
 }
@@ -3875,6 +3881,7 @@ fn product_icon(id: &str) -> &'static str {
         "package_firewall" => icons::PACKAGE,
         "ai_firewall" => icons::SHIELD_CHECK,
         "sensor" => icons::RADAR,
+        "broker" => icons::CPU,
         _ => icons::CIRCLE,
     }
 }
@@ -3893,6 +3900,7 @@ fn console_url(id: &str) -> &'static str {
         "package_firewall" => "https://www.vulnes.is/resolve/package-firewall",
         "ai_firewall" => "https://www.vulnes.is/resolve/ai-firewall",
         "sensor" => "https://www.vulnes.is/resolve/sensor",
+        "broker" => "https://github.com/Vulnesis/keleustes/blob/main/docs/local-llm.md",
         _ => "https://www.vulnes.is/",
     }
 }

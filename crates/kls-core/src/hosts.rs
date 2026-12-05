@@ -196,7 +196,17 @@ pub fn is_host_kind(kind: &str) -> bool {
 }
 
 /// Products the Products tab knows.
-pub const PRODUCTS: [&str; 4] = ["cli", "package_firewall", "ai_firewall", "sensor"];
+pub const PRODUCTS: [&str; 5] = [
+    "cli",
+    "package_firewall",
+    "ai_firewall",
+    "sensor",
+    BROKER_PRODUCT,
+];
+/// The local model broker, installed on a belai host by `product_install`.
+pub const BROKER_PRODUCT: &str = "broker";
+/// The grant variable that carries a broker install's join token.
+pub const BROKER_TOKEN_ENV: &str = "KLS_BROKER_TOKEN";
 
 // ---- inventory (mirror of host.proto HostInventory) --------------------------------
 
@@ -1596,7 +1606,11 @@ async fn check_restart_version(core: &Core, node_id: &str, inv: &Inventory) -> R
 fn expected(row: &HostActionRow) -> Option<(String, &'static [&'static str])> {
     let product = row.params().get("product").cloned().unwrap_or_default();
     let states: &'static [&'static str] = match row.kind.as_str() {
-        "product_install" | "product_upgrade" if product == "sensor" => &["active"],
+        "product_install" | "product_upgrade"
+            if product == "sensor" || product == BROKER_PRODUCT =>
+        {
+            &["active"]
+        }
         "product_install" | "product_upgrade" | "product_configure" => {
             &["installed", "configured", "active"]
         }

@@ -317,3 +317,40 @@ async fn unauthenticated_calls_are_refused() {
     let e = anon.report(inventory()).await.unwrap_err();
     assert_eq!(e.code(), tonic::Code::Unauthenticated);
 }
+
+/// A broker install carries a fresh single-use broker token as its only
+/// grant secret; a preview and any other product carry none.
+#[tokio::test]
+async fn a_broker_install_carries_a_fresh_broker_join_token() {
+    let h = start().await;
+    let hub = Hub::new(h.core.clone(), h.pki.clone());
+    let row = |dry: bool, product: &str| HostActionRow {
+        id: "a1".into(),
+        node_id: "n1".into(),
+        kind: "product_install".into(),
+        params_json: format!(r#"{{"product":"{product}"}}"#),
+        dry_run: dry,
+        ..Default::default()
+    };
+    assert!(
+        broker_join_grant(&hub, &row(true, "broker"))
+            .await
+            .is_none()
+    );
+    assert!(broker_join_grant(&hub, &row(false, "cli")).await.is_none());
+    let g = broker_join_grant(&hub, &row(false, "broker"))
+        .await
+        .unwrap();
+    assert_eq!(g.secrets.len(), 1);
+    assert_eq!(g.secrets[0].env, hosts::BROKER_TOKEN_ENV);
+    assert!(g.secrets[0].value.starts_with("kls1."));
+    let frame = action_frame(&hub, &row(false, "broker")).await;
+    assert_eq!(frame.vault.unwrap().secrets[0].env, hosts::BROKER_TOKEN_ENV);
+    let tokens = h.core.store().list_join_tokens().await.unwrap();
+    assert_eq!(tokens.len(), 2, "one token per send");
+    assert!(
+        tokens
+            .iter()
+            .all(|t| t.kind == "broker" && t.label == "host-install:n1")
+    );
+}

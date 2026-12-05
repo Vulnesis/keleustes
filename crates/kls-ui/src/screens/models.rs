@@ -54,6 +54,8 @@ pub struct Screen {
     wizard: Wizard,
     minted: Arc<Mutex<Option<(String, i64)>>>,
     key_once: Arc<Mutex<Option<(String, String)>>>,
+    /// What "Install on this machine" reported (Ok text or an error).
+    local: Arc<Mutex<Option<Result<String, String>>>>,
 }
 
 impl Screen {
@@ -126,6 +128,7 @@ impl Screen {
             },
             minted: Arc::default(),
             key_once: Arc::default(),
+            local: Arc::default(),
         }
     }
 
@@ -169,7 +172,7 @@ impl Screen {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                self.minted_panel(ui, &data);
+                self.minted_panel(ui, model, &data);
                 self.key_panel(ui);
                 if self.wizard.open {
                     self.wizard_ui(ui, model, &data);
@@ -183,7 +186,7 @@ impl Screen {
             });
     }
 
-    fn minted_panel(&mut self, ui: &mut egui::Ui, data: &Data) {
+    fn minted_panel(&mut self, ui: &mut egui::Ui, model: &Model, data: &Data) {
         let Some((token, exp)) = self.minted.lock().unwrap().clone() else {
             return;
         };
@@ -196,8 +199,8 @@ impl Screen {
             true,
             |ui| done = kit::ghost_button(ui, "Done").clicked(),
             |ui| {
-                ui.label("On the GPU host, install kls-broker, then paste this token into `kls-broker join` and start `kls-broker run`.");
-                let cmd = format!("echo {token} | kls-broker join && kls-broker run");
+                ui.label("On the GPU host, install kls-broker (`install.sh --broker`, or Homebrew with keleustes), then paste this token into `kls-broker join` and install its service.");
+                let cmd = format!("echo {token} | kls-broker join && kls-broker service install");
                 ui.horizontal_wrapped(|ui| {
                     ui.add(
                         egui::Label::new(kit::mono(&cmd, 12.0, p.text))
@@ -208,6 +211,41 @@ impl Screen {
                         ui.ctx().copy_text(cmd.clone());
                     }
                 });
+                // "This machine": the kls-broker installed beside keleustes.
+                if let Some(exe) = kls_core::llm::local::find() {
+                    ui.horizontal_wrapped(|ui| {
+                        if kit::ghost_button(
+                            ui,
+                            &icons::label(icons::DOWNLOAD_SIMPLE, "Install on this machine"),
+                        )
+                        .on_hover_text(exe.display().to_string())
+                        .clicked()
+                        {
+                            let out = self.local.clone();
+                            let token = token.clone();
+                            *out.lock().unwrap() = Some(Ok("joining…".into()));
+                            model.act(move |_m| async move {
+                                let r = tokio::task::spawn_blocking(move || {
+                                    kls_core::llm::local::enroll(&exe, &token)
+                                })
+                                .await
+                                .map_err(|e| anyhow::anyhow!("{e}"))
+                                .and_then(|r| r);
+                                *out.lock().unwrap() = Some(r.map_err(|e| format!("{e:#}")));
+                                Ok(None)
+                            });
+                        }
+                        match self.local.lock().unwrap().as_ref() {
+                            Some(Ok(t)) => {
+                                ui.label(RichText::new(t).size(12.0).color(p.muted));
+                            }
+                            Some(Err(e)) => {
+                                ui.colored_label(ui.visuals().error_fg_color, e);
+                            }
+                            None => {}
+                        }
+                    });
+                }
                 ui.label(
                     RichText::new(format!("single use · expires {}", fmt::when(exp)))
                         .size(12.0)

@@ -94,6 +94,30 @@ enum Cmd {
     },
     /// Print the version.
     Version,
+    /// Version, join state and service state, as JSON with --json.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run the broker as this user's service (systemd user unit or launchd
+    /// agent).
+    Service {
+        #[command(subcommand)]
+        cmd: ServiceCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ServiceCmd {
+    /// Write and start the service (needs a joined broker).
+    Install {
+        #[arg(long, default_value = "127.0.0.1:18090")]
+        listen: String,
+    },
+    /// Stop the service and remove its definition.
+    Uninstall,
+    /// Print the service state.
+    Status,
 }
 
 fn load_profile(seed: Option<&str>, file: Option<&PathBuf>) -> Result<LaunchProfile> {
@@ -263,6 +287,56 @@ pub async fn main() -> Result<()> {
             }
         }
         Cmd::Version => println!("kls-broker {}", env!("CARGO_PKG_VERSION")),
+        Cmd::Status { json } => {
+            let joined = identity::Joined::load(&paths.identity()).ok();
+            let state = kls_broker::service::this_host(&kls_broker::service::Exec).state();
+            let v = serde_json::json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "joined": joined.is_some(),
+                "node_id": joined.as_ref().map(|j| j.node.node_id.clone()),
+                "server_name": joined.as_ref().map(|j| j.node.server_name.clone()),
+                "service": state,
+            });
+            if json {
+                println!("{v}");
+            } else {
+                println!("kls-broker {}", env!("CARGO_PKG_VERSION"));
+                match &joined {
+                    Some(j) => {
+                        println!("joined {} as broker {}", j.node.server_name, j.node.node_id)
+                    }
+                    None => println!("not joined"),
+                }
+                println!(
+                    "service: {}",
+                    serde_json::to_value(state)?.as_str().unwrap_or("")
+                );
+            }
+        }
+        Cmd::Service { cmd } => {
+            let m = kls_broker::service::this_host(&kls_broker::service::Exec);
+            match cmd {
+                ServiceCmd::Install { listen } => {
+                    identity::Joined::load(&paths.identity())?;
+                    std::fs::create_dir_all(&paths.root)?;
+                    let exe = std::env::current_exe()?.canonicalize()?;
+                    let data = paths.root.canonicalize()?;
+                    let f = m.install(&exe, &data, &listen)?;
+                    println!("installed {}", f.display());
+                    if std::env::consts::OS == "linux" {
+                        eprintln!("To keep it running after you log out: loginctl enable-linger");
+                    }
+                }
+                ServiceCmd::Uninstall => {
+                    m.uninstall()?;
+                    println!("removed");
+                }
+                ServiceCmd::Status => println!(
+                    "{}",
+                    serde_json::to_value(m.state())?.as_str().unwrap_or("")
+                ),
+            }
+        }
         Cmd::Presets => {
             let v: Vec<_> = kls_llm_presets::preset::PRESETS.iter().collect();
             println!("{}", serde_json::to_string_pretty(&v)?);
