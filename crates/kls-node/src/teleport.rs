@@ -255,7 +255,9 @@ impl Teleport for Svc {
             .as_ref()
             .map(|x| x.needs.clone())
             .unwrap_or_default();
-        // C4.7: a third-party harness session never travels, whoever asks.
+        let native = first.header.as_ref().and_then(|x| x.native.clone());
+        // C4.7: a running third-party harness session never travels, whoever
+        // asks; a native session moves only as the owner's native adoption.
         let session_id = if first.teleport_id.is_empty() {
             h.session_id.clone()
         } else {
@@ -271,7 +273,22 @@ impl Teleport for Svc {
         } else {
             core.store().session(&session_id).await.map_err(internal)?
         };
-        if let Some(s) = session.as_ref().filter(|s| s.kind == "harness") {
+        let native_teleport =
+            native.is_some() || kls_core::native::native_teleport_key(&session_id).is_some();
+        if native_teleport {
+            let (key, format) = native
+                .as_ref()
+                .map(|n| (n.key.as_str(), n.format.as_str()))
+                .unwrap_or_default();
+            core.teleport_native_check(&node, &first.teleport_id, key, format)
+                .await
+                .map_err(status)?;
+            if let Some(n) = native.as_ref().filter(|n| !n.schema_version.is_empty()) {
+                core.teleport_native_schema(&first.teleport_id, &n.schema_version)
+                    .await
+                    .map_err(internal)?;
+            }
+        } else if let Some(s) = session.as_ref().filter(|s| s.kind == "harness") {
             let e = core
                 .teleport_refuse_harness(&s.id, &node, &h.to_node, &format!("node:{node}"))
                 .await;
@@ -342,6 +359,16 @@ impl Teleport for Svc {
             .await
             .map_err(status)?;
         tracing::info!(teleport = %t.id, size = t.size, to = %t.to_node, "teleport bundle stored");
+        if native_teleport {
+            // The target imports the harness's own files, then resumes.
+            if let Err(e) = core.native_teleport_ready(&t).await {
+                tracing::warn!(teleport = %t.id, "native teleport dispatch: {e:#}");
+            }
+            return Ok(Response::new(pb::TeleportReceipt {
+                teleport_id: t.id,
+                size: t.size,
+            }));
+        }
         let agent = session.map(|s| s.agent).unwrap_or_default();
         let needs = clean_needs(&header_needs, &agent);
         record_needs(&core, &t, &needs).await;
@@ -373,6 +400,19 @@ impl Teleport for Svc {
             .await
             .map_err(|_| Status::not_found("the bundle is gone"))?;
         let needs = resolve_needs(&core, &stored_needs(&core, &t.id).await).await;
+        let native = core
+            .teleport_native(&t.id)
+            .await
+            .map_err(internal)?
+            .map(|m| pb::NativeBundleMeta {
+                harness: m.harness,
+                format: m.format,
+                native_id: m.native_id,
+                src_cwd: m.src_cwd,
+                dst_cwd: m.dst_cwd,
+                schema_version: m.schema_version,
+                key: m.key,
+            });
         let first = t.status == "ready";
         let (tx, rx) = mpsc::channel(4);
         tokio::spawn(async move {
@@ -386,8 +426,8 @@ impl Teleport for Svc {
                 // The profile and crews the session ran under, as the
                 // library holds them (#17).
                 needs: needs.iter().cloned().map(ref_pb).collect(),
-                // A native harness bundle (P3.0): set by the native adoption work.
-                native: None,
+                // A native session: what the target imports, and where.
+                native,
             });
             let mut left = t.size.max(0) as u64;
             let mut buf = vec![0u8; CHUNK];

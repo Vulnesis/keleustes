@@ -144,6 +144,14 @@ pub struct DispatchSpec {
     /// prompt. Sent only to hosts that advertise the feature.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub title: String,
+    /// Native adoption, kind "session" with `harness` set: "resume",
+    /// "follow" or "teleport_in", and the host's `NativeSession.key` (for
+    /// "teleport_in" the source's key; `options["teleport_id"]` then names
+    /// the teleport). See [`crate::native`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub native_adopt: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub native_key: String,
 }
 
 /// A worker with no stored profile (the protocol's `AdhocWorker`, #55).

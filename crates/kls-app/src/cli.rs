@@ -149,6 +149,40 @@ pub enum SessionsCmd {
     },
     /// The harnesses a node advertises.
     Harnesses { node: String },
+    /// Past native sessions of third-party harnesses a node reports
+    /// (metadata only), most recently modified first.
+    Native {
+        node: String,
+        /// Only this harness (registry id).
+        #[arg(long, default_value = "")]
+        harness: String,
+        /// Only directories containing this text.
+        #[arg(long, default_value = "")]
+        cwd: String,
+        /// Only sessions modified in the last N days (0: any age).
+        #[arg(long, default_value_t = 0)]
+        days: u32,
+        #[arg(long, default_value_t = 100)]
+        limit: i64,
+    },
+    /// Adopt a native session: continue it on its node (resume), mirror a
+    /// live one read-only (follow) or move it to another node (teleport).
+    Adopt {
+        node: String,
+        /// The native session's key (sessions native).
+        key: String,
+        #[arg(long, value_parser = ["resume", "follow", "teleport"])]
+        action: String,
+        /// teleport: the target node id or name.
+        #[arg(long)]
+        to: Option<String>,
+        /// teleport: one of the target's trusted directories.
+        #[arg(long)]
+        cwd: Option<String>,
+        /// The session reads "uncertain" and you know it has ended (audited).
+        #[arg(long)]
+        confirm_uncertain: bool,
+    },
     /// Print a session's transcript.
     Transcript {
         session: String,
@@ -248,6 +282,8 @@ impl SessionsCmd {
             SessionsCmd::Wait { .. } => "sessions.wait",
             SessionsCmd::Library { .. } => "sessions.library",
             SessionsCmd::Harnesses { .. } => "sessions.harnesses",
+            SessionsCmd::Native { .. } => "sessions.native",
+            SessionsCmd::Adopt { .. } => "sessions.adopt",
             SessionsCmd::Transcript { .. } => "sessions.transcript",
             SessionsCmd::Prompt { .. } => "sessions.prompt",
             SessionsCmd::Teleport { .. } => "sessions.teleport",
@@ -272,6 +308,7 @@ impl SessionsCmd {
             SessionsCmd::List { .. }
             | SessionsCmd::Wait { .. }
             | SessionsCmd::Harnesses { .. }
+            | SessionsCmd::Native { .. }
             | SessionsCmd::Transcript { .. }
             | SessionsCmd::Show { .. }
             | SessionsCmd::A2aAcks { .. }
@@ -1028,6 +1065,95 @@ pub async fn run(core: &Core, hub: &kls_node::Hub, cmd: &SessionsCmd, ctx: &Ctx)
                                  "state": h.state, "modes": h.modes }));
             }
             Ok(Done::data(json!({ "harnesses": out })))
+        }
+        SessionsCmd::Native {
+            node,
+            harness,
+            cwd,
+            days,
+            limit,
+        } => {
+            let id = node_id(core, node).await?;
+            let since = if *days == 0 {
+                0
+            } else {
+                kls_store::now_ms() - i64::from(*days) * 86_400_000
+            };
+            let rows = core
+                .native_sessions(&kls_store::native::NativeQuery {
+                    node_id: id.clone(),
+                    harness: harness.clone(),
+                    cwd: cwd.clone(),
+                    since,
+                    limit: (*limit).clamp(1, 5000),
+                })
+                .await?;
+            let mut out = Vec::new();
+            for r in rows {
+                ctx.out(format!(
+                    "{}\t{}\t{}\t{}\t{}\t{}",
+                    r.key, r.harness, r.live, r.turns, r.cwd, r.title
+                ));
+                out.push(
+                    json!({ "key": r.key, "harness": r.harness, "nativeId": r.native_id,
+                    "format": r.format, "cwd": r.cwd, "title": r.title, "modifiedAt": r.modified_at,
+                    "size": r.size, "turns": r.turns, "live": r.live, "resumable": r.resumable,
+                    "teleportable": r.teleportable, "cwdOffered": r.cwd_offered,
+                    "refusal": r.refusal }),
+                );
+            }
+            Ok(Done::data(json!({ "nodeId": id, "sessions": out })))
+        }
+        SessionsCmd::Adopt {
+            node,
+            key,
+            action,
+            to,
+            cwd,
+            confirm_uncertain,
+        } => {
+            let id = node_id(core, node).await?;
+            let target_node = match to {
+                Some(t) => node_id(core, t).await?,
+                None => String::new(),
+            };
+            if action == "teleport" && (target_node.is_empty() || cwd.is_none()) {
+                return Err(fail(
+                    Code::UsageError,
+                    "a teleport needs --to <node> and --cwd <one of its trusted directories>",
+                ));
+            }
+            let req = kls_core::native::AdoptRequest {
+                node_id: id.clone(),
+                key: key.clone(),
+                action: action.clone(),
+                target_node,
+                target_cwd: cwd.clone().unwrap_or_default(),
+                actor: "owner:cli".into(),
+                confirm_uncertain: *confirm_uncertain,
+            };
+            let got = match core.adopt_native(&req).await {
+                Ok(g) => g,
+                Err(e) if e.downcast_ref::<kls_core::control::Blocked>().is_some() => {
+                    return Err(e);
+                }
+                Err(e) => return Err(fail(Code::RefusedPolicy, e.to_string())),
+            };
+            let handle = if got.dispatch_id.is_empty() {
+                &got.teleport_id
+            } else {
+                &got.dispatch_id
+            };
+            ctx.out(handle);
+            let mut d = Done::data(json!({ "adoptionId": got.adoption_id,
+                "dispatchId": got.dispatch_id, "teleportId": got.teleport_id }));
+            if !got.dispatch_id.is_empty() {
+                d.next = vec![format!(
+                    "keleustes sessions wait {} --for started",
+                    got.dispatch_id
+                )];
+            }
+            Ok(d)
         }
         SessionsCmd::Requests { state } => {
             let mut out = Vec::new();

@@ -461,6 +461,7 @@ fn host_info(h: &pb::HostAdvert) -> HostInfo {
             harness_sessions: caps.harness_sessions,
             dispatch_features: caps.dispatch_features.clone(),
             a2a_announce: caps.a2a_announce,
+            native_sessions: caps.native_sessions,
             inventory: h
                 .inventory
                 .iter()
@@ -818,14 +819,7 @@ async fn apply(hub: &Hub, node_id: &str, body: Option<node_frame::Body>) -> Resu
             crate::attention::file(hub, node_id, a).await;
         }
         Some(node_frame::Body::Native(n)) => {
-            // Native session lists (harnesses.md G3) are not stored yet.
-            tracing::debug!(
-                node = node_id,
-                full = n.full,
-                upsert = n.upsert.len(),
-                removed = n.removed.len(),
-                "native sessions frame ignored"
-            );
+            hub.core.native_apply(node_id, crate::native::of(n)).await?;
         }
         Some(node_frame::Body::Status(s)) => {
             hub.core()

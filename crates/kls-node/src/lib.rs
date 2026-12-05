@@ -11,6 +11,7 @@ pub mod host;
 pub mod jobs;
 pub mod library;
 pub mod lost;
+pub mod native;
 pub mod pki;
 pub mod schedules;
 pub mod screen;

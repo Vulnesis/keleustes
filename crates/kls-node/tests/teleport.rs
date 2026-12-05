@@ -399,6 +399,19 @@ async fn node_started_teleport() {
     spoof.from_node = to.id.clone();
     let e = upload(&from, parts("", spoof, &body, 4)).await.unwrap_err();
     assert_eq!(e.code(), tonic::Code::PermissionDenied);
+    // A native harness session moves only when the owner asks for it
+    // (native adoption): a node cannot start one itself.
+    let mut native = header.clone();
+    native.native = Some(pb::NativeBundleMeta {
+        harness: "claude-code".into(),
+        key: "a".repeat(64),
+        ..Default::default()
+    });
+    let e = upload(&from, parts("", native, &body, 4))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), tonic::Code::InvalidArgument);
+    assert!(e.message().contains("asked for from Keleustes"));
 
     let r = upload(&from, parts("", header, &body, 4)).await.unwrap();
     assert!(!r.teleport_id.is_empty());
