@@ -124,6 +124,17 @@ entry with a bare Exec or its Exec path no longer exists; `--force`
 replaces it anyway. Set `KELEUSTES_NO_MENU_ENTRY=1` to stop the window from
 writing it.
 
+## Local model broker
+
+`kls-broker` runs model servers on a GPU machine for Keleustes (see
+[local-llm.md](local-llm.md)). Releases carry it for Linux and macOS:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Vulnesis/keleustes/main/install.sh | sh -s -- --broker --install-dir ~/.local/bin
+```
+
+The Homebrew formula and the Nix package install it beside `keleustes`.
+
 ## Homebrew (macOS, Linux)
 
 ```sh
