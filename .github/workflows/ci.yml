@@ -12,6 +12,8 @@ permissions:
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   CARGO_TERM_COLOR: always
+  # Incremental state is large and never reused across CI runs.
+  CARGO_INCREMENTAL: "0"
   # ubuntu-22.04's protobuf-compiler (3.12) rejects proto3 `optional`.
   PROTOC_VERSION: "29.3"
 
@@ -87,6 +89,20 @@ jobs:
           bash -n install.sh
           sh -n install.sh
           shellcheck install.sh
+
+      # The cache keeps dependencies only: the workspace's own artifacts
+      # and test binaries are rebuilt every run, and saving them filled the
+      # runner's disk.
+      - name: Trim the cache
+        if: always()
+        run: |
+          set -u
+          for p in $(cargo metadata --no-deps --format-version 1 | grep -o '"name":"kls-[a-z0-9-]*"' | cut -d\" -f4 | sort -u) keleustes; do
+            u=${p//-/_}
+            rm -rf target/debug/.fingerprint/$p-* target/debug/build/$p-* target/debug/deps/$u-* target/debug/deps/lib$u-* target/debug/$p target/debug/$p.d
+          done
+          rm -rf target/debug/incremental target/debug/examples
+          du -sh target 2>/dev/null || true
 
   # macOS and Windows: the workspace builds (tray, keyring and notification
   # backends differ per platform).
