@@ -22,6 +22,7 @@ mod menu_entry;
 mod readiness_cmd;
 mod route_cmd;
 mod satellite;
+mod startup;
 mod tray;
 mod vault_cmd;
 
@@ -673,13 +674,23 @@ fn main() -> Result<()> {
         std::process::exit(code);
     }
 
-    // Fail before any window opens when the node port is taken (most often
-    // another Keleustes on this data directory or port).
+    // The node port must be free before anything starts (most often it is
+    // held by another Keleustes). Headless fails with who holds it; with a
+    // window, a small window explains and offers the fixes (startup.rs).
     let listen = rt.block_on(core.listen_addr())?;
-    if let Err(e) = std::net::TcpListener::bind(&listen) {
-        anyhow::bail!(
-            "cannot listen for nodes on {listen}: {e} (another Keleustes running? change it with: keleustes config node.listen_addr HOST:PORT)"
-        );
+    if let Err(e) = startup::probe(&listen) {
+        if cli.headless {
+            anyhow::bail!(startup::headless_message(&listen, &e));
+        }
+        match startup::resolve_in_window(&rt, &core, &listen, &e)? {
+            startup::Outcome::Start => {
+                let now = rt.block_on(core.listen_addr())?;
+                if let Err(e) = startup::probe(&now) {
+                    anyhow::bail!(startup::headless_message(&now, &e));
+                }
+            }
+            startup::Outcome::Quit => return Ok(()),
+        }
     }
     // Pick up what `keleustes` commands beside this process write.
     {
