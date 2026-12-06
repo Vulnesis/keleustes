@@ -1,6 +1,7 @@
-//! One file proposed as a pull request (belai-counterparts row 54: an
-//! accepted AGENTS.md draft): a new branch from the default branch, one
-//! commit that adds or replaces the file, and a pull request back. Every
+//! Files proposed as a pull request (belai-counterparts row 54: an
+//! accepted AGENTS.md draft; a recommended git hook): a new branch from
+//! the default branch, commits that add or replace the files
+//! (one per file, one in all on GitLab), and a pull request back. Every
 //! write goes through `Client::request`, so the kill switch, the write cap
 //! and the forge audit apply to each call; [`accept_init_draft`] also
 //! records the person's decision on the draft (`kls_core::belai::initdraft`).
@@ -23,6 +24,8 @@ pub struct Proposal {
     pub title: String,
     pub body: String,
     pub message: String,
+    /// More files committed on the same branch (path, content).
+    pub extra: Vec<(String, String)>,
 }
 
 fn s<'a>(v: &'a Value, k: &str) -> &'a str {
@@ -48,8 +51,13 @@ pub async fn propose_file(c: &Client, key: &str, p: &Proposal, caller: &str) -> 
     if !valid_branch(&p.branch) {
         bail!("not a proposal branch: {}", p.branch);
     }
-    if p.path.is_empty() || p.path.starts_with('/') || p.path.contains("..") {
-        bail!("not a repository path: {}", p.path);
+    let files: Vec<(&str, &str)> = std::iter::once((p.path.as_str(), p.content.as_str()))
+        .chain(p.extra.iter().map(|(a, b)| (a.as_str(), b.as_str())))
+        .collect();
+    for (path, _) in &files {
+        if path.is_empty() || path.starts_with('/') || path.contains("..") {
+            bail!("not a repository path: {path}");
+        }
     }
     let api = c.api();
     let (repo, _) = api.repo(c, key, caller).await?;
@@ -58,6 +66,21 @@ pub async fn propose_file(c: &Client, key: &str, p: &Proposal, caller: &str) -> 
         b => b.to_string(),
     };
     let r = c.forge_name(key).to_string();
+    // The sha of a file on `at`, when it exists (GitHub and Gitea).
+    let sha_at = |path: &str, at: &str| {
+        let url = format!(
+            "/repos/{r}/contents/{}?ref={}",
+            encode_path(path),
+            encode_component(at)
+        );
+        async move {
+            c.get_json(&url, caller)
+                .await
+                .ok()
+                .map(|v| s(&v, "sha").to_string())
+                .filter(|x| !x.is_empty())
+        }
+    };
     match api.dialect() {
         Dialect::GitHub => {
             let head = c
@@ -70,19 +93,6 @@ pub async fn propose_file(c: &Client, key: &str, p: &Proposal, caller: &str) -> 
                 .as_str()
                 .ok_or_else(|| anyhow!("the default branch has no commit"))?
                 .to_string();
-            let existing = c
-                .get_json(
-                    &format!(
-                        "/repos/{r}/contents/{}?ref={}",
-                        encode_path(&p.path),
-                        encode_component(&base)
-                    ),
-                    caller,
-                )
-                .await
-                .ok()
-                .map(|v| s(&v, "sha").to_string())
-                .filter(|x| !x.is_empty());
             c.request(
                 "POST",
                 &format!("/repos/{r}/git/refs"),
@@ -90,76 +100,80 @@ pub async fn propose_file(c: &Client, key: &str, p: &Proposal, caller: &str) -> 
                 caller,
             )
             .await?;
-            let mut body =
-                json!({ "message": p.message, "content": b64(&p.content), "branch": p.branch });
-            if let Some(x) = existing {
-                body["sha"] = json!(x);
+            for (path, content) in &files {
+                let mut body =
+                    json!({ "message": p.message, "content": b64(content), "branch": p.branch });
+                if let Some(x) = sha_at(path, &p.branch).await {
+                    body["sha"] = json!(x);
+                }
+                c.request(
+                    "PUT",
+                    &format!("/repos/{r}/contents/{}", encode_path(path)),
+                    Some(&body),
+                    caller,
+                )
+                .await?;
             }
-            c.request(
-                "PUT",
-                &format!("/repos/{r}/contents/{}", encode_path(&p.path)),
-                Some(&body),
-                caller,
-            )
-            .await?;
         }
         Dialect::GitLab => {
             let project = super::gitlab::project(c, key);
-            let exists = c
-                .get_json(
-                    &format!(
-                        "{project}/repository/files/{}?ref={}",
-                        encode_component(&p.path),
-                        encode_component(&base)
-                    ),
-                    caller,
-                )
-                .await
-                .is_ok();
+            let mut actions = Vec::new();
+            for (path, content) in &files {
+                let exists = c
+                    .get_json(
+                        &format!(
+                            "{project}/repository/files/{}?ref={}",
+                            encode_component(path),
+                            encode_component(&base)
+                        ),
+                        caller,
+                    )
+                    .await
+                    .is_ok();
+                actions.push(json!({ "action": if exists { "update" } else { "create" },
+                                     "file_path": path, "content": content }));
+            }
             c.request(
                 "POST",
                 &format!("{project}/repository/commits"),
                 Some(&json!({
                     "branch": p.branch, "start_branch": base, "commit_message": p.message,
-                    "actions": [{ "action": if exists { "update" } else { "create" },
-                                  "file_path": p.path, "content": p.content }],
+                    "actions": actions,
                 })),
                 caller,
             )
             .await?;
         }
         Dialect::Gitea => {
-            let existing = c
-                .get_json(
-                    &format!(
-                        "/repos/{r}/contents/{}?ref={}",
-                        encode_path(&p.path),
-                        encode_component(&base)
-                    ),
+            for (i, (path, content)) in files.iter().enumerate() {
+                // The first write creates the branch from the default branch.
+                let at = if i == 0 {
+                    base.as_str()
+                } else {
+                    p.branch.as_str()
+                };
+                let mut body = json!({ "message": p.message, "content": b64(content) });
+                if i == 0 {
+                    body["branch"] = json!(base);
+                    body["new_branch"] = json!(p.branch);
+                } else {
+                    body["branch"] = json!(p.branch);
+                }
+                let method = match sha_at(path, at).await {
+                    Some(x) => {
+                        body["sha"] = json!(x);
+                        "PUT"
+                    }
+                    None => "POST",
+                };
+                c.request(
+                    method,
+                    &format!("/repos/{r}/contents/{}", encode_path(path)),
+                    Some(&body),
                     caller,
                 )
-                .await
-                .ok()
-                .map(|v| s(&v, "sha").to_string())
-                .filter(|x| !x.is_empty());
-            let mut body = json!({
-                "message": p.message, "content": b64(&p.content),
-                "branch": base, "new_branch": p.branch,
-            });
-            let method = match existing {
-                Some(x) => {
-                    body["sha"] = json!(x);
-                    "PUT"
-                }
-                None => "POST",
-            };
-            c.request(
-                method,
-                &format!("/repos/{r}/contents/{}", encode_path(&p.path)),
-                Some(&body),
-                caller,
-            )
-            .await?;
+                .await?;
+            }
         }
     }
     let pr = api
@@ -234,6 +248,7 @@ pub async fn accept_init_draft(
                 d.node_name, d.id
             ),
             message: format!("Add {} (drafted on {}, reviewed by {by})", d.path, d.node_name),
+            ..Default::default()
         },
         by,
     )
@@ -295,11 +310,55 @@ mod tests {
             title: "Add AGENTS.md".into(),
             body: "b".into(),
             message: "m".into(),
+            ..Default::default()
         };
         let pr = propose_file(&c, "acme/app", &p, "user").await.unwrap();
         assert_eq!(pr["number"], 7);
         assert_eq!(gh.count("POST", "/repos/acme/app/git/refs"), 1);
         assert_eq!(gh.count("PUT", "/repos/acme/app/contents/AGENTS.md"), 1);
+
+        // Several files: one branch, one commit per file, one pull request.
+        gh.on(
+            "PUT",
+            "/repos/acme/app/contents/lefthook.yml",
+            201,
+            json!({}),
+        );
+        gh.on(
+            "PUT",
+            "/repos/acme/app/contents/.keleustes/hooks/pre-commit-sca.sh",
+            201,
+            json!({}),
+        );
+        gh.clear_calls();
+        let multi = Proposal {
+            path: "lefthook.yml".into(),
+            content: "pre-commit: {}\n".into(),
+            extra: vec![(
+                ".keleustes/hooks/pre-commit-sca.sh".into(),
+                "#!/bin/sh\n".into(),
+            )],
+            branch: "keleustes/hook-pre-commit-sca".into(),
+            title: "t".into(),
+            body: "b".into(),
+            message: "m".into(),
+        };
+        propose_file(&c, "acme/app", &multi, "user").await.unwrap();
+        assert_eq!(gh.count("POST", "/repos/acme/app/git/refs"), 1);
+        assert_eq!(gh.count("PUT", "/repos/acme/app/contents/lefthook.yml"), 1);
+        assert_eq!(
+            gh.count(
+                "PUT",
+                "/repos/acme/app/contents/.keleustes/hooks/pre-commit-sca.sh"
+            ),
+            1
+        );
+        assert_eq!(gh.count("POST", "/repos/acme/app/pulls"), 1);
+        let bad = Proposal {
+            extra: vec![("../escape".into(), String::new())],
+            ..multi.clone()
+        };
+        assert!(propose_file(&c, "acme/app", &bad, "user").await.is_err());
         // Under the kill switch nothing is written.
         core.set_factory_stopped(true, "drill").await.unwrap();
         gh.clear_calls();

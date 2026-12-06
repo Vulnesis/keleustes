@@ -3233,6 +3233,7 @@ dependencies = [
  "kls-node",
  "kls-proto",
  "kls-readiness",
+ "kls-recommend",
  "kls-scan",
  "kls-store",
  "kls-ui",
@@ -3468,6 +3469,21 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "kls-recommend"
+version = "0.1.0-rc.13"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "kls-readiness",
+ "kls-scan",
+ "serde",
+ "serde_json",
+ "serde_norway",
+ "tempfile",
+ "tracing",
 ]
 
 [[package]]

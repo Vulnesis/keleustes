@@ -50,27 +50,15 @@ pub fn read(root: &Path, hooks_dir: Option<&Path>, hooks_path: &str) -> pb::Read
     // Manager configs.
     if let Some(f) = LEFTHOOK_FILES.iter().find(|f| root.join(f).is_file()) {
         managers.insert("lefthook".into());
-        if let Some(v) = load(&root.join(f)) {
-            for (event, cfg) in mapping(&v) {
-                if !EVENTS.contains(&event.as_str()) {
-                    continue;
-                }
-                let mut tokens = Vec::new();
-                for key in ["commands", "scripts", "jobs"] {
-                    for (_, c) in mapping(&cfg[key]) {
-                        if let Some(run) = c["run"].as_str() {
-                            tokens.extend(crate::ci::commands(run));
-                        }
-                    }
-                }
-                if let Value::Sequence(jobs) = &cfg["jobs"] {
-                    for j in jobs {
-                        if let Some(run) = j["run"].as_str() {
-                            tokens.extend(crate::ci::commands(run));
-                        }
-                    }
-                }
-                push(&mut h, &event, "lefthook", tokens);
+        // The shared config, then the untracked local override (where the
+        // install_hook fix adds its commands).
+        for p in [
+            root.join(f),
+            root.join("lefthook-local.yml"),
+            root.join("lefthook-local.yaml"),
+        ] {
+            if let Some(v) = load(&p) {
+                lefthook(&mut h, &v);
             }
         }
     }
@@ -93,6 +81,7 @@ pub fn read(root: &Path, hooks_dir: Option<&Path>, hooks_path: &str) -> pb::Read
                         let mut tokens = vec![id.to_string()];
                         if let Some(entry) = x["entry"].as_str() {
                             tokens.extend(crate::ci::commands(entry));
+                            tokens.extend(marks(entry));
                         }
                         for s in stages {
                             let e = pre_commit_stage(&s);
@@ -114,7 +103,7 @@ pub fn read(root: &Path, hooks_dir: Option<&Path>, hooks_path: &str) -> pb::Read
         managers.insert("husky".into());
         for e in EVENTS {
             if let Some(t) = super::read_small(&husky.join(e), MAX_SCRIPT) {
-                push(&mut h, e, "husky", script_tokens(&t));
+                push(&mut h, e, "husky", all_tokens(&t));
             }
         }
     }
@@ -125,7 +114,12 @@ pub fn read(root: &Path, hooks_dir: Option<&Path>, hooks_path: &str) -> pb::Read
         managers.insert("simple-git-hooks".into());
         for (e, cmd) in m {
             if let (true, Some(cmd)) = (EVENTS.contains(&e.as_str()), cmd.as_str()) {
-                push(&mut h, e, "simple-git-hooks", crate::ci::commands(cmd));
+                push(
+                    &mut h,
+                    e,
+                    "simple-git-hooks",
+                    [crate::ci::commands(cmd), marks(cmd)].concat(),
+                );
             }
         }
     }
@@ -150,13 +144,97 @@ pub fn read(root: &Path, hooks_dir: Option<&Path>, hooks_path: &str) -> pb::Read
                     continue;
                 }
             }
-            push(&mut h, e, source, script_tokens(&text));
+            let mut tokens = all_tokens(&text);
+            // A Keleustes dispatcher runs everything in <event>.d.
+            if text.contains(crate::hookfix::DISPATCHER_MARK) {
+                tokens.extend(dispatched(&dir.join(format!("{e}.d"))));
+            }
+            push(&mut h, e, source, tokens);
         }
     }
     h.managers = managers.into_iter().collect();
     h.hooks
         .sort_by(|a, b| a.event.cmp(&b.event).then(a.source.cmp(&b.source)));
     h
+}
+
+/// Reads one lefthook config's events.
+fn lefthook(h: &mut pb::ReadinessGitHooks, v: &Value) {
+    for (event, cfg) in mapping(v) {
+        if !EVENTS.contains(&event.as_str()) {
+            continue;
+        }
+        let mut runs: Vec<String> = Vec::new();
+        for key in ["commands", "scripts", "jobs"] {
+            for (_, c) in mapping(&cfg[key]) {
+                if let Some(run) = c["run"].as_str() {
+                    runs.push(run.into());
+                }
+            }
+        }
+        if let Value::Sequence(jobs) = &cfg["jobs"] {
+            for j in jobs {
+                if let Some(run) = j["run"].as_str() {
+                    runs.push(run.into());
+                }
+            }
+        }
+        let tokens = runs
+            .iter()
+            .flat_map(|r| [crate::ci::commands(r), marks(r)].concat())
+            .collect();
+        push(h, &event, "lefthook", tokens);
+    }
+}
+
+/// The programs and Keleustes hook names in every executable of a
+/// dispatcher's directory.
+fn dispatched(dir: &Path) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    let mut tokens = Vec::new();
+    for p in entries.into_iter().take(32) {
+        if !executable(&p) {
+            continue;
+        }
+        tokens.extend(marks(&p.file_name().unwrap_or_default().to_string_lossy()));
+        if let Some(t) = super::read_small(&p, MAX_SCRIPT) {
+            tokens.extend(all_tokens(&t));
+        }
+    }
+    tokens
+}
+
+/// A script's programs and the Keleustes hooks it names.
+fn all_tokens(text: &str) -> Vec<String> {
+    [script_tokens(text), marks(text)].concat()
+}
+
+/// Keleustes hook names (`keleustes-<rule>`) mentioned in `text`: a
+/// generated script's file name or header, or a manager command that runs
+/// one. The recommender reads these to tell its own hooks are installed.
+pub fn marks(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(i) = rest.find("keleustes-") {
+        let after = &rest[i + "keleustes-".len()..];
+        let name: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-')
+            .collect();
+        let name = name.trim_end_matches('-');
+        if !name.is_empty() {
+            let m = format!("keleustes-{name}");
+            if !out.contains(&m) {
+                out.push(m);
+            }
+        }
+        rest = after;
+    }
+    out
 }
 
 /// Which manager wrote a hook script, if any.

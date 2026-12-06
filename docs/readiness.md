@@ -93,6 +93,11 @@ named markers are kept:
 | `history.signatures` | Recent commits carry bad signatures, or your latest commit is unsigned. |
 | `slsa.level` | A project you can push to is below the SLSA build level set in **Settings → Readiness** (L2 by default), has an unprotected default branch, or has few signed commits. One action per project, however many clones you have. |
 
+Recommendations are rules too: `recommend.*` actions suggest git hooks
+(dependency, IaC, secrets and static analysis checks, and the test suite)
+chosen from each repository's context and the tools installed. See
+[Recommendations](recommendations.md).
+
 ## Actions
 
 An action is opened once. Later scans refresh it silently, so you are
@@ -121,6 +126,7 @@ keleustes readiness done ID             # check, then close (exits non-zero if s
 keleustes readiness dismiss ID [--undo]
 keleustes readiness repos [--machine KEY]
 keleustes readiness hosts
+keleustes hook emit EVENT [--repo DIR]  # what generated git hooks call (recommendations.md)
 ```
 
 ## Settings

@@ -36,6 +36,57 @@ pub async fn apply(r: &Remedy) -> Result<String> {
     kls_scan::fix::apply(&r.fix, &r.args).await
 }
 
+/// Fixes Keleustes main runs itself, whatever machine the action is on:
+/// they act on the forge, not on a clone.
+pub const MAIN_FIXES: &[&str] = &["propose_pr"];
+
+/// One file of a `propose_pr` fix.
+#[derive(Clone, Debug, Default, Serialize, serde::Deserialize)]
+pub struct ProposedFile {
+    pub path: String,
+    pub content: String,
+}
+
+/// Opens a pull request that adds or replaces files on a forge remote.
+/// Arguments: `forge`, `remote` ("host/owner/repo"), `branch`
+/// (`keleustes/...`), `title`, `body`, `message`, `files`.
+pub async fn propose_pr(core: &Core, args: &serde_json::Value, who: &str) -> Result<String> {
+    let s = |k: &str| args[k].as_str().unwrap_or("").to_string();
+    let files: Vec<ProposedFile> = serde_json::from_value(args["files"].clone())
+        .map_err(|e| anyhow!("propose_pr files: {e}"))?;
+    let Some((first, rest)) = files.split_first() else {
+        bail!("propose_pr needs at least one file");
+    };
+    let remote = s("remote");
+    let mut parts = remote.splitn(3, '/');
+    let (Some(host), Some(owner), Some(repo)) = (parts.next(), parts.next(), parts.next()) else {
+        bail!("propose_pr remote {remote:?} is not host/owner/repo");
+    };
+    let conn = crate::lookups::connection(core, &s("forge"), host).await?;
+    let c = kls_forge::service(core).client_conn(&conn).await?;
+    let key = c.conn().repo_key(&format!("{owner}/{repo}"));
+    let p = kls_forge::forge::propose::Proposal {
+        path: first.path.clone(),
+        content: first.content.clone(),
+        extra: rest
+            .iter()
+            .map(|f| (f.path.clone(), f.content.clone()))
+            .collect(),
+        branch: s("branch"),
+        title: s("title"),
+        body: s("body"),
+        message: s("message"),
+    };
+    let pr = kls_forge::forge::propose::propose_file(&c, &key, &p, &format!("user:{who}")).await?;
+    Ok(format!(
+        "opened {}",
+        pr["html_url"]
+            .as_str()
+            .or(pr["web_url"].as_str())
+            .unwrap_or("the pull request")
+    ))
+}
+
 async fn audit(
     core: &Core,
     who: &str,
@@ -74,10 +125,35 @@ pub async fn run_fix(core: &Core, id: &str, index: usize, who: &str) -> Result<F
     let r = remedies
         .get(index)
         .ok_or_else(|| anyhow!("action {id} has no remedy {index}"))?;
-    if r.kind != "fix" || !kls_scan::fix::FIXES.contains(&r.fix.as_str()) {
+    let main_fix = MAIN_FIXES.contains(&r.fix.as_str());
+    if r.kind != "fix" || !(main_fix || kls_scan::fix::FIXES.contains(&r.fix.as_str())) {
         bail!("remedy {index} is not something Keleustes runs; run the command yourself");
     }
     kls_core::control::check(core, "readiness_fix", id, who).await?;
+
+    if main_fix {
+        let result = propose_pr(core, &r.args, who).await;
+        audit(
+            core,
+            who,
+            &a,
+            r,
+            if result.is_ok() { "ok" } else { "failed" },
+            result.as_ref().err().map(|e| format!("{e:#}")),
+        )
+        .await;
+        let output = result?;
+        // The gap stays until the pull request merges; the next scan sees
+        // it open and says so on the action.
+        return Ok(Fixed {
+            output,
+            machine_key: a.machine_key.clone(),
+            checked: Checked::Blocked {
+                action: a.clone(),
+                problems: vec!["waiting for the pull request to merge".into()],
+            },
+        });
+    }
 
     if a.machine_key == machine_key().await {
         let result = apply(r).await;

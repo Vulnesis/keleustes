@@ -135,6 +135,12 @@ pub fn plan(
         } else {
             !repos.contains(&old.repo_path)
         };
+        // A rule family this process does not run (an extra set not
+        // registered here) cannot have resolved it.
+        if !gone && !crate::rules::evaluated(&old.rule_id) {
+            p.counts.open += 1;
+            continue;
+        }
         if !gone && unknown.contains(&old.fingerprint) {
             p.counts.open += 1;
             continue;
@@ -160,6 +166,11 @@ mod tests {
     use super::*;
     use crate::model::{Scope, Severity};
     use serde_json::json;
+
+    /// The rules these tests name, as an extra set this process runs.
+    fn t_rules() {
+        crate::rules::register("t", Box::new(|_, _, _| Vec::new()));
+    }
 
     fn found(rule: &str, repo: &str) -> Outcome {
         Outcome::Found(Finding {
@@ -189,13 +200,18 @@ mod tests {
 
     #[test]
     fn lifecycle() {
+        t_rules();
         let mut db: Vec<ReadinessAction> = Vec::new();
         let r = repos(&["~/a", "~/b"]);
 
         // New.
         let p = plan(
             "m",
-            &[found("x", "~/a"), found("x", "~/a"), found("y", "~/b")],
+            &[
+                found("t.x", "~/a"),
+                found("t.x", "~/a"),
+                found("t.y", "~/b"),
+            ],
             &db,
             &r,
             1,
@@ -204,7 +220,7 @@ mod tests {
         store(&mut db, &p);
 
         // Still there: silent.
-        let p = plan("m", &[found("x", "~/a"), found("y", "~/b")], &db, &r, 2);
+        let p = plan("m", &[found("t.x", "~/a"), found("t.y", "~/b")], &db, &r, 2);
         assert_eq!(
             (
                 p.counts.new,
@@ -220,29 +236,29 @@ mod tests {
         // x unknown, y gone from findings: y resolved, x untouched.
         let p = plan(
             "m",
-            &[Outcome::Unknown(Scope::repo("x", "~/a", "s"))],
+            &[Outcome::Unknown(Scope::repo("t.x", "~/a", "s"))],
             &db,
             &r,
             3,
         );
         assert_eq!((p.counts.resolved, p.counts.open), (1, 1));
         store(&mut db, &p);
-        let y = db.iter().find(|a| a.rule_id == "y").unwrap();
+        let y = db.iter().find(|a| a.rule_id == "t.y").unwrap();
         assert_eq!((y.state.as_str(), y.done_by.as_str()), ("done", "scan"));
 
         // y comes back: reopened.
-        let p = plan("m", &[found("x", "~/a"), found("y", "~/b")], &db, &r, 4);
+        let p = plan("m", &[found("t.x", "~/a"), found("t.y", "~/b")], &db, &r, 4);
         assert_eq!((p.counts.new, p.counts.reopened), (0, 1));
         store(&mut db, &p);
-        let y = db.iter().find(|a| a.rule_id == "y").unwrap();
+        let y = db.iter().find(|a| a.rule_id == "t.y").unwrap();
         assert_eq!((y.state.as_str(), y.reopened, y.done_at), ("open", 1, 0));
 
         // ~/b removed from the machine: gone, even if unknown.
         let p = plan(
             "m",
             &[
-                found("x", "~/a"),
-                Outcome::Unknown(Scope::repo("y", "~/b", "s")),
+                found("t.x", "~/a"),
+                Outcome::Unknown(Scope::repo("t.y", "~/b", "s")),
             ],
             &db,
             &repos(&["~/a"]),
@@ -250,23 +266,35 @@ mod tests {
         );
         assert_eq!(p.counts.gone, 1);
         store(&mut db, &p);
-        let y = db.iter().find(|a| a.rule_id == "y").unwrap();
+        let y = db.iter().find(|a| a.rule_id == "t.y").unwrap();
         assert_eq!(y.done_by, "gone");
     }
 
     #[test]
     fn dismissed_stays_dismissed() {
+        t_rules();
         let mut db = Vec::new();
         let r = repos(&["~/a"]);
-        let p = plan("m", &[found("x", "~/a")], &db, &r, 1);
+        let p = plan("m", &[found("t.x", "~/a")], &db, &r, 1);
         store(&mut db, &p);
         db[0].state = "dismissed".into();
-        let p = plan("m", &[found("x", "~/a")], &db, &r, 2);
+        let p = plan("m", &[found("t.x", "~/a")], &db, &r, 2);
         assert_eq!((p.counts.new, p.counts.reopened, p.counts.open), (0, 0, 0));
         store(&mut db, &p);
         assert_eq!(db[0].state, "dismissed");
         // Gap closes: a dismissed action is left alone.
         let p = plan("m", &[], &db, &r, 3);
+        assert!(p.update.is_empty());
+    }
+
+    #[test]
+    fn a_family_this_process_does_not_run_stays_open() {
+        let mut db = Vec::new();
+        let r = repos(&["~/a"]);
+        let p = plan("m", &[found("elsewhere.x", "~/a")], &db, &r, 1);
+        store(&mut db, &p);
+        let p = plan("m", &[], &db, &r, 2);
+        assert_eq!((p.counts.resolved, p.counts.open), (0, 1));
         assert!(p.update.is_empty());
     }
 }
