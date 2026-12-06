@@ -23,6 +23,7 @@ up.
 |---|---|---|
 | Workflow worker and crew steps | The engine asks the router where to run each step. | The step dispatches to the chosen host. If the step names no model, it uses the router's. |
 | `keleustes route submit` | The CLI submits the prompt, labels, repo and so on. | The router dispatches it: a session, worker, crew, or a harness session. |
+| New session dialog, Node **Auto (best host)** | The console submits the prompt, directory, clone repo, agent, crew, mode and model (source `console`). | The dialog follows the dispatch into the new session. If nothing can take it, the dialog says why, the work waits in Routing, and it starts when a host frees up. With no host online, **Queue it for the first free host** picks Auto. |
 | A host asking for work on "any" node | The fleet `Request` RPC from belai. | The eligible host with the best score takes it. Policy and approval are unchanged. |
 | Jobs | The job hub's host picker. | The host with the fewest open jobs is preferred, then the router's score orders them. |
 
