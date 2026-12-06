@@ -671,6 +671,14 @@ fn check_node(c: &mut Ctx, n: &Node, p: &str, mode: Mode) {
         "crew" => {
             enum_check(c, n, p, "dispatch", &DISPATCH_KINDS, "what to start");
             enum_check(c, n, p, "mode", &MODES, "the mode");
+            enum_check(
+                c,
+                n,
+                p,
+                "tier",
+                &kls_core::library_fs::models::TIERS,
+                "the model tier",
+            );
             enum_check(c, n, p, "await", &AWAIT, "what the step waits for");
             range_check(c, n, p, "maxAttempts", 1, 10, "attempts");
             range_check(

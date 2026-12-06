@@ -3122,6 +3122,14 @@ fn node_ui(ui: &mut egui::Ui, ed: &mut Editor, id: &str) {
             let (models, nodes) = pickers();
             let models: Vec<&str> = models.iter().map(String::as_str).collect();
             suggest(ui, cfg, "model", "Model (empty: inherit)", &models, &salt);
+            combo(
+                ui,
+                cfg,
+                "tier",
+                "Model tier (models.yaml)",
+                &["", "smart", "fast", "decide"],
+                &salt,
+            );
             if cfg.get("dispatch").and_then(Value::as_str) == Some("crew") {
                 member_models_ui(ui, cfg, &models, &salt);
             }
