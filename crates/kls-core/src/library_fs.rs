@@ -31,6 +31,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Setting: `false` turns the library files off (the database alone).
@@ -61,6 +62,64 @@ pub async fn root(core: &Core) -> PathBuf {
     }
 }
 
+// ---- kinds other crates add ---------------------------------------------------
+
+/// A kind of file another crate keeps in the library (the engine's
+/// workflows): one file per item at `<dir>/<name>.<ext>`.
+#[async_trait::async_trait]
+pub trait FileKind: Send + Sync {
+    /// The index kind (`workflow`).
+    fn kind(&self) -> &'static str;
+    /// The folder (`workflows`).
+    fn dir(&self) -> &'static str;
+    /// The file extension without the dot (`yaml`).
+    fn ext(&self) -> &'static str;
+    /// Every item as `(id, name, file text)`.
+    async fn held(&self, core: &Core) -> Result<Vec<(String, String, String)>>;
+    /// Saves a file edited on disk; returns the item id.
+    async fn apply(
+        &self,
+        core: &Core,
+        name: &str,
+        text: &str,
+        known_id: Option<&str>,
+    ) -> Result<String>;
+    /// Deletes the item whose file was deleted.
+    async fn remove(&self, core: &Core, id: &str) -> Result<bool>;
+    /// Whether an event means the files may be behind.
+    fn touches(&self, event_kind: &str) -> bool;
+}
+
+type Fixed = Arc<dyn Fn() -> Vec<(String, String)> + Send + Sync>;
+
+static EXTRAS: std::sync::RwLock<Vec<Arc<dyn FileKind>>> = std::sync::RwLock::new(Vec::new());
+static FIXED: std::sync::RwLock<Option<Fixed>> = std::sync::RwLock::new(None);
+
+/// Adds a kind (once per kind; a second registration replaces the first).
+pub fn register(k: Arc<dyn FileKind>) {
+    let mut v = EXTRAS.write().unwrap_or_else(|e| e.into_inner());
+    v.retain(|x| x.kind() != k.kind());
+    v.push(k);
+}
+
+/// Read-only files written under `builtin/` on every pass (the builtin
+/// agents and crews): `(path under builtin/, text)`. Copying one into the
+/// library makes it yours.
+pub fn register_builtins(f: Fixed) {
+    *FIXED.write().unwrap_or_else(|e| e.into_inner()) = Some(f);
+}
+
+fn extras() -> Vec<Arc<dyn FileKind>> {
+    EXTRAS.read().map(|v| v.clone()).unwrap_or_default()
+}
+
+fn extra(kind: &str) -> Option<Arc<dyn FileKind>> {
+    extras().into_iter().find(|x| x.kind() == kind)
+}
+
+/// The builtin folder.
+pub const BUILTIN_DIR: &str = "builtin";
+
 // ---- paths ------------------------------------------------------------------
 
 fn stem(name: &str) -> String {
@@ -78,7 +137,10 @@ pub fn path_for(kind: &str, name: &str) -> String {
         AGENT_KIND => format!("{AGENT_DIR}/{s}.md"),
         CREW_KIND => format!("{CREW_DIR}/{s}.yaml"),
         "skill" => format!("{SKILL_DIR}/{s}/{SKILL_FILE}"),
-        k => format!("{k}/{s}.md"),
+        k => match extra(k) {
+            Some(x) => format!("{}/{s}.{}", x.dir(), x.ext()),
+            None => format!("{k}/{s}.md"),
+        },
     }
 }
 
@@ -91,6 +153,11 @@ pub fn kind_of_path(path: &str) -> Option<(String, String)> {
         [SKILL_DIR, d, f] if *f == SKILL_FILE => Some(("skill".into(), unstem(d))),
         [k, f] if LIBRARY_KINDS.contains(k) && *k != "skill" => {
             Some(((*k).into(), unstem(f.strip_suffix(".md")?)))
+        }
+        [d, f] => {
+            let x = extras().into_iter().find(|x| x.dir() == *d)?;
+            let n = f.strip_suffix(x.ext())?.strip_suffix('.')?;
+            Some((x.kind().into(), unstem(n)))
         }
         _ => None,
     }
@@ -343,6 +410,16 @@ async fn held(core: &Core) -> Result<Vec<Held>> {
             id: it.id,
         });
     }
+    for x in extras() {
+        for (id, name, text) in x.held(core).await? {
+            out.push(Held {
+                kind: x.kind().into(),
+                path: path_for(x.kind(), &name),
+                text,
+                id,
+            });
+        }
+    }
     Ok(out)
 }
 
@@ -394,6 +471,10 @@ async fn apply(
             let c = parse_crew(text, &path_name, &base)?;
             Ok(vault::save_crew(core, &c).await?.id)
         }
+        k if extra(k).is_some() => {
+            let x = extra(k).expect("checked");
+            x.apply(core, &path_name, text, known_id).await
+        }
         k => {
             let (name, desc, body) = parse_item(k, &path_name, text);
             let id = match known_id {
@@ -409,6 +490,7 @@ async fn apply(
 
 async fn remove_item(core: &Core, kind: &str, id: &str) -> Result<bool> {
     match kind {
+        k if extra(k).is_some() => extra(k).expect("checked").remove(core, id).await,
         AGENT_KIND => vault::delete_agent(core, id).await,
         CREW_KIND => vault::delete_crew(core, id).await,
         _ => vault::delete_library(core, id).await,
@@ -441,6 +523,26 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<String>, depth: usize) {
             if kind_of_path(&rel).is_some() {
                 out.push(rel);
             }
+        }
+    }
+}
+
+/// Every file under `dir`, relative to `root`.
+fn all_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            all_files(root, &p, out);
+        } else if let Ok(rel) = p.strip_prefix(root) {
+            out.push(
+                rel.components()
+                    .map(|c| c.as_os_str().to_string_lossy().to_string())
+                    .collect::<Vec<_>>()
+                    .join("/"),
+            );
         }
     }
 }
@@ -527,6 +629,8 @@ pub struct Report {
     pub deleted: Vec<String>,
     /// Files removed because their item was deleted.
     pub removed: Vec<String>,
+    /// Builtin copies written or removed under `builtin/`.
+    pub builtins: usize,
     pub committed: bool,
 }
 
@@ -535,7 +639,8 @@ impl Report {
         !(self.written.is_empty()
             && self.read.is_empty()
             && self.deleted.is_empty()
-            && self.removed.is_empty())
+            && self.removed.is_empty()
+            && self.builtins == 0)
     }
 
     fn message(&self) -> String {
@@ -549,6 +654,9 @@ impl Report {
         add("deleted on disk:", &self.deleted);
         add("saved:", &self.written);
         add("removed:", &self.removed);
+        if self.builtins > 0 {
+            parts.push(format!("builtin copies: {}", self.builtins));
+        }
         let s = parts.join("; ");
         if s.chars().count() > 200 {
             format!("{}...", s.chars().take(200).collect::<String>())
@@ -652,8 +760,17 @@ async fn pass(core: &Core, db: bool) -> Result<Report> {
             .cloned()
             .collect();
         for e in gone {
-            if !e.item_id.is_empty() && remove_item(core, &e.kind, &e.item_id).await? {
-                rep.deleted.push(e.path.clone());
+            if !e.item_id.is_empty() {
+                match remove_item(core, &e.kind, &e.item_id).await {
+                    Ok(true) => rep.deleted.push(e.path.clone()),
+                    Ok(false) => {}
+                    // Not deletable now (a workflow with active runs): the
+                    // file is written again from the item below.
+                    Err(err) => {
+                        refuse(core, &mut rep, &e.path, &err).await?;
+                        continue;
+                    }
+                }
             }
             s.delete_library_fs(&e.path).await?;
             index.remove(&e.path);
@@ -661,7 +778,8 @@ async fn pass(core: &Core, db: bool) -> Result<Report> {
     }
 
     // 2. Database to disk.
-    if !(db || first || !rep.read.is_empty() || !rep.deleted.is_empty()) {
+    if !(db || first || !rep.read.is_empty() || !rep.deleted.is_empty() || !rep.refused.is_empty())
+    {
         return Ok(rep);
     }
     let items = held(core).await?;
@@ -724,6 +842,26 @@ async fn pass(core: &Core, db: bool) -> Result<Report> {
         remove_file(&root, &e.path);
         s.delete_library_fs(&e.path).await?;
         rep.removed.push(e.path);
+    }
+    // builtin/: read-only copies of the builtin agents and crews.
+    let fixed = FIXED.read().ok().and_then(|f| f.clone());
+    if let Some(f) = fixed {
+        let want: BTreeMap<String, String> = f()
+            .into_iter()
+            .map(|(p, t)| (format!("{BUILTIN_DIR}/{p}"), t))
+            .collect();
+        for (p, t) in &want {
+            if std::fs::read_to_string(root.join(p)).ok().as_deref() != Some(t.as_str()) {
+                write_file(&root, p, t)?;
+                rep.builtins += 1;
+            }
+        }
+        let mut have = Vec::new();
+        all_files(&root, &root.join(BUILTIN_DIR), &mut have);
+        for p in have.into_iter().filter(|p| !want.contains_key(p)) {
+            remove_file(&root, &p);
+            rep.builtins += 1;
+        }
     }
     // models.yaml from the settings, unless an edit there was refused.
     let doc = core.settings_doc().await?;
@@ -821,7 +959,7 @@ fn touches_library(kind: &str) -> bool {
             | vault::kinds::CREW_SAVED
             | vault::kinds::CREW_DELETED
             | crate::audit::kinds::SETTINGS_SAVED
-    )
+    ) || extras().iter().any(|x| x.touches(kind))
 }
 
 /// How often the folder is read for edits.

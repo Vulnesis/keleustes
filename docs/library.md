@@ -26,6 +26,8 @@ app, and every 3 seconds.
 | Skill | `skills/<name>/SKILL.md` |
 | Any other kind (`prompt`, `command`, `process`, `hook`, `mcp`, `repo`, `budget`, `provider`, `rewrite`) | `<kind>/<name>.md` |
 | Model tiers | `models.yaml` (see [Model tiers](#model-tiers-modelsyaml)) |
+| Workflow | `workflows/<slug>.yaml` |
+| Builtin agents and crews (read-only) | `builtin/agents/<name>.md`, `builtin/crews/<name>.yaml` |
 
 A `:` in a name is written as `+` in the file name, so `belai:security` is
 `agents/belai+security.md`. The name inside the file is the one that counts.
@@ -77,6 +79,46 @@ A skill is its `SKILL.md` exactly as written; the folder name is the skill's
 name. Other items have a small front matter (`kind`, `name`,
 `description`) and then the body as the app stores it (JSON for `hook`,
 `mcp`, `repo`, `budget`, `provider` and `rewrite`).
+
+## Workflows
+
+`workflows/<slug>.yaml` holds a workflow's published version:
+
+```yaml
+name: Fix an issue
+description: A crew fixes a labelled issue.
+enabled: true
+graph:
+  nodes:
+  - id: n1
+    type: trigger
+    title: Label sf:fix
+    config:
+      kind: label
+      label: sf:fix
+  edges: []
+```
+
+- Saving the file publishes a new version (note "edited on disk"),
+  through the same checks as Publish in the editor. A graph they refuse
+  is left on disk and nothing is published.
+- The draft in the app is replaced by the published edit.
+- `enabled: false` turns the workflow off.
+- A new file creates and publishes a workflow; deleting the file
+  archives it (refused while it has active runs, and the file comes
+  back).
+- Drafts stay in the app until they are published.
+- A default the factory seeded (Settings, Defaults) gets a file once a
+  person has changed it; the others follow the catalogue.
+
+Runs keep the version they started on.
+
+## Builtin agents and crews
+
+`builtin/` holds read-only copies of the agents and crews Keleustes ships,
+written again on every pass (an edit there is undone). To change one, copy
+it into `agents/` or `crews/`. A saved agent with a builtin's name is used
+in its place; a saved crew with a builtin's name sets that crew's members.
 
 ## Model tiers: models.yaml
 
