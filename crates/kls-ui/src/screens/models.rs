@@ -19,6 +19,10 @@ use kls_llm_presets::{LaunchProfile, Runtime};
 use kls_store::llm::{BrokerLogLine, LlmProvider};
 use std::sync::{Arc, Mutex};
 
+#[path = "models_flow.rs"]
+mod flow;
+pub use flow::{Step, set_step, step};
+
 pub const READY: bool = true;
 
 #[derive(Clone)]
@@ -81,6 +85,7 @@ pub struct Screen {
     /// What "Install on this machine" reported (Ok text or an error).
     local: Arc<Mutex<Option<Result<String, String>>>>,
     library: Library,
+    flow: flow::Flow,
 }
 
 impl Screen {
@@ -158,6 +163,7 @@ impl Screen {
             key_once: Arc::default(),
             local: Arc::default(),
             library: Library::default(),
+            flow: flow::Flow::default(),
         }
     }
 
@@ -167,12 +173,15 @@ impl Screen {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, model: &Model) {
-        let mut add_provider = false;
-        let mut add_broker = false;
-        kit::page_header(ui, icons::CPU, "Local models", |ui| {
-            add_provider = primary_button(ui, &icons::label(icons::PLUS, "Add provider")).clicked();
-            add_broker = kit::ghost_button(ui, &icons::label(icons::KEY, "Add broker")).clicked();
-        });
+        let data = match self.data.get() {
+            Some(Ok(d)) => Some(d),
+            Some(Err(e)) => {
+                ui.colored_label(ui.visuals().error_fg_color, e);
+                return;
+            }
+            None => None,
+        };
+        let (add_provider, add_broker) = self.flow_header(ui, data.as_deref());
         if add_provider {
             self.wizard.open = true;
         }
@@ -187,33 +196,22 @@ impl Screen {
                 Ok(None)
             });
         }
-        let data = match self.data.get() {
-            Some(Ok(d)) => d,
-            Some(Err(e)) => {
-                ui.colored_label(ui.visuals().error_fg_color, e);
-                return;
-            }
-            None => {
-                ui.spinner();
-                return;
-            }
+        let Some(data) = data else {
+            ui.spinner();
+            return;
         };
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                self.minted_panel(ui, model, &data);
-                self.key_panel(ui);
-                if self.wizard.open {
-                    self.wizard_ui(ui, model, &data);
-                    ui.add_space(12.0);
+                // A broker token or a provider key shown once stays in view
+                // on every step until it is dismissed.
+                if flow::step(ui.ctx()) != flow::Step::Machines {
+                    self.minted_panel(ui, model, &data);
                 }
-                self.brokers_ui(ui, &data);
-                ui.add_space(12.0);
-                self.library_ui(ui, model, &data);
-                ui.add_space(12.0);
-                self.providers_ui(ui, model, &data);
-                ui.add_space(12.0);
-                self.logs_ui(ui, &data);
+                if flow::step(ui.ctx()) != flow::Step::Routing {
+                    self.key_panel(ui);
+                }
+                self.flow_ui(ui, model, &data);
             });
     }
 

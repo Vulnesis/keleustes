@@ -1,5 +1,5 @@
 //! Keleustes theme: the ThreatCanary palette (near-black panels, canary
-//! gold primary, cyan/violet/green/red accents, square corners) in dark and
+//! gold primary, cyan/violet/green/red accents, square controls, rounded content panels) in dark and
 //! light. Screens read accent colours from [`palette`] so both modes keep
 //! contrast; the top-bar switch flips the mode and it is persisted in the
 //! `ui.theme` setting ("system", "light", "dark").
@@ -59,6 +59,19 @@ pub struct Palette {
     pub glow: Color32,
     /// The faint blueprint grid behind the main area.
     pub grid: Color32,
+    /// The fill behind the current sidebar row and a chosen table row.
+    pub gold_wash: Color32,
+}
+
+impl Palette {
+    /// The stronger outline for a hovered card.
+    pub fn line_strong(&self) -> Color32 {
+        if self.bg == DARK.bg {
+            Color32::from_rgb(0x56, 0x68, 0x7e)
+        } else {
+            Color32::from_rgb(0x8a, 0x97, 0xa8)
+        }
+    }
 }
 
 pub const DARK: Palette = Palette {
@@ -80,6 +93,7 @@ pub const DARK: Palette = Palette {
     gold_edge: Color32::from_rgb(0x5c, 0x4a, 0x10),
     glow: Color32::from_rgba_premultiplied(33, 25, 0, 33),
     grid: Color32::from_rgba_premultiplied(10, 15, 21, 64),
+    gold_wash: Color32::from_rgba_premultiplied(31, 24, 0, 31),
 };
 
 pub const LIGHT: Palette = Palette {
@@ -101,6 +115,7 @@ pub const LIGHT: Palette = Palette {
     gold_edge: Color32::from_rgb(0xe2, 0xb1, 0x00),
     glow: Color32::from_rgba_premultiplied(26, 20, 0, 26),
     grid: Color32::from_rgba_premultiplied(3, 4, 6, 18),
+    gold_wash: Color32::from_rgba_premultiplied(11, 7, 0, 20),
 };
 
 /// The palette for the context's current visuals.

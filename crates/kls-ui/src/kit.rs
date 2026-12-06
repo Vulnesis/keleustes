@@ -1,8 +1,11 @@
-//! The approved design's components (the Keleustes design canvas), as egui
-//! building blocks. Screens use these instead of styling widgets by hand so
-//! every page matches the artboards: square panels on the panel colour with
-//! a 1px line, gold-edged glowing panels for what needs attention, mono
-//! uppercase labels, pill chips, KPI tiles and the faint blueprint grid, plus
+//! The approved design's components (the Keleustes design canvas and the
+//! Vulnesis Native design system), as egui building blocks. Screens use these
+//! instead of styling widgets by hand so every page matches: a sharp frame
+//! with soft content. Controls and chrome (buttons, inputs, tabs, the top bar,
+//! the sidebar panel) stay square; what holds content (cards, tiles, KPI
+//! tiles, sections, framed tables) is rounded. Section titles sit in the
+//! panel's top border. Gold-edged glowing panels mark what needs attention,
+//! over mono uppercase labels, pill chips and the faint blueprint grid, plus
 //! the shared layout pieces (wrapping grids, side-by-side splits) and small
 //! controls (tabs, filter chips, field labels, list rows, table rules).
 
@@ -10,20 +13,48 @@ use crate::icons;
 use crate::theme::{Palette, palette};
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, Response, RichText, Sense,
-    Shape, Stroke, Ui, UiBuilder, vec2,
+    Shape, Stroke, Ui, UiBuilder, pos2, vec2,
 };
 
 pub const PILL: CornerRadius = CornerRadius::same(255);
+/// Cards, tiles, KPI tiles and sections.
+pub const RADIUS_CARD: CornerRadius = CornerRadius::same(14);
+/// Framed tables, cell grids and log panels.
+pub const RADIUS_FRAME: CornerRadius = CornerRadius::same(12);
+/// The fact box inside a card.
+pub const RADIUS_INSET: CornerRadius = CornerRadius::same(10);
+/// Sidebar rows.
+pub const RADIUS_NAV: CornerRadius = CornerRadius::same(8);
 
-/// A plain panel: panel fill, 1px line, square corners.
+/// A plain content panel: panel fill, 1px line, 14px corners.
 pub fn card(ui: &Ui) -> Frame {
     let p = palette(ui.ctx());
     Frame::new()
         .fill(p.panel)
         .stroke(Stroke::new(1.0, p.line))
-        .corner_radius(CornerRadius::ZERO)
+        .corner_radius(RADIUS_CARD)
 }
 
+/// A framed table or log panel: panel fill, 1px line, 12px corners.
+pub fn table_frame(ui: &Ui) -> Frame {
+    card(ui).corner_radius(RADIUS_FRAME)
+}
+
+/// The one fact box inside an item card: page ground, 10px corners, 12px
+/// padding.
+pub fn inset<R>(ui: &mut Ui, body: impl FnOnce(&mut Ui) -> R) -> R {
+    let p = palette(ui.ctx());
+    Frame::new()
+        .fill(p.bg)
+        .corner_radius(RADIUS_INSET)
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.0;
+            body(ui)
+        })
+        .inner
+}
 /// A highlighted panel ("Needs you", inspectors, drawers): gold edge and a
 /// soft gold glow.
 pub fn glow(ui: &Ui) -> Frame {
@@ -63,8 +94,10 @@ pub fn page_header(ui: &mut Ui, icon: &str, title: &str, actions: impl FnOnce(&m
     ui.add_space(10.0);
 }
 
-/// A titled panel: header row (icon, title, optional action on the right)
-/// over a line, then the body. `highlight` uses the gold-edged glow panel.
+/// A titled panel whose title sits in its top border, like a fieldset
+/// legend: a gold icon and the title break the edge at the left, an optional
+/// action breaks it at the right, and the body sits below with no header row
+/// or rule. `highlight` uses the gold-edged glow panel.
 pub fn section<R>(
     ui: &mut Ui,
     icon: &str,
@@ -73,29 +106,59 @@ pub fn section<R>(
     action: impl FnOnce(&mut Ui),
     body: impl FnOnce(&mut Ui) -> R,
 ) -> R {
+    // Half the legend's height: the title is centred on the top edge.
+    const HALF: f32 = 11.0;
     let p = palette(ui.ctx());
     let frame = if highlight { glow(ui) } else { card(ui) };
-    frame
+    ui.add_space(HALF);
+    let out = frame
+        .inner_margin(Margin {
+            left: 18,
+            right: 18,
+            top: HALF as i8 + 7,
+            bottom: 16,
+        })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            Frame::new()
-                .inner_margin(Margin::symmetric(16, 12))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(icon).size(16.0).color(p.gold_text));
-                        ui.label(RichText::new(title).size(16.0).strong());
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), action);
-                    });
-                });
-            let r = ui.painter();
-            let rect = ui.min_rect();
-            r.hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, p.line));
-            Frame::new()
-                .inner_margin(Margin::symmetric(16, 10))
-                .show(ui, body)
-                .inner
-        })
-        .inner
+            body(ui)
+        });
+    let r = out.response.rect;
+    // The covers go under the legend's text and over the frame's top edge.
+    let cover = ui.painter().add(Shape::Noop);
+    let cover_end = ui.painter().add(Shape::Noop);
+    let band = |l: f32, rgt: f32| {
+        egui::Rect::from_min_max(pos2(l, r.top() - HALF), pos2(rgt, r.top() + HALF))
+    };
+    let mut head = ui.new_child(
+        UiBuilder::new()
+            .max_rect(band(r.left() + 22.0, r.right() - 22.0))
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    head.spacing_mut().item_spacing.x = 8.0;
+    head.label(RichText::new(icon).size(16.0).color(p.gold_text));
+    head.label(RichText::new(title).size(16.0).strong());
+    let title_rect = head.min_rect();
+    let mut end = ui.new_child(
+        UiBuilder::new()
+            .max_rect(band(title_rect.right() + 24.0, r.right() - 22.0))
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    action(&mut end);
+    let end_rect = end.min_rect();
+    let edge = |x0: f32, x1: f32| {
+        Shape::rect_filled(
+            egui::Rect::from_min_max(pos2(x0 - 8.0, r.top() - 1.0), pos2(x1 + 8.0, r.top() + 1.5)),
+            0.0,
+            p.panel,
+        )
+    };
+    ui.painter()
+        .set(cover, edge(title_rect.left(), title_rect.right()));
+    if end_rect.width() > 1.0 {
+        ui.painter()
+            .set(cover_end, edge(end_rect.left(), end_rect.right()));
+    }
+    out.inner
 }
 
 /// One KPI tile: icon and mono label, a large value, an optional note.
@@ -135,6 +198,7 @@ pub fn kpi(
 
 /// A pill chip with an outline and text in `color`.
 pub fn chip(ui: &mut Ui, text: &str, color: Color32) -> Response {
+    wrap_for(ui, text, 12.0, 20.0);
     Frame::new()
         .stroke(Stroke::new(1.0, color))
         .corner_radius(PILL)
@@ -329,13 +393,51 @@ pub fn toggle_chip(ui: &mut Ui, text: &str, on: bool) -> Response {
 /// A small outlined pill in the line colour (labels, capabilities).
 pub fn tag(ui: &mut Ui, text: &str) {
     let p = palette(ui.ctx());
+    wrap_for(ui, text, 11.0, 18.0);
     Frame::new()
         .stroke(Stroke::new(1.0, p.line))
         .corner_radius(PILL)
         .inner_margin(Margin::symmetric(8, 1))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(11.0).color(p.muted));
+            // A tag never breaks inside a word; the row wraps around it.
+            ui.add(egui::Label::new(RichText::new(text).size(11.0).color(p.muted)).extend());
         });
+}
+
+/// A table cell of fixed width with its content left-aligned (`add_sized`
+/// centres it).
+pub fn fixed(ui: &mut Ui, width: f32, widget: impl egui::Widget) -> Response {
+    ui.allocate_ui_with_layout(
+        vec2(width, 18.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.set_width(width);
+            ui.add(widget)
+        },
+    )
+    .inner
+}
+
+/// In a wrapping row, starts the next line when a pill of `text` (at
+/// `size`, plus `pad` of margin and stroke) would not fit on this one. A
+/// frame cannot wrap itself: it is measured only after it is placed.
+fn wrap_for(ui: &mut Ui, text: &str, size: f32, pad: f32) {
+    if !ui.layout().main_wrap() {
+        return;
+    }
+    let w = ui.fonts_mut(|f| {
+        f.layout_no_wrap(
+            text.to_string(),
+            egui::FontId::proportional(size),
+            Color32::WHITE,
+        )
+        .size()
+        .x
+    });
+    if w + pad > ui.available_size_before_wrap().x && ui.cursor().min.x > ui.max_rect().min.x + 1.0
+    {
+        ui.end_row();
+    }
 }
 
 /// A tab button: gold edge and second panel fill when `on`, line edge and
@@ -486,8 +588,11 @@ pub fn strip_tile(ui: &mut Ui, color: Color32, name: &str, value: &str, note: &s
             ui.label(RichText::new(note).size(13.0).color(p.muted));
         })
         .response;
+    // The strip follows the card's rounded top corners.
     let strip = egui::Rect::from_min_size(resp.rect.min, vec2(resp.rect.width(), 3.0));
-    ui.painter().rect_filled(strip, 0.0, color);
+    ui.painter()
+        .with_clip_rect(strip)
+        .rect_filled(resp.rect, RADIUS_CARD, color);
     resp
 }
 
@@ -533,7 +638,7 @@ pub fn kpi_tile(
     if r.hovered() {
         ui.painter().rect_stroke(
             r.rect,
-            0.0,
+            RADIUS_CARD,
             Stroke::new(1.0, p.gold_edge),
             egui::StrokeKind::Inside,
         );
@@ -857,6 +962,64 @@ pub fn split_scroll<S>(
                 main(ui, state);
             });
     }
+}
+
+/// An item card: one thing to pick or open (a model, a template, a crew).
+/// 20px padding, content stacked 12px apart; `selected` (the recommended or
+/// chosen card, one per grid) takes the gold edge and glow. Lay the head out
+/// with [`card_head`], put the deciding fact in [`inset`], and the actions
+/// last. Returns the card's own click.
+pub fn item_card(ui: &mut Ui, selected: bool, body: impl FnOnce(&mut Ui)) -> Response {
+    let p = palette(ui.ctx());
+    ui.scope_builder(UiBuilder::new().sense(Sense::click()), |ui| {
+        let hovered = ui.response().hovered();
+        let edge = if selected {
+            p.gold_edge
+        } else if hovered {
+            p.line_strong()
+        } else {
+            p.line
+        };
+        let mut f = card(ui)
+            .stroke(Stroke::new(1.0, edge))
+            .inner_margin(Margin::same(20));
+        if selected {
+            f = f.shadow(egui::Shadow {
+                offset: [0, 0],
+                blur: 30,
+                spread: 0,
+                color: p.glow,
+            });
+        }
+        f.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 12.0;
+            body(ui)
+        });
+    })
+    .response
+}
+
+/// An item card's head: title (18px) and a muted meta line on the left, a
+/// verdict on the right.
+pub fn card_head(ui: &mut Ui, title: &str, meta: &str, verdict: impl FnOnce(&mut Ui)) {
+    let p = palette(ui.ctx());
+    // The verdict takes its width first; the title wraps in what is left.
+    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+        verdict(ui);
+        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.add(egui::Label::new(RichText::new(title).size(18.0).strong()).wrap());
+            ui.add(egui::Label::new(RichText::new(meta).size(13.0).color(p.muted)).wrap());
+        });
+    });
+}
+
+/// Fills a chosen table row's rect with the gold wash (paint it before the
+/// row's widgets, or into a placeholder shape).
+pub fn selected_row(ui: &Ui, rect: egui::Rect) {
+    let p = palette(ui.ctx());
+    ui.painter().rect_filled(rect, 0.0, p.gold_wash);
 }
 
 #[cfg(test)]

@@ -21,6 +21,7 @@ pub mod logs;
 pub mod models;
 pub mod naming;
 pub mod providers;
+pub mod search;
 pub mod status;
 
 pub mod kinds {
