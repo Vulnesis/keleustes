@@ -28,6 +28,7 @@ pub mod gateway;
 pub mod github;
 pub mod harness;
 pub mod hosts;
+pub mod library_fs;
 pub mod libsearch;
 pub mod llm;
 /// Native harness sessions and adopting them (harnesses.md G3).
