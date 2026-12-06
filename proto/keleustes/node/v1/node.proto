@@ -480,7 +480,7 @@ message HostAdvert {
   string os = 2;
   string arch = 3;
   string belai_version = 4;
-  // The host's belai host id (~/.vulnetix/belai/sync/host-id).
+  // The host's belai host id (~/.vulnesis/belai/sync/host-id).
   string host_id = 5;
   Capabilities capabilities = 6;
   // Directories the host offers for dispatched sessions (/trusted).
