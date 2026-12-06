@@ -1350,7 +1350,7 @@ fn check_remediation(c: &mut Ctx) {
     let security = is_security_graph(g);
     let is_action = |n: &Node, a: &str| n.kind == "github" && n.str("action") == a;
     for (i, n) in g.nodes.iter().enumerate() {
-        if n.kind != "github" {
+        if n.kind != "github" && n.kind != "crew" {
             continue;
         }
         if security && is_action(n, "draft_pr") && !has_upstream(g, &n.id, |x| is_action(x, "vex"))
@@ -1362,9 +1362,10 @@ fn check_remediation(c: &mut Ctx) {
                 format!("\"{}\" opens a pull request for security work. Add a GitHub step with the action vex before it, so the pull request carries a VEX document.", name(n)),
             );
         }
-        let names: &[(&str, &str, &str)] = match n.str("action") {
-            "draft_pr" => &[("from", "crew", ""), ("refs", "github", "create_issue")],
-            "issue_candidates" => &[("issue", "github", "create_issue")],
+        let names: &[(&str, &str, &str)] = match (n.kind.as_str(), n.str("action")) {
+            ("github", "draft_pr") => &[("from", "crew", ""), ("refs", "github", "create_issue")],
+            ("github", "issue_candidates") => &[("issue", "github", "create_issue")],
+            ("crew", _) => &[("continue", "github", "follow_up")],
             _ => &[],
         };
         for (key, kind, action) in names {
@@ -1938,5 +1939,24 @@ mod tests {
             node("l", "github", json!({"action":"issue_candidates"})),
         ]);
         assert!(codes(&none, Mode::Publish).contains(&"issue_missing".to_string()));
+    }
+
+    #[test]
+    fn a_crew_continues_only_an_earlier_follow_up() {
+        let mut c = crew("belai:bug");
+        c.config.insert("continue".into(), json!("f"));
+        let g = chain(vec![
+            node("t", "trigger", json!({"kind":"manual"})),
+            node("f", "github", json!({"action":"follow_up"})),
+            c.clone(),
+        ]);
+        assert!(!codes(&g, Mode::Publish).contains(&"unknown_step".to_string()));
+        c.config.insert("continue".into(), json!("t"));
+        let bad = chain(vec![
+            node("t", "trigger", json!({"kind":"manual"})),
+            node("f", "github", json!({"action":"follow_up"})),
+            c,
+        ]);
+        assert!(codes(&bad, Mode::Publish).contains(&"unknown_step".to_string()));
     }
 }

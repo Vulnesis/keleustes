@@ -785,7 +785,7 @@ pub const SEVERITIES: [&str; 4] = ["info", "notice", "warning", "critical"];
 /// `vex` keeps an OpenVEX document on the step and calls nothing.
 /// `create_issue` opens one issue for the run; `issue_candidates` lists the
 /// run's pull requests on that issue so a person picks one to merge.
-pub const GITHUB_ACTIONS: [&str; 11] = [
+pub const GITHUB_ACTIONS: [&str; 12] = [
     "draft_pr",
     "issue_comment",
     "pr_review",
@@ -797,6 +797,7 @@ pub const GITHUB_ACTIONS: [&str; 11] = [
     "vex",
     "create_issue",
     "issue_candidates",
+    "follow_up",
 ];
 
 /// CLI scan jobs that are security work.

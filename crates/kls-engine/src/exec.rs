@@ -1418,7 +1418,9 @@ impl Engine {
                 .await
                 .map(|e| e.branch_prefix)
                 .unwrap_or_else(|_| "belai/K-".into());
-            if crate::triggers::own_branch(&prefix, &facts.head) {
+            if crate::triggers::own_branch(&prefix, &facts.head)
+                && !crate::triggers::follow_up_on_own_branch(&h.config, &h.names, facts)
+            {
                 return Ok(Some("own_branch".into()));
             }
             // Own identity (P0 #7): what the factory itself authored never
@@ -2918,6 +2920,7 @@ impl Engine {
         st: &RunStep,
         wf: &str,
         brief: &str,
+        follow: Option<&Value>,
     ) -> Result<Option<String>> {
         let core = self.core();
         let dispatch = match node.str("dispatch") {
@@ -2947,11 +2950,20 @@ impl Engine {
             m.pointer("/keleustes/runId").and_then(Value::as_str) == Some(run.id.as_str())
                 && m.pointer("/keleustes/nodeId").and_then(Value::as_str) == Some(node.id.as_str())
         };
-        let existing = if !run.card_id.is_empty() {
+        // A follow-up resumes the comment's card; `ownCard` gives each crew
+        // its own card (and branch) even in a run tied to one.
+        let follow_card = follow
+            .map(|f| f["cardId"].as_str().unwrap_or(""))
+            .filter(|id| !id.is_empty());
+        let own_card = node.config.get("ownCard").and_then(Value::as_bool) == Some(true);
+        let existing = if let Some(id) = follow_card {
+            core.card(id).await?.filter(|c| !c.deleted)
+        } else if !run.card_id.is_empty() && !own_card {
             core.card(&run.card_id).await?.filter(|c| !c.deleted)
         } else {
             core.cards().await?.into_iter().find(|c| tag(c))
         };
+        let follow_note = follow.and_then(crate::followup::card_note);
         let meta_for = |prior: &str| {
             let m = crate::route::card_meta(&r, &run.id, &st.id, &run.workflow_id, prior);
             let mut v: Value = serde_json::from_str(&m).unwrap_or_else(|_| json!({}));
@@ -2970,10 +2982,16 @@ impl Engine {
                         labels.push(l.clone());
                     }
                 }
+                // The comment joins the card once, however often this retries.
+                let body = follow_note
+                    .as_ref()
+                    .filter(|(marker, _)| !c.body.contains(marker.as_str()))
+                    .map(|(marker, note)| format!("{}\n\n{note}\n\n{marker}", c.body.trim_end()));
                 let p = kls_core::board::CardPatch {
                     status: Some(r.status.clone()),
                     labels: Some(labels),
                     meta_json: Some(meta_for(&c.meta_json)),
+                    body,
                     ..Default::default()
                 };
                 core.update_card(&c.id, c.version, p, "engine").await?
@@ -2984,7 +3002,13 @@ impl Engine {
                         .chars()
                         .take(kls_core::board::TITLE_MAX)
                         .collect(),
-                    body: crate::route::card_body(brief, wf, &run.id, &node.title, &run.repo),
+                    body: match &follow_note {
+                        Some((marker, note)) => format!(
+                            "{}\n\n{note}\n\n{marker}",
+                            crate::route::card_body(brief, wf, &run.id, &node.title, &run.repo)
+                        ),
+                        None => crate::route::card_body(brief, wf, &run.id, &node.title, &run.repo),
+                    },
                     status: r.status.clone(),
                     labels: r.labels.clone(),
                     repo: run.repo.clone(),
@@ -3162,7 +3186,34 @@ impl Engine {
                     .await;
             }
         };
-        let route_card = match self.file_route_card(run, node, st, &wf, brief).await {
+        // A follow-up (`continue`): the comment's card, and only a trusted
+        // author's comment, or one a person approved in this run.
+        let follow = match node.str("continue") {
+            "" => None,
+            id => {
+                let steps = self.core().store().run_steps(&run.id).await?;
+                let f = crate::followup::continued(&run_context(run, &steps), id);
+                if let Some(f) = &f
+                    && !crate::followup::may_continue(f, &steps)
+                {
+                    guard::refuse(
+                        self.core(),
+                        "dispatch",
+                        "comment_untrusted_sender",
+                        json!({ "runId": run.id, "stepId": st.id, "followUp": id }),
+                    )
+                    .await?;
+                    return self
+                        .fail(st, "comment_untrusted_sender", json!({ "followUp": id }))
+                        .await;
+                }
+                f
+            }
+        };
+        let route_card = match self
+            .file_route_card(run, node, st, &wf, brief, follow.as_ref())
+            .await
+        {
             Ok(c) => c,
             Err(e) => {
                 return self

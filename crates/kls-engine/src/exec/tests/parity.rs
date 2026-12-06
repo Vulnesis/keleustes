@@ -938,3 +938,113 @@ async fn provision_step_checks_switch_plan_and_confirmation() {
         "{st:?}"
     );
 }
+
+/// Answers `follow_up` with a fixed resolution; every other action is a no-op.
+struct FollowForge(Value);
+
+#[async_trait::async_trait]
+impl Forge for FollowForge {
+    async fn action(&self, _ctx: &StepContext, action: &str) -> Result<Value> {
+        Ok(if action == "follow_up" {
+            self.0.clone()
+        } else {
+            json!({"ok": true})
+        })
+    }
+    async fn gate(&self, _ctx: &StepContext) -> Result<GateResult> {
+        Ok(GateResult::Pass(json!({})))
+    }
+}
+
+#[tokio::test]
+async fn a_follow_up_continues_the_comments_card_once_and_only_when_trusted() {
+    let t = setup().await;
+    let card = t
+        .core
+        .create_card(
+            kls_core::board::CardDraft {
+                title: "Fix login".into(),
+                body: "Fix the login".into(),
+                repo: "acme/api".into(),
+                branch: "belai/K-abc123/a1".into(),
+                ..Default::default()
+            },
+            "t",
+        )
+        .await
+        .unwrap();
+    let follow = |trusted: bool| {
+        json!({ "followUp": true, "matched": true, "trusted": trusted, "repo": "acme/api",
+                "number": 7, "cardId": card.id, "branch": "belai/K-abc123/a1",
+                "comment": { "author": "ana", "url": "https://github.com/acme/api/issues/7#c1",
+                             "body": "Please keep the old API too." } })
+    };
+    let wf = published(
+        &t.core,
+        graph(json!({
+            "nodes": [
+                {"id":"t","type":"trigger","title":"Go","config":{"kind":"manual"}},
+                {"id":"f","type":"github","title":"Find","config":{"action":"follow_up"}},
+                {"id":"b","type":"crew","title":"Continue","config":{"dispatch":"worker","agent":"belai:builder","brief":"Do it","continue":"f"}}
+            ],
+            "edges": [{"from":"t","to":"f"},{"from":"f","to":"b"}]
+        })),
+    )
+    .await;
+    let go = |forge: FollowForge| {
+        let core = t.core.clone();
+        let wf = wf.clone();
+        async move {
+            let engine = Engine::new(
+                core.clone(),
+                Integrations {
+                    forge: Some(Arc::new(forge)),
+                    board: None,
+                },
+                config(),
+            );
+            let out = ops::start_run(
+                &core,
+                StartRun {
+                    workflow_id: wf,
+                    trigger: TriggerInfo {
+                        kind: "manual".into(),
+                        ..Default::default()
+                    },
+                    repo: "acme/api".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let r = out.run().unwrap().clone();
+            engine.advance(&r.id).await.unwrap();
+            r
+        }
+    };
+    // Untrusted, with no person's approval in the run: refused, card untouched.
+    let r = go(FollowForge(follow(false))).await;
+    let st = steps(&t, &r.id).await;
+    let b = st.iter().rfind(|s| s.node_id == "b").unwrap();
+    assert_eq!(b.status, "failed", "{b:?}");
+    assert!(b.error.contains("comment_untrusted_sender"), "{}", b.error);
+    assert_eq!(
+        t.core.card(&card.id).await.unwrap().unwrap().body,
+        "Fix the login"
+    );
+    assert!(t.gw.dispatched.lock().unwrap().is_empty());
+
+    // Trusted: the same card, with the comment quoted once.
+    for _ in 0..2 {
+        go(FollowForge(follow(true))).await;
+    }
+    let cards = t.core.cards().await.unwrap();
+    assert_eq!(cards.len(), 1, "no new card");
+    let body = &cards[0].body;
+    assert!(body.starts_with("Fix the login"), "{body}");
+    assert!(body.contains("> Please keep the old API too."), "{body}");
+    assert_eq!(body.matches("keleustes:followup").count(), 1, "{body}");
+    let d = t.gw.dispatched.lock().unwrap().clone();
+    assert_eq!(d.len(), 2);
+    assert!(d.iter().all(|x| x.1.card_id == card.id));
+}

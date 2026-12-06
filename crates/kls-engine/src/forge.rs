@@ -94,8 +94,25 @@ fn as_text(v: Option<&Value>) -> &str {
 
 /// `https://github.com/acme/api/pull/7` -> 7, and the GitLab
 /// `…/-/merge_requests/N` and Gitea `…/pulls/N` forms.
-fn pull_number_of(url: &str) -> Option<i64> {
+pub(crate) fn pull_number_of(url: &str) -> Option<i64> {
     kls_forge::forge::pull_ref_of(url).map(|r| r.number)
+}
+
+/// The issue that started the run (opened, labelled or commented on), with
+/// its link: not a pull request's event.
+fn triggering_issue(event: &Value, repo: &str) -> Option<(i64, String)> {
+    let kind = as_text(event.get("kind"));
+    let data = event.get("data").filter(|d| d.is_object())?;
+    if !kind.starts_with("github.issue.")
+        || data.get("isPull").and_then(Value::as_bool) == Some(true)
+        || !as_text(data.get("repo")).eq_ignore_ascii_case(repo)
+    {
+        return None;
+    }
+    let n = data.get("number").and_then(as_int)?;
+    // A comment's link points at the comment; the issue is the part before `#`.
+    let url = as_text(data.get("url")).split('#').next().unwrap_or("");
+    Some((n, url.to_string()))
 }
 
 async fn target(core: &Core, ctx: &StepContext) -> Result<Target> {
@@ -421,6 +438,16 @@ impl GitHubForge {
                 json!({ "repo": repo, "number": n, "url": url, "created": false, "issue": true }),
             );
         }
+        // A run an issue started already has its issue (`adopt`, on by default).
+        if ctx.node.config.get("adopt").and_then(Value::as_bool) != Some(false)
+            && let Some((n, url)) = triggering_issue(&ctx.context["event"], repo)
+            && core.store().gh_pull(repo, n).await?.is_none()
+        {
+            return Ok(
+                json!({ "repo": repo, "number": n, "url": url, "created": false,
+                              "adopted": true, "issue": true }),
+            );
+        }
         let found = outputs::findings(&steps, ctx.step.seq);
         let title = match ctx.node.str("title").trim() {
             "" => match &found {
@@ -474,6 +501,23 @@ impl GitHubForge {
         sync::note_authored(c, repo, sync::Authored::Issue, n, &who).await;
         let url = as_text(v.get("html_url").or_else(|| v.get("web_url"))).to_string();
         Ok(json!({ "repo": repo, "number": n, "url": url, "created": true, "issue": true }))
+    }
+
+    /// `follow_up`: which card and branch the comment that started the run
+    /// is about (`followup.rs`). Writes nothing; a crew with `continue`
+    /// set to this step resumes that card.
+    async fn follow_up(&self, c: &Client, ctx: &StepContext) -> Result<Value> {
+        let core = c.core();
+        let Some(comment) = crate::followup::comment_of(&ctx.context["event"]) else {
+            return Ok(json!({ "skipped": true, "reason": "not_a_comment", "matched": false }));
+        };
+        let prefix = kls_core::audit::config::Effective::load(core)
+            .await
+            .map(|e| e.branch_prefix)
+            .unwrap_or_else(|_| "belai/K-".into());
+        let r = crate::followup::resolve(core, &prefix, &comment).await?;
+        let trusted = crate::triggers::trusted_association(&comment.association);
+        Ok(crate::followup::output(&comment, &r, trusted))
     }
 
     /// `issue_candidates`: records the run's pull requests that refer to
@@ -1293,9 +1337,8 @@ const PROFILE_MARKER: &str = "<!-- keleustes:profile -->";
 fn capability(action: &str) -> &'static str {
     match action {
         "pr_review" => "reviews",
-        "add_label" | "file_issues" | "repo_profile" | "create_issue" | "issue_candidates" => {
-            "issues"
-        }
+        "add_label" | "file_issues" | "repo_profile" | "create_issue" | "issue_candidates"
+        | "follow_up" => "issues",
         "check_run" => "checks",
         "approve_ready" => "draft",
         _ => "pull_requests",
@@ -1335,6 +1378,7 @@ impl Forge for GitHubForge {
             "file_issues" => self.file_issues(&c, ctx, &t).await,
             "create_issue" => self.create_issue(&c, ctx, &t).await,
             "issue_candidates" => self.issue_candidates(&c, ctx, &t).await,
+            "follow_up" => self.follow_up(&c, ctx).await,
             "repo_profile" => self.repo_profile(&c, ctx, &t).await,
             "merge" => {
                 bail!(

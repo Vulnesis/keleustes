@@ -15,6 +15,7 @@ pub mod defaults_cli;
 pub mod delivery;
 pub mod dryrun;
 pub mod exec;
+pub mod followup;
 pub mod forge;
 pub mod graph;
 pub mod guard;
