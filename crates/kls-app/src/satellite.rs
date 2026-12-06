@@ -9,10 +9,12 @@
 //! `<data>/satellite/`, written like kls-broker's.
 
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use kls_core::Core;
+#[cfg(unix)]
 use kls_scan::pb;
 use serde_json::json;
 
@@ -23,6 +25,7 @@ pub fn dir(data: &Path) -> PathBuf {
     data.join("satellite")
 }
 
+#[cfg(unix)]
 fn advert() -> pb::HostAdvert {
     pb::HostAdvert {
         hostname: kls_scan::machine::hostname(),
@@ -51,20 +54,34 @@ pub async fn join(core: &Core, token: Option<String>, replace: bool, ctx: &Ctx) 
     }
     let d = dir(core.data_dir());
     std::fs::create_dir_all(&d)?;
-    let node = kls_broker::identity::join_kind(&d, token, "keleustes", advert(), replace).await?;
-    ctx.out(format!(
-        "joined {} as satellite {}",
-        node.server_name, node.node_id
-    ));
-    let mut done =
-        Done::data(json!({ "nodeId": node.node_id, "server": node.server_name, "dir": d }));
+    let (node_id, server) = enroll(&d, token, replace).await?;
+    ctx.out(format!("joined {server} as satellite {node_id}"));
+    let mut done = Done::data(json!({ "nodeId": node_id, "server": server, "dir": d }));
     done.next = vec!["keleustes --headless --satellite".into()];
     Ok(done)
+}
+
+#[cfg(unix)]
+async fn enroll(d: &Path, token: &str, replace: bool) -> Result<(String, String)> {
+    let node = kls_broker::identity::join_kind(d, token, "keleustes", advert(), replace).await?;
+    Ok((node.node_id, node.server_name))
+}
+
+/// The node link client (kls-broker) is built for Linux and macOS only.
+#[cfg(not(unix))]
+async fn enroll(_d: &Path, _token: &str, _replace: bool) -> Result<(String, String)> {
+    bail!("a satellite Keleustes runs on Linux and macOS; use a shared database on this machine")
+}
+
+#[cfg(not(unix))]
+pub fn start(_data: &Path) -> Result<()> {
+    bail!("a satellite Keleustes runs on Linux and macOS; use a shared database on this machine")
 }
 
 /// Reports this machine to main for the life of the process: redials with
 /// backoff, keeps the reporter's state (generation, digest, pending
 /// rescans) across reconnects.
+#[cfg(unix)]
 pub fn start(data: &Path) -> Result<()> {
     let joined = kls_broker::identity::Joined::load(&dir(data))
         .context("this Keleustes has not joined a main one: run `keleustes join` first")?;
