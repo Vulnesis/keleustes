@@ -45,6 +45,33 @@ pub fn of(s: pb::HostStatus) -> NodeStatus {
             })
             .collect(),
         plan_limits: plan_limits_of(&s.plan_limits),
+        machine: s.machine.map(|m| kls_core::belai::status::MachineStats {
+            cpu_count: m.cpu_count.min(4096),
+            load1: if m.load1.is_finite() {
+                m.load1.clamp(0.0, 1e5)
+            } else {
+                0.0
+            },
+            ram_total: m.ram_total,
+            ram_free: m.ram_free.min(m.ram_total.max(m.ram_free)),
+            disk_free: m.disk_free,
+            gpus: m
+                .gpus
+                .into_iter()
+                .take(8)
+                .map(|g| kls_core::belai::status::MachineGpu {
+                    name: g
+                        .name
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(120)
+                        .collect(),
+                    vram_total: g.vram_total,
+                    vram_free: g.vram_free,
+                    util_pct: g.util_pct.min(100),
+                })
+                .collect(),
+        }),
     }
 }
 

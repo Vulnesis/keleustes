@@ -490,10 +490,28 @@ impl Core {
                 && (spec.crew.is_empty() || n.host.crews.contains(&spec.crew))
         };
         let node = if target.is_empty() || target == "any" {
-            nodes
+            let mut ids: Vec<String> = nodes
                 .iter()
                 .filter(|n| n.id != origin && online.contains(&n.id) && eligible(n))
-                .min_by_key(|n| n.id.clone())
+                .map(|n| n.id.clone())
+                .collect();
+            ids.sort();
+            // Best first by the routing queue's score (slots, plan windows,
+            // hardware), when it runs here; else the lowest id.
+            let ask = crate::gateway::PlaceAsk {
+                dispatch: spec.kind.clone(),
+                repo: spec.repo.clone(),
+                agent: spec.agent.clone(),
+                crew: spec.crew.clone(),
+                provider: spec.provider.clone(),
+                model: spec.model.clone(),
+                prompt: spec.prompt.clone(),
+                ..Default::default()
+            };
+            let best = self.rank_nodes(&ask, ids).await.into_iter().next();
+            nodes
+                .iter()
+                .find(|n| Some(&n.id) == best.as_ref())
                 .ok_or_else(|| anyhow::anyhow!("no online node can take this request"))?
         } else {
             let hit: Vec<&kls_store::Node> = nodes

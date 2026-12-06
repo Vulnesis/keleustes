@@ -131,7 +131,7 @@ fn actions(k: CheckpointKind) -> Option<(Face, Face)> {
         CheckpointKind::Approval => Some(((icons::CHECK, "Approve"), (icons::X, "Reject"))),
         CheckpointKind::Gate => Some(((icons::CHECK, "Pass"), (icons::X, "Fail"))),
         CheckpointKind::DeployGate => Some(((icons::ROCKET, "Pass"), (icons::X, "Fail"))),
-        CheckpointKind::NoNode => Some((
+        CheckpointKind::NoNode | CheckpointKind::Unrouted => Some((
             (icons::ARROW_CLOCKWISE, "Retry"),
             (icons::PROHIBIT, "Give up"),
         )),
@@ -147,6 +147,7 @@ pub(crate) fn kind_icon(k: CheckpointKind) -> &'static str {
         CheckpointKind::Gate => icons::HAND_PALM,
         CheckpointKind::DeployGate => icons::ROCKET,
         CheckpointKind::NoNode => icons::WARNING,
+        CheckpointKind::Unrouted => icons::TRAY,
         CheckpointKind::Paused => icons::PAUSE,
         CheckpointKind::Question => icons::CHAT_CIRCLE_DOTS,
         CheckpointKind::PullReady => icons::GIT_MERGE,
@@ -171,6 +172,7 @@ pub(crate) fn kind_color(k: CheckpointKind, pal: &theme::Palette) -> egui::Color
         CheckpointKind::Gate => pal.amber,
         CheckpointKind::DeployGate => pal.amber,
         CheckpointKind::NoNode => pal.red,
+        CheckpointKind::Unrouted => pal.amber,
         CheckpointKind::Paused => pal.muted,
         CheckpointKind::Question => pal.cyan,
         CheckpointKind::PullReady => pal.green,

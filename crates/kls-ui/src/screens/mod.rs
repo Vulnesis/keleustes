@@ -23,6 +23,7 @@ pub mod native_sessions;
 pub(crate) mod project_overrides;
 pub mod readiness;
 pub mod repos;
+pub mod routing;
 pub mod runs;
 pub mod sessions;
 pub mod settings;

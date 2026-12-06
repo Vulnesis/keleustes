@@ -55,6 +55,30 @@ pub struct NodeStatus {
     /// Provider plan windows the host reported (row 48).
     #[serde(default)]
     pub plan_limits: Vec<crate::belai::plan::PlanLimit>,
+    /// The machine at report time (None from a belai too old to say).
+    #[serde(default)]
+    pub machine: Option<MachineStats>,
+}
+
+/// A host's resources at one moment (bytes; `load1` is the 1-minute load).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MachineStats {
+    pub cpu_count: u32,
+    pub load1: f64,
+    pub ram_total: u64,
+    pub ram_free: u64,
+    pub disk_free: u64,
+    pub gpus: Vec<MachineGpu>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MachineGpu {
+    pub name: String,
+    pub vram_total: u64,
+    pub vram_free: u64,
+    pub util_pct: u32,
 }
 
 /// Most workers or runs one report keeps.

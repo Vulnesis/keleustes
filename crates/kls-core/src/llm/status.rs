@@ -175,32 +175,10 @@ impl Core {
         store
             .put_broker_status(node_id, now, &serde_json::to_string(&s)?)
             .await?;
-        let gpu_util = if s.gpus.is_empty() {
-            0.0
-        } else {
-            s.gpus.iter().map(|g| g.util_pct as f64).sum::<f64>() / s.gpus.len() as f64
-        };
-        let vram_used: u64 = s
-            .gpus
-            .iter()
-            .map(|g| g.vram_total.saturating_sub(g.vram_free))
-            .sum();
+        // Metrics over time are sampled by the routing queue from this
+        // status, once a minute for every host (`host_samples`, docs/routing.md);
+        // `broker_metrics` is no longer written and ages out.
         for v in &s.servers {
-            store
-                .put_broker_metric(&kls_store::llm::BrokerMetric {
-                    node_id: node_id.into(),
-                    provider_id: v.provider_id.clone(),
-                    at: now,
-                    gpu_util,
-                    vram_used: vram_used as i64,
-                    in_flight: v.in_flight as i64,
-                    queued: v.queued as i64,
-                    tok_s: v.tok_s as f64,
-                    ttft_p50_ms: v.ttft_p50_ms as i64,
-                    requests: v.requests as i64,
-                    errors: v.errors as i64,
-                })
-                .await?;
             let before = prev
                 .as_ref()
                 .and_then(|p| p.servers.iter().find(|x| x.provider_id == v.provider_id))
@@ -322,8 +300,13 @@ mod tests {
             1
         );
         assert_eq!(k.iter().filter(|x| **x == kinds::SERVER_STOPPED).count(), 1);
-        let m = core.store().broker_metrics("n1", "gemma", 0).await.unwrap();
-        assert!(!m.is_empty());
-        assert_eq!(m[0].tok_s, 12.5);
+        assert!(
+            core.store()
+                .broker_metrics("n1", "gemma", 0)
+                .await
+                .unwrap()
+                .is_empty(),
+            "metrics live in host_samples now"
+        );
     }
 }

@@ -492,6 +492,8 @@ pub fn pr_head_of(run: &Run) -> String {
 
 /// The error prefix of an `approve_ready` step waiting on readiness.
 pub const READINESS_WAIT: &str = "deferred:readiness";
+/// A step waiting on its routing-queue item (parked: nothing can take it yet).
+pub const ROUTE_WAIT: &str = "deferred:route";
 /// How long an `approve_ready` step waits for readiness.
 pub const READINESS_MAX_MS: i64 = 72 * 3_600_000;
 
@@ -2780,13 +2782,16 @@ impl Engine {
         }
     }
 
-    /// A node to run on, or why there is none (the step then waits).
-    async fn pick_node(&self, node: &Node, run: &Run) -> Result<String, String> {
-        let Ok(gw) = self.core().gateway() else {
-            return Err("no node server runs in this process".into());
-        };
-        let mut online = gw.online().await;
-        online.sort();
+    /// Where a worker or crew step runs: the routing queue chooses the host
+    /// (and a model when the step names none), or parks the step's item.
+    async fn place(
+        &self,
+        node: &Node,
+        run: &Run,
+        st: &RunStep,
+        kind: &str,
+        prior: &Value,
+    ) -> Result<kls_router::engine::Placement> {
         // A step with no run-on of its own takes the settings' default.
         let eff = kls_core::audit::config::Effective::load(self.core())
             .await
@@ -2802,33 +2807,49 @@ impl Engine {
                 .unwrap_or_default(),
             f => f.to_string(),
         };
-        match run_on.strip_prefix("node:") {
-            Some(id) if online.iter().any(|o| o == id) => Ok(id.to_string()),
-            Some(_) if fallback == "fail" => Err("fail:the chosen node is offline".into()),
-            Some(_) if fallback != "any" => Err("the chosen node is offline".into()),
-            _ => {
-                let nodes = self.core().store().nodes().await.unwrap_or_default();
-                let repo = match node.str("repo") {
-                    "" => run.repo.as_str(),
-                    r => r,
-                };
-                let crew = if node.str("dispatch") == "crew" {
-                    node.str("crew")
-                } else {
-                    ""
-                };
-                // Row 48: skip nodes whose plan window for the step's provider
-                // is nearly used (kept when every node is).
-                let online =
-                    kls_core::belai::plan::route_filter(self.core(), online, node.str("provider"))
-                        .await;
-                // The tools the step needs: only nodes whose machine has them
-                // ready (readiness facts); none ready waits as no host.
-                let online =
-                    kls_readiness::capabilities::route(self.core(), online, &node.needs()).await?;
-                crate::route::pick_node(&nodes, &online, node.str("agent"), crew, repo)
-            }
-        }
+        let labels: Vec<String> = node
+            .config
+            .get("labels")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let request = kls_router::Request {
+            prompt: node.str("brief").into(),
+            repo: match node.str("repo") {
+                "" => run.repo.clone(),
+                r => r.into(),
+            },
+            cwd: node.str("cwd").into(),
+            dispatch: kind.into(),
+            agent: node.str("agent").into(),
+            crew: if kind == "crew" {
+                node.str("crew").into()
+            } else {
+                String::new()
+            },
+            mode: node.str("mode").into(),
+            labels,
+            needs: node.needs(),
+            kind: node.str("taskKind").into(),
+            provider: node.str("provider").into(),
+            model: node.str("model").into(),
+            step_type: node.kind.clone(),
+            est_tokens: node.budget.map(|b| b.tokens).unwrap_or(0).max(0),
+            ..Default::default()
+        };
+        let work = kls_router::engine::StepWork {
+            step_id: st.id.clone(),
+            request,
+            pin_node: run_on.strip_prefix("node:").unwrap_or("").to_string(),
+            fallback,
+            event: json!({ "runId": run.id, "workflowId": run.workflow_id, "stepId": st.id, "node": node.id, "title": node.title }),
+            priority: 3,
+            waiting_on: prior
+                .get("routeItem")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        };
+        kls_router::engine::place(self.core(), work, "engine").await
     }
 
     async fn no_host(&self, st: &RunStep, why: &str, mut prior: Value) -> Result<()> {
@@ -3001,35 +3022,63 @@ impl Engine {
                 .wait(st, "deferred:a2a", d, Some(now_ms() + 60_000))
                 .await;
         }
-        let node_id = match self.pick_node(node, run).await {
-            Ok(n) => n,
-            Err(why) if why.starts_with("fail:") => {
-                return self
-                    .fail(
-                        st,
-                        "node_offline",
-                        json!({ "why": why.trim_start_matches("fail:") }),
-                    )
-                    .await;
+        if self.core().gateway().is_err() {
+            return self
+                .no_host(st, "no node server runs in this process", prior)
+                .await;
+        }
+        use kls_router::engine::Placement;
+        let (node_id, routed) = match self.place(node, run, st, kind, &prior).await? {
+            Placement::Run {
+                node_id,
+                provider,
+                model,
+                item_id,
+                ..
+            } => (node_id, Some((provider, model, item_id))),
+            Placement::Wait {
+                item_id,
+                why,
+                retry_at,
+            } => {
+                // Parked: the router wakes the step when a host can take it,
+                // a person routes it, or they give up. The wake is a fallback.
+                let mut d = if prior.is_object() { prior } else { json!({}) };
+                if d.get("waitingSince").is_none() {
+                    d["waitingSince"] = json!(now_ms());
+                }
+                d["why"] = json!(why);
+                d["routeItem"] = json!(item_id);
+                let fallback = now_ms() + self.inner.config.no_host_retry_ms.max(1_000);
+                let wake = if retry_at > now_ms() {
+                    retry_at.min(fallback.max(now_ms() + 300_000))
+                } else {
+                    fallback
+                };
+                return self.wait(st, ROUTE_WAIT, d, Some(wake)).await;
             }
-            Err(why) if why.starts_with(crate::route::NO_HOST_FOR_REPO) => {
-                // No node holds the repository: refused, not waited on.
-                guard::refuse(
-                    self.core(),
-                    "dispatch",
-                    crate::route::NO_HOST_FOR_REPO,
-                    json!({ "runId": run.id, "stepId": st.id, "repo": run.repo, "why": why }),
-                )
-                .await?;
-                return self
-                    .fail(
-                        st,
+            Placement::Fail { code, why, item_id } => {
+                if code == crate::route::NO_HOST_FOR_REPO {
+                    // No node holds the repository: refused, not waited on.
+                    guard::refuse(
+                        self.core(),
+                        "dispatch",
                         crate::route::NO_HOST_FOR_REPO,
-                        json!({ "why": why, "repo": run.repo }),
+                        json!({ "runId": run.id, "stepId": st.id, "repo": run.repo, "why": why }),
                     )
+                    .await?;
+                    return self
+                        .fail(
+                            st,
+                            crate::route::NO_HOST_FOR_REPO,
+                            json!({ "why": why, "repo": run.repo, "routeItem": item_id }),
+                        )
+                        .await;
+                }
+                return self
+                    .fail(st, &code, json!({ "why": why, "routeItem": item_id }))
                     .await;
             }
-            Err(why) => return self.no_host(st, &why, prior).await,
         };
         let wf = self.workflow_name(run).await;
         let brief = node.str("brief").trim();
@@ -3043,7 +3092,17 @@ impl Engine {
             short_id(&run.id),
             node.title
         ));
-        let (provider, model, route_source) = self.step_model(run, node).await;
+        let (mut provider, mut model, mut route_source) = self.step_model(run, node).await;
+        // The router's model when the step pins none: it chose it against
+        // quota, credit and budgets.
+        if let Some((p, m, _)) = &routed
+            && node.str("model").is_empty()
+            && !m.is_empty()
+        {
+            provider = p.clone();
+            model = m.clone();
+            route_source = "router".into();
+        }
         let planned = node.budget.map(|b| b.tokens).unwrap_or(0).max(0);
         let Some((provider, model, tier)) = self
             .budget_check(run, node, st, &prior, &provider, &model, &node_id, planned)
@@ -3128,9 +3187,30 @@ impl Engine {
         }));
         let target = json!({ "nodeId": node_id, "agent": spec.agent, "crew": spec.crew, "kind": spec.kind, "cardId": spec.card_id });
         let dispatch_id = match res {
-            Ok(Ok(id)) => id,
+            Ok(Ok(id)) => {
+                if let Some((_, _, item)) = &routed
+                    && let Err(e) = kls_router::queue::finished(self.core(), item, true, "").await
+                {
+                    tracing::warn!("router: closing {item}: {e:#}");
+                }
+                id
+            }
             Ok(Err(e)) => {
                 let err = format!("{e:#}");
+                let item = routed.as_ref().map(|r| r.2.clone()).unwrap_or_default();
+                // Out of credit: the provider is marked exhausted and the
+                // item routes again (to another provider) at once.
+                if !item.is_empty() && kls_router::credit::is_insufficient(&err) {
+                    kls_router::queue::finished(self.core(), &item, false, &err).await?;
+                    let mut d = if prior.is_object() {
+                        prior.clone()
+                    } else {
+                        json!({})
+                    };
+                    d["why"] = json!(err);
+                    d["routeItem"] = json!(item);
+                    return self.wait(st, ROUTE_WAIT, d, Some(now_ms() + 2_000)).await;
+                }
                 guard::audit(
                     self.core(),
                     "dispatch",
@@ -3152,9 +3232,18 @@ impl Engine {
                         d = json!({});
                     }
                     d["why"] = json!(err);
+                    if !item.is_empty() {
+                        // Back in the queue: another host may take it.
+                        kls_router::queue::bounce(self.core(), &item, &err).await?;
+                        d["routeItem"] = json!(item);
+                        return self.wait(st, ROUTE_WAIT, d, Some(now_ms() + 90_000)).await;
+                    }
                     return self
                         .wait(st, "deferred:capacity", d, Some(now_ms() + 600_000))
                         .await;
+                }
+                if !item.is_empty() {
+                    kls_router::queue::fail(self.core(), &item, &err).await?;
                 }
                 return self
                     .fail(
@@ -3165,6 +3254,10 @@ impl Engine {
                     .await;
             }
             Err(_) => {
+                if let Some((_, _, item)) = &routed {
+                    kls_router::queue::fail(self.core(), item, "the node did not answer in time")
+                        .await?;
+                }
                 return self
                     .fail(
                         st,
@@ -3841,6 +3934,7 @@ impl Engine {
         if matches!(
             st.error.as_str(),
             "deferred:no_host"
+                | "deferred:route"
                 | "deferred:checks"
                 | "deferred:kill_switch"
                 | "deferred:capacity"

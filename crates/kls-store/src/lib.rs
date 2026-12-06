@@ -882,6 +882,7 @@ pub mod libsearch;
 pub mod llm;
 pub mod native;
 pub mod readiness;
+pub mod router;
 pub mod sessions;
 pub mod vault;
 

@@ -12,6 +12,7 @@ kls-node.workspace = true
 kls-forge.workspace = true
 kls-engine.workspace = true
 kls-readiness.workspace = true
+kls-router.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
 tracing.workspace = true

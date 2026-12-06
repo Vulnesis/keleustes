@@ -19,6 +19,7 @@ mod host_cmd;
 mod llm_cmd;
 mod menu_entry;
 mod readiness_cmd;
+mod route_cmd;
 mod satellite;
 mod tray;
 mod vault_cmd;
@@ -108,6 +109,18 @@ enum Cmd {
     Hook {
         #[command(subcommand)]
         cmd: hook_cmd::HookCmd,
+    },
+    /// The routing queue: submit work, see where it went and why, and act
+    /// on what waits (retry, route to a host, give up, requeue).
+    Route {
+        #[command(subcommand)]
+        cmd: route_cmd::RouteCmd,
+    },
+    /// Provider credit: what is left per key (OpenRouter is read; set the
+    /// others by hand).
+    Credit {
+        #[command(subcommand)]
+        cmd: route_cmd::CreditCmd,
     },
     /// Local model brokers and providers (kls-broker).
     Llm {
@@ -341,6 +354,8 @@ fn kind_of(cmd: &Cmd) -> (String, bool) {
         Cmd::Host { .. } => (sub("host"), false),
         Cmd::Readiness { cmd } => (sub("readiness"), cmd.mutating()),
         Cmd::Hook { cmd } => (cmd.kind().into(), true),
+        Cmd::Route { cmd } => (sub("route"), cmd.mutating()),
+        Cmd::Credit { cmd } => (sub("credit"), cmd.mutating()),
         Cmd::Llm { .. } => (sub("llm"), false),
         Cmd::Vault { .. } => (sub("vault"), false),
         Cmd::Contract { .. } => ("contract".into(), false),
@@ -355,6 +370,8 @@ async fn run_verb(cmd: &Cmd, core: &Core, hub: &kls_node::Hub, ctx: &ax::Ctx) ->
     match cmd {
         Cmd::Readiness { cmd } => readiness_cmd::run(core, cmd, ctx).await,
         Cmd::Hook { cmd } => hook_cmd::run(core, cmd, ctx).await,
+        Cmd::Route { cmd } => route_cmd::run(core, cmd, ctx).await,
+        Cmd::Credit { cmd } => route_cmd::run_credit(core, cmd, ctx).await,
         Cmd::Join { token, replace } => satellite::join(core, token.clone(), *replace, ctx).await,
         Cmd::Token {
             cmd:
@@ -523,6 +540,8 @@ fn main() -> Result<()> {
         )
         .with_writer(std::io::stderr)
         .init();
+    // The routing queue's settings, so `keleustes config` and Settings know them.
+    kls_router::settings::register();
     let cli = match Cli::try_parse() {
         Ok(c) => c,
         Err(e) => {
@@ -677,6 +696,13 @@ fn main() -> Result<()> {
         } else {
             kls_readiness::start(&core, opts);
         }
+    }
+    // The routing queue: routes parked work when hosts free up, samples
+    // every host's signals once a minute, reads the OpenRouter balance.
+    // Not on a satellite (its database is not the record).
+    if !cli.satellite {
+        let _g = rt.enter();
+        kls_router::start(&core);
     }
 
     // Serve the node port in the background for the life of the process.

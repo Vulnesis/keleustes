@@ -28,13 +28,13 @@ pub const DEFAULT_SKIP_AT: f64 = 0.9;
 /// Most windows kept per node.
 const MAX_ROWS: usize = 32;
 /// Windows a host may report.
-pub const WINDOWS: [&str; 4] = ["5h", "7d", "rpm", "tpm"];
+pub const WINDOWS: [&str; 6] = ["5h", "1d", "7d", "30d", "rpm", "tpm"];
 
 /// One provider plan window (the protocol's `PlanLimit`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PlanLimit {
     pub provider: String,
-    /// "5h", "7d", "rpm", "tpm".
+    /// "5h", "1d", "7d", "30d", "rpm", "tpm".
     pub window: String,
     /// 0..1 of the window used.
     pub used_fraction: f64,

@@ -1,0 +1,24 @@
+[package]
+name = "kls-router"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Keleustes routing queue: picks the harness, model and host for every unit of agent work, and parks what nothing can take"
+
+[dependencies]
+kls-core.workspace = true
+kls-store.workspace = true
+kls-readiness.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+sha2.workspace = true
+hex.workspace = true
+reqwest.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

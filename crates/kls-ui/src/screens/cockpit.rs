@@ -30,6 +30,8 @@ pub struct Screen {
     needs: Loader<Arc<Vec<Checkpoint>>>,
     /// Open readiness actions and the machines they are on.
     readiness: Loader<(usize, usize)>,
+    /// Routing queue: (queued, parked).
+    routing: Loader<(i64, i64)>,
     counts: Loader<Counts>,
     live: Loader<Vec<kls_store::sessions::Session>>,
     confirm: Option<(Switch, String)>,
@@ -121,6 +123,17 @@ impl Screen {
                 hosts.sort();
                 hosts.dedup();
                 Ok((open.len(), hosts.len()))
+            }),
+            routing: Loader::new(model, &["route."], |core| async move {
+                let counts = core.store().route_counts().await?;
+                let n = |s: &str| {
+                    counts
+                        .iter()
+                        .find(|(k, _)| k == s)
+                        .map(|(_, c)| *c)
+                        .unwrap_or(0)
+                };
+                Ok((n("queued") + n("routed"), n("parked")))
             }),
             needs: Loader::new(model, &needs::RELOAD_ON, |core| async move {
                 Ok(Arc::new(core.needs_you().await?))
@@ -265,6 +278,7 @@ impl Screen {
         };
         let counts = self.counts.get().and_then(Result::ok);
         let readiness = self.readiness.get().and_then(Result::ok);
+        let routing = self.routing.get().and_then(Result::ok);
         let live = match self.live.get() {
             Some(Ok(v)) => v,
             _ => Vec::new(),
@@ -454,6 +468,18 @@ impl Screen {
                 },
                 Some(p.amber),
                 crate::Screen::Readiness,
+            ),
+            (
+                icons::TRAY,
+                "Waiting for a host",
+                num(routing.map(|r| r.1 as usize)),
+                match routing {
+                    Some((q, 0)) => format!("{q} being routed"),
+                    Some((q, _)) => format!("parked · {q} being routed"),
+                    None => String::new(),
+                },
+                Some(p.amber),
+                crate::Screen::Routing,
             ),
             (
                 crate::screens::board::status_icon("review"),

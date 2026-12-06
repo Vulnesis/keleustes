@@ -140,7 +140,7 @@ pub fn line(ev: &kls_store::Event) -> String {
     if !ev.subject.is_empty() {
         parts.push(ev.subject.chars().take(80).collect());
     }
-    for k in ["reason", "title", "status", "action", "mode"] {
+    for k in ["reason", "title", "why", "status", "action", "mode"] {
         if let Some(s) = data
             .get(k)
             .and_then(Value::as_str)

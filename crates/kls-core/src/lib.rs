@@ -72,6 +72,8 @@ struct Inner {
     data_dir: PathBuf,
     bus: broadcast::Sender<Event>,
     gateway: std::sync::OnceLock<Arc<dyn NodeGateway>>,
+    /// The routing queue's host ranking (kls-router), when it runs here.
+    placer: std::sync::OnceLock<Arc<dyn gateway::Placer>>,
     /// Ids of events this process emitted, until the tail passes them.
     local_events: std::sync::Mutex<std::collections::HashSet<i64>>,
     /// Set once the tail runs; until then nothing is tracked.
@@ -97,6 +99,7 @@ impl Core {
                 data_dir: data_dir.to_path_buf(),
                 bus,
                 gateway: std::sync::OnceLock::new(),
+                placer: std::sync::OnceLock::new(),
                 local_events: Default::default(),
                 tailing: Default::default(),
                 emit_lock: Default::default(),
@@ -231,6 +234,24 @@ impl Core {
             .get()
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("no node server in this process"))
+    }
+
+    /// Installs the router's host ranking (done once by kls-router).
+    pub fn set_placer(&self, p: Arc<dyn gateway::Placer>) {
+        let _ = self.inner.placer.set(p);
+    }
+
+    /// `candidates` best first by the router's score for `ask` (unchanged
+    /// when no router runs in this process or it cannot tell).
+    pub async fn rank_nodes(
+        &self,
+        ask: &gateway::PlaceAsk,
+        candidates: Vec<String>,
+    ) -> Vec<String> {
+        match self.inner.placer.get() {
+            Some(p) if candidates.len() > 1 => p.rank(self, ask, candidates).await,
+            _ => candidates,
+        }
     }
 }
 

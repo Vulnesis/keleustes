@@ -18,6 +18,7 @@ kls-engine.workspace = true
 kls-forge.workspace = true
 kls-readiness.workspace = true
 kls-recommend.workspace = true
+kls-router.workspace = true
 kls-broker.workspace = true
 kls-scan.workspace = true
 anyhow.workspace = true

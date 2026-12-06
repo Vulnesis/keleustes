@@ -452,11 +452,21 @@ async fn no_node_waits_then_unblocks() {
     let st = steps(&t, &r.id).await;
     assert_eq!(
         (st[1].status.as_str(), st[1].error.as_str()),
-        ("waiting", "deferred:no_host")
+        ("waiting", "deferred:route")
     );
     let cps = ops::checkpoints(&t.core).await.unwrap();
     assert_eq!(cps.len(), 1);
-    assert_eq!(cps[0].kind, ops::CheckpointKind::NoNode);
+    assert_eq!(cps[0].kind, ops::CheckpointKind::Unrouted);
+    assert!(cps[0].reason.contains("no host"), "{}", cps[0].reason);
+    let item = t
+        .core
+        .store()
+        .route_item_for("workflow", &st[1].id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(item.state, "parked");
+    assert!(item.event_json.contains(&r.id), "the source event is kept");
 
     t.gw.online.lock().unwrap().push("node-b".into());
     ops::unblock_step(&t.core, &st[1].id, true, "")
@@ -465,6 +475,37 @@ async fn no_node_waits_then_unblocks() {
     t.engine.advance(&r.id).await.unwrap();
     assert_eq!(run(&t, &r.id).await.status, "succeeded");
     assert_eq!(t.gw.dispatched.lock().unwrap()[0].0, "node-b");
+}
+
+#[tokio::test]
+async fn giving_up_on_unrouted_work_fails_the_step() {
+    let t = setup().await;
+    t.gw.online.lock().unwrap().clear();
+    let wf = published(
+        &t.core,
+        simple(json!({"id":"b","type":"crew","title":"Build","config":{"agent":"belai:builder","await":"none"}})),
+    )
+    .await;
+    let r = start(&t, &wf).await;
+    let st = steps(&t, &r.id).await;
+    assert_eq!(st[1].error, "deferred:route");
+    ops::unblock_step(&t.core, &st[1].id, false, "")
+        .await
+        .unwrap();
+    let st = steps(&t, &r.id).await;
+    assert_eq!(
+        (st[1].status.as_str(), st[1].error.as_str()),
+        ("failed", "unrouted_cancelled")
+    );
+    let item = t
+        .core
+        .store()
+        .route_item_for("workflow", &st[1].id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(item.state, "cancelled");
+    assert!(t.gw.dispatched.lock().unwrap().is_empty());
 }
 
 fn approval_graph() -> Graph {

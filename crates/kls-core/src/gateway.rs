@@ -352,3 +352,30 @@ pub struct RelayResponse {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
+
+/// What a host ranking is asked about (a job, a peer's request).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PlaceAsk {
+    /// "session", "worker", "crew", "job".
+    pub dispatch: String,
+    pub job_kind: String,
+    pub repo: String,
+    pub agent: String,
+    pub crew: String,
+    pub provider: String,
+    pub model: String,
+    pub prompt: String,
+}
+
+/// Ranks hosts for work that does not wait in the queue (jobs, peer
+/// requests). Installed by kls-router; Core has no dependency on it.
+#[async_trait::async_trait]
+pub trait Placer: Send + Sync {
+    /// `candidates` best first; ones the router would refuse go last.
+    async fn rank(
+        &self,
+        core: &crate::Core,
+        ask: &PlaceAsk,
+        candidates: Vec<String>,
+    ) -> Vec<String>;
+}
