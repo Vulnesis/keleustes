@@ -72,6 +72,61 @@ Every server, sandboxed or not, gets a scrubbed environment: provider keys,
 cloud credentials, forge tokens, the SSH and GPG agents and the session bus are
 removed. `HF_TOKEN` is added only for a gated download.
 
+## Find a model
+
+System > Local models walks through six steps, listed under the screen in
+the sidebar: Find a model, Variant and server, Machines, Launch settings,
+Running, and Routing and keys.
+
+**Find a model.** Type a few words (`coding`, `gemma`) or paste a Hugging Face
+repo id, and pick a task (chat, coding, reasoning, vision, embeddings, small
+and fast). Keleustes asks Hugging Face's public model API directly
+(`crates/kls-core/src/llm/search.rs`): no token is sent, redirects are
+refused, a request times out after 10 s and a reply over 8 MiB is dropped.
+Every string it returns is cleaned and capped and is shown only; none of it
+reaches a model, the audit ledger or a log. Results are folded so that
+quantized re-uploads (`base_model:quantized:<repo>`) count toward the model
+they come from, and only models a local runtime can serve are listed (text
+generation, vision chat, any-to-any and embeddings; speech, image generation
+and the rest are left out). Two results with the same readable name are told
+apart: a base model reads "base" and someone else's upload names its maker.
+
+Each card says whether the model fits the selected broker's machine, from the
+GPU and RAM the broker reported:
+
+| Verdict | Rule |
+| --- | --- |
+| fits easily | Q4 weights (parameters x 0.62 bytes) plus 1.5 GiB fit in 85% of free GPU memory. On a GPU that shares system memory (its total is at least half the RAM), weights over 10 GB read "tight fit, slow" instead. |
+| tight fit, slow | The weights plus overhead fit in 70% of RAM, so part runs on the CPU. |
+| needs a bigger GPU | Neither. |
+| unknown | The broker reported no memory figures, or the model has no parameter count. |
+
+"Fits this machine" (on by default) keeps only "fits easily" and "tight fit"
+results. The context memory
+estimate shown on the Launch step is about 4.5 GiB per 128K tokens per 8B
+parameters.
+
+**Variant and server.** Pick a GGUF build (most downloaded first; AWQ builds
+for vLLM are listed beside them), then a quant. The quant list shows file
+sizes read from the build's own file list (`?blobs=true`), with split files
+joined and projector files left out, and a fit verdict per size. Q4_K_M is
+picked first. The common quants are listed; "Show all" lists every one.
+Then pick the server: llama-server is recommended for GGUF; vLLM needs the
+original or an AWQ build. "Download" fetches the model card through the
+broker and asks for the download with the broker's name typed to confirm, as
+in the Model library.
+
+**Launch settings.** The served name, context (with its memory estimate), GPU
+or CPU, parallel requests, the sandbox (offered only when the broker found a
+working bubblewrap) and reach. "Will it fit" adds the weights and the context
+memory against the GPU's free memory. The command the broker will run is the
+launch profile's own plan, the same argv `kls-broker` builds. "Save profile"
+stores the launch profile; "Save and start" also creates the provider,
+mints its client key (shown once) and starts the server.
+
+**Running.** Each provider's state, port and pid, speed, first-token time,
+request and error counts, queue and context, then the broker's log stream.
+
 ## Set up a broker
 
 1. On the model machine:
