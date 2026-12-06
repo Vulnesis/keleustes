@@ -727,6 +727,23 @@ impl Supervisor {
         };
         self.logs.redact(&upstream_key);
         if let Some(pre) = &plan.preload {
+            let mut pre = pre.clone();
+            if spec.profile.runtime == Runtime::Lmstudio && pre.len() > 2 {
+                // `lms ls` names a model by its key, but `lms load` matches
+                // only paths, so a profile naming the key would never load.
+                let mut ls = tokio::process::Command::new(&pre[0]);
+                ls.args(["ls", "--json"])
+                    .env_clear()
+                    .envs(env.clone())
+                    .kill_on_drop(true);
+                if let Ok(Ok(o)) = tokio::time::timeout(Duration::from_secs(30), ls.output()).await
+                    && o.status.success()
+                    && let Some(path) = lmstudio_path(&o.stdout, &pre[2])
+                {
+                    pre[2] = path;
+                }
+            }
+            let pre = &pre;
             self.logs.info(&src, &format!("preload: {}", pre.join(" ")));
             let mut cmd = tokio::process::Command::new(&pre[0]);
             cmd.args(&pre[1..])
@@ -1204,8 +1221,32 @@ fn with_local_model(mut s: BwrapSpec, p: &LaunchProfile) -> BwrapSpec {
     s
 }
 
+/// The path `lms load` accepts for a model `lms ls --json` lists under the key
+/// `id`. None when no listed model has that key, so a path is used as given.
+fn lmstudio_path(listing: &[u8], id: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(listing).ok()?;
+    v.as_array()?
+        .iter()
+        .find(|m| m.get("modelKey").and_then(|k| k.as_str()) == Some(id))
+        .and_then(|m| m.get("path").and_then(|p| p.as_str()))
+        .filter(|p| !p.is_empty() && !p.starts_with('-'))
+        .map(str::to_string)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lmstudio_key_resolves_to_its_path() {
+        let ls = br#"[{"modelKey":"text-embedding-nomic-embed-text-v1.5","path":"nomic-ai/nomic-embed-text-v1.5-GGUF/nomic-embed-text-v1.5.Q4_K_M.gguf","type":"embedding"},{"modelKey":"bad","path":"--gpu"}]"#;
+        assert_eq!(
+            super::lmstudio_path(ls, "text-embedding-nomic-embed-text-v1.5").as_deref(),
+            Some("nomic-ai/nomic-embed-text-v1.5-GGUF/nomic-embed-text-v1.5.Q4_K_M.gguf")
+        );
+        assert_eq!(super::lmstudio_path(ls, "nomic-ai/x"), None);
+        assert_eq!(super::lmstudio_path(ls, "bad"), None);
+        assert_eq!(super::lmstudio_path(b"not json", "x"), None);
+    }
+
     use super::*;
 
     /// A fake ollama: `/api/tags` lists what `/api/pull` has pulled, and
