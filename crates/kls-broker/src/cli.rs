@@ -236,6 +236,24 @@ async fn shutdown(b: &Arc<Broker>) {
     b.sup.stop_all().await;
 }
 
+/// Ctrl-C, or the TERM that `systemctl stop`, launchd and `kill` send. Without
+/// the TERM arm the broker died with its servers still running: a container
+/// outlived its engine client and blocked the next start.
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
 #[tokio::main]
 pub async fn main() -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -371,6 +389,7 @@ pub async fn main() -> Result<()> {
                     gpu: kls_llm_presets::GpuDevices::detect(),
                     chdir: None,
                 }),
+                hf_cache: Some(paths.cache().join("huggingface").display().to_string()),
             };
             println!("{}", p.plan(&ctx)?.display());
         }
@@ -431,7 +450,7 @@ pub async fn main() -> Result<()> {
             }
             tokio::select! {
                 r = link::run(b.clone(), joined, p, built.queue) => { shutdown(&b).await; r?; }
-                _ = tokio::signal::ctrl_c() => { shutdown(&b).await; }
+                _ = stop_signal() => { shutdown(&b).await; }
             }
         }
         Cmd::Serve {
@@ -474,7 +493,7 @@ pub async fn main() -> Result<()> {
             };
             b.sup.start(spec).await?;
             let _ = px;
-            tokio::signal::ctrl_c().await?;
+            stop_signal().await;
             shutdown(&b).await;
         }
     }

@@ -93,6 +93,9 @@ pub struct PlanContext {
     pub port: u16,
     /// Present when the profile asks for the sandbox: what to bind.
     pub sandbox: Option<BwrapSpec>,
+    /// The broker's Hugging Face cache (its `HF_HOME`). A container that
+    /// downloads a model itself mounts it, so the snapshot outlives `--rm`.
+    pub hf_cache: Option<String>,
 }
 
 impl PlanContext {
@@ -101,9 +104,13 @@ impl PlanContext {
             host: "127.0.0.1".into(),
             port,
             sandbox: None,
+            hf_cache: None,
         }
     }
 }
+
+/// Where a container keeps the mounted Hugging Face cache.
+pub const CONTAINER_HF_HOME: &str = "/root/.cache/huggingface";
 
 /// The validated command the broker runs, and what to probe.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -443,8 +450,26 @@ impl LaunchProfile {
                 Runtime::VllmCpu => c.extend(["--shm-size", "4g"].map(String::from)),
                 _ => {}
             }
-            if let ModelSource::Local { path } = &self.model {
-                c.extend(["-v".into(), format!("{path}:{path}:ro")]);
+            match &self.model {
+                ModelSource::Local { path } => {
+                    c.extend(["-v".into(), format!("{path}:{path}:ro")]);
+                }
+                // vLLM downloads the snapshot itself: into the broker's cache,
+                // not the container's own layer that --rm throws away on every
+                // restart. The token is named, not valued, so the engine copies
+                // it from its own environment and it never reaches the argv.
+                ModelSource::Hf { .. } => {
+                    if let Some(cache) = ctx.hf_cache.as_deref().filter(|c| c.starts_with('/')) {
+                        c.extend([
+                            "-v".into(),
+                            format!("{cache}:{CONTAINER_HF_HOME}"),
+                            "-e".into(),
+                            format!("HF_HOME={CONTAINER_HF_HOME}"),
+                        ]);
+                    }
+                    c.extend(["-e".into(), "HF_TOKEN".into()]);
+                }
+                _ => {}
             }
             for (k, v) in &env {
                 c.extend(["-e".into(), format!("{k}={v}")]);
@@ -658,6 +683,7 @@ mod tests {
                 host: "0.0.0.0".into(),
                 port: 8000,
                 sandbox: None,
+                hf_cache: None,
             })
             .unwrap();
         assert_eq!(
@@ -763,6 +789,30 @@ mod tests {
         assert!(line.contains("--shm-size 4g"), "{line}");
         assert!(
             !line.contains("/dev/kfd") && !line.contains("--ipc"),
+            "{line}"
+        );
+
+        // A model the container downloads lands in the broker's cache, which
+        // outlives --rm; the token is passed by name, never by value.
+        let mut ctx = PlanContext::loopback(8001);
+        ctx.hf_cache = Some("/srv/broker/cache/huggingface".into());
+        let line = p.plan(&ctx).unwrap().display();
+        assert!(
+            line.contains("-v /srv/broker/cache/huggingface:/root/.cache/huggingface -e HF_HOME=/root/.cache/huggingface -e HF_TOKEN "),
+            "{line}"
+        );
+        assert!(!line.contains("HF_TOKEN="), "{line}");
+        let mut local = p.clone();
+        local.model = ModelSource::Local {
+            path: "/srv/models/qwen".into(),
+        };
+        let line = local.plan(&ctx).unwrap().display();
+        assert!(
+            line.contains("-v /srv/models/qwen:/srv/models/qwen:ro"),
+            "{line}"
+        );
+        assert!(
+            !line.contains("HF_HOME") && !line.contains("HF_TOKEN"),
             "{line}"
         );
 
