@@ -11,6 +11,7 @@ kls-llm-presets.workspace = true
 kls-node.workspace = true
 kls-forge.workspace = true
 kls-engine.workspace = true
+kls-readiness.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
 tracing.workspace = true

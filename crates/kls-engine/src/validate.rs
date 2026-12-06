@@ -418,6 +418,24 @@ fn required(c: &mut Ctx, n: &Node, p: &str, key: &str, label: &str) {
     }
 }
 
+/// `needs` entries readiness does not know route nowhere: warn.
+fn needs_check(c: &mut Ctx, n: &Node, p: &str) {
+    for need in n.needs() {
+        if !kls_readiness::capabilities::known_need(&need) {
+            c.push(
+                Level::Warn,
+                "needs_unknown",
+                format!("{p}.config.needs"),
+                Some(n),
+                format!(
+                    "In \"{}\", {need} is not a tool Keleustes knows; no host will be found ready for it. Use a tool id (semgrep, trivy, gh) or cli@host (gh@github.com).",
+                    name(n)
+                ),
+            );
+        }
+    }
+}
+
 fn run_on_check(c: &mut Ctx, n: &Node, p: &str) {
     let v = n.str("runOn");
     let ok = v.is_empty()
@@ -666,6 +684,7 @@ fn check_node(c: &mut Ctx, n: &Node, p: &str, mode: Mode) {
             );
             text_check(c, n, p, "brief", MAX_BRIEF, "brief");
             run_on_check(c, n, p);
+            needs_check(c, n, p);
             for (path, why) in start_problems(n) {
                 c.err(
                     "invalid_start_fields",
@@ -750,6 +769,7 @@ fn check_node(c: &mut Ctx, n: &Node, p: &str, mode: Mode) {
             );
             range_check(c, n, p, "maxAttempts", 1, 10, "attempts");
             run_on_check(c, n, p);
+            needs_check(c, n, p);
             if let Some(v) = n.config.get("payload")
                 && !v.is_object()
                 && !v.is_null()
@@ -790,6 +810,7 @@ fn check_node(c: &mut Ctx, n: &Node, p: &str, mode: Mode) {
                 );
             }
             run_on_check(c, n, p);
+            needs_check(c, n, p);
         }
         "condition" => check_condition(c, n, p, full),
         "decision" => {
@@ -844,6 +865,7 @@ fn check_node(c: &mut Ctx, n: &Node, p: &str, mode: Mode) {
                 );
             }
             run_on_check(c, n, p);
+            needs_check(c, n, p);
         }
         "wait" => {
             range_check(c, n, p, "minutes", 0, 10_080, "the minutes to wait");
@@ -1596,6 +1618,29 @@ mod tests {
         let enum_issue = issues.iter().find(|i| i.code == "invalid_enum").unwrap();
         assert_eq!(enum_issue.path, "nodes[6].config.severity");
         assert_eq!(enum_issue.node_id.as_deref(), Some("bad id!"));
+    }
+
+    #[test]
+    fn needs_name_known_tools() {
+        let mut g = good();
+        g.nodes[1]
+            .config
+            .insert("needs".into(), json!(["semgrep", "gh@github.com", "Trivy"]));
+        assert!(!codes(&g, Mode::Save).contains(&"needs_unknown".to_string()));
+        assert_eq!(
+            g.nodes[1].needs(),
+            vec!["semgrep", "gh@github.com", "trivy"]
+        );
+        g.nodes[1]
+            .config
+            .insert("needs".into(), json!("semgrep, frobnicator"));
+        let issues = validate(&g, Mode::Save);
+        let i = issues
+            .iter()
+            .find(|i| i.code == "needs_unknown")
+            .expect("warned");
+        assert_eq!(i.level, Level::Warn);
+        assert!(i.message.contains("frobnicator"));
     }
 
     #[test]

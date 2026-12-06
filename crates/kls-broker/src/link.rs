@@ -39,12 +39,13 @@ pub async fn run(b: Arc<Broker>, joined: Joined, proxy: Proxy, logq: LogQueue) -
     let logq = Arc::new(tokio::sync::Mutex::new(logq));
     let mut backoff = Duration::from_secs(1);
     let mut seen: HashSet<String> = HashSet::new();
+    let readiness = kls_scan::reporter::shared();
     loop {
         let started = std::time::Instant::now();
         match joined.channel().await {
             Ok(ch) => {
                 tracing::info!("linked to {}", joined.node.server_name);
-                let out = session(&b, &joined, ch, &proxy, &logq, &mut seen).await;
+                let out = session(&b, &joined, ch, &proxy, &logq, &mut seen, &readiness).await;
                 match out {
                     Ok(Ended::Revoked(r)) => {
                         tracing::error!("Keleustes revoked this broker: {r}");
@@ -77,6 +78,7 @@ async fn session(
     proxy: &Proxy,
     logq: &Arc<tokio::sync::Mutex<LogQueue>>,
     seen: &mut HashSet<String>,
+    readiness: &kls_scan::reporter::Shared,
 ) -> Result<Ended> {
     let mut node = pb::node_client::NodeClient::new(ch.clone());
     let mut host = pb::host_client::HostClient::new(ch.clone());
@@ -101,6 +103,29 @@ async fn session(
     let mut down = node.link(ReceiverStream::new(rx)).await?.into_inner();
 
     let _ = host.report(inventory(b).await).await;
+
+    // Readiness: this machine's repositories, CI tools, forge sign-in and
+    // signing, reported to Keleustes while the broker owns the machine (it
+    // stays to heartbeats when Keleustes itself runs here). A server too old
+    // for it, or a failed scan, never takes the link down.
+    let readiness_task = {
+        let ch = ch.clone();
+        let st = readiness.clone();
+        tokio::spawn(async move {
+            let o = kls_scan::reporter::ReporterOpts {
+                reporter: "broker".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+            };
+            loop {
+                if let Err(e) =
+                    kls_scan::reporter::run_over(ch.clone(), st.clone(), o.clone()).await
+                {
+                    tracing::debug!("readiness: {e:#}");
+                }
+                tokio::time::sleep(Duration::from_secs(300)).await;
+            }
+        })
+    };
 
     // Status and heartbeat.
     let status_task = {
@@ -268,6 +293,7 @@ async fn session(
     log_task.abort();
     for t in [
         status_task,
+        readiness_task,
         report_task,
         progress_task,
         audit_task,

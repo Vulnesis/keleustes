@@ -30,6 +30,11 @@ service Host {
   // Progress and results of a HostAction, in seq order per action. The
   // first update for an action acks it.
   rpc Progress(HostActionUpdate) returns (Ok);
+  // A readiness report (or a digest-only heartbeat) from the reporter on a
+  // machine: kls-broker, a satellite Keleustes, or belai when asked. The ack
+  // says whether this reporter owns the machine, whether a full report is
+  // wanted, the scan settings to use, and any rescans asked for.
+  rpc Readiness(ReadinessReport) returns (ReadinessAck);
 }
 
 message HostActionsRequest {
@@ -315,4 +320,220 @@ message HostActionUpdate {
   string handoff_command = 11;
   // Closed list: "needs_root", "needs_browser".
   string handoff_reason = 12;
+}
+
+// ---- Readiness -------------------------------------------------------------
+//
+// What one machine can do for the factory: its git repositories, the tools
+// their CI names, forge CLI sign-in, author identity and signing setup.
+// Built by kls-scan wherever a Keleustes-family process runs (the main app,
+// a headless or satellite Keleustes, kls-broker) and, when Keleustes asks,
+// by belai. Paths are home-relative, remotes carry no credentials, and no
+// file contents or tool output are included.
+
+message ReadinessReport {
+  ReadinessMachine machine = 1;
+  ReadinessScope scope = 2;
+  repeated ReadinessRepo repos = 3;
+  repeated ReadinessTool tools = 4;
+  repeated ReadinessForgeCli forge_clis = 5;
+  repeated ReadinessKey keys = 6;
+  // Global git config (repo values override it in ReadinessRepo.git).
+  ReadinessGitConfig git_global = 7;
+}
+
+message ReadinessMachine {
+  // sha256(machine id + OS user), hex. Stable across reinstalls of the
+  // reporter, distinct per user on a shared machine.
+  string key = 1;
+  string hostname = 2;
+  // "linux", "macos", "windows".
+  string os = 3;
+  string arch = 4;
+  // "keleustes-main", "keleustes-satellite", "keleustes-headless-db",
+  // "broker", "belai", or another reporter's name.
+  string reporter = 5;
+  string reporter_version = 6;
+}
+
+message ReadinessScope {
+  // Home-relative where possible ("~", "~/src", "/srv/git").
+  repeated string roots = 1;
+  // True when every root was walked without hitting a limit or an error;
+  // only a complete report may retire repositories that went missing.
+  bool complete = 2;
+  int64 started_ms = 3;
+  int64 finished_ms = 4;
+  // Per reporter, strictly increasing.
+  uint64 generation = 5;
+  // sha256 of the facts (everything but scope), hex.
+  string digest = 6;
+  // Limits hit or errors, short phrases ("time budget", "~/x: permission
+  // denied").
+  repeated string notes = 7;
+  // Set when only these repo paths were rescanned (a targeted check).
+  repeated string only_repos = 8;
+  // A heartbeat: no facts, only machine, generation and the digest of the
+  // last full report. Main answers want = "full" when it differs.
+  bool digest_only = 9;
+  // The rescan requests this report answers (ReadinessRescan.id).
+  repeated string answers = 10;
+  // The fixes run for those requests, before the rescan.
+  repeated ReadinessFixResult fix_results = 11;
+}
+
+message ReadinessRepo {
+  string path = 1;
+  // A linked worktree (".git" is a file).
+  bool worktree = 2;
+  string head = 3;
+  string branch = 4;
+  bool detached = 5;
+  bool dirty = 6;
+  repeated ReadinessBranch branches = 7;
+  repeated ReadinessRemote remotes = 8;
+  // Effective config for this repository (global + local).
+  ReadinessGitConfig git = 9;
+  repeated ReadinessCommit commits = 10;
+  repeated ReadinessCiFile ci = 11;
+}
+
+message ReadinessBranch {
+  string name = 1;
+  string head = 2;
+  string upstream = 3;
+  uint32 ahead = 4;
+  uint32 behind = 5;
+}
+
+message ReadinessRemote {
+  string name = 1;
+  // Credentials stripped.
+  string url = 2;
+  string host = 3;
+  string owner = 4;
+  string repo = 5;
+  // "github", "gitlab", "gitea", "forgejo", "codeberg", "bitbucket", "".
+  string forge = 6;
+}
+
+message ReadinessGitConfig {
+  string user_name = 1;
+  string user_email = 2;
+  bool commit_gpgsign = 3;
+  bool tag_gpgsign = 4;
+  // "openpgp", "ssh", "x509" ("" means openpgp).
+  string gpg_format = 5;
+  // A key id, a path (home-relative) or "key::<pubkey>" reduced to its
+  // fingerprint.
+  string signing_key = 6;
+  string allowed_signers_file = 7;
+  // SHA256:… of the SSH signing key when it can be read (the key itself,
+  // or the ".pub" next to a key path).
+  string signing_key_fingerprint = 8;
+}
+
+message ReadinessCommit {
+  string sha = 1;
+  string author_email = 2;
+  string committer_email = 3;
+  // git's %G?: "G" good, "U" good untrusted, "B" bad, "X"/"Y" expired,
+  // "R" revoked, "E" cannot check, "N" none.
+  string signature = 4;
+  // %GK.
+  string signer_key = 5;
+  int64 at_ms = 6;
+}
+
+message ReadinessCiFile {
+  // Repo-relative.
+  string path = 1;
+  // "github-actions", "gitlab-ci", "bitbucket-pipelines".
+  string system = 2;
+  // `uses:` references ("actions/checkout@v4"), images and the first word
+  // of each script line, de-duplicated.
+  repeated string tokens = 3;
+}
+
+message ReadinessTool {
+  string name = 1;
+  // Home-relative where possible.
+  string path = 2;
+  string version = 3;
+}
+
+message ReadinessForgeCli {
+  // "gh", "glab", "tea".
+  string cli = 1;
+  string version = 2;
+  // Forge host the state is for ("github.com").
+  string host = 3;
+  bool signed_in = 4;
+  string account = 5;
+  // Short reason when not signed in.
+  string note = 6;
+}
+
+message ReadinessKey {
+  // "ssh", "openpgp", "gitsign".
+  string kind = 1;
+  // SHA256:… for ssh, the long key id for openpgp.
+  string fingerprint = 2;
+  // Home-relative public key path (ssh).
+  string path = 3;
+  // "ssh-ed25519", "rsa4096", …
+  string algorithm = 4;
+  string comment = 5;
+}
+
+message ReadinessAck {
+  // The generation main stored for this reporter.
+  uint64 accepted_generation = 1;
+  // This reporter owns readiness for the machine (the highest-priority
+  // live reporter). A reporter that does not own it sends heartbeats only.
+  bool owner = 2;
+  // "full" (send a full report now), "digest" (heartbeats until the next
+  // interval), or "none" (another reporter owns the machine).
+  string want = 3;
+  // Seconds until the next full scan.
+  uint32 interval_s = 4;
+  // Seconds between heartbeats.
+  uint32 heartbeat_s = 5;
+  ReadinessConfig config = 6;
+  repeated ReadinessRescan rescans = 7;
+}
+
+// Main's scan settings for the machine.
+message ReadinessConfig {
+  repeated string roots = 1;
+  repeated string excludes = 2;
+  uint32 max_depth = 3;
+  uint32 commit_window = 4;
+  uint32 budget_s = 5;
+  // Forge hosts the machine's known repositories use, so a partial scan
+  // still probes every forge CLI: "forge|host".
+  repeated string forge_hosts = 6;
+  // Programs to look for, as "name|program": a reporter without the tool
+  // catalogue (belai) reports each one it finds under that name.
+  repeated string tools = 7;
+}
+
+message ReadinessRescan {
+  string id = 1;
+  // Repo paths to rescan; empty with machine_only false means everything.
+  repeated string repos = 2;
+  bool machine_only = 3;
+  // A fix to run first (one of a closed set: git_config, enable_signing,
+  // ssh_keygen, upload_signing_key, allowed_signers) with its arguments as
+  // JSON. The reporter checks both and may refuse.
+  string fix = 4;
+  string fix_args_json = 5;
+}
+
+message ReadinessFixResult {
+  // ReadinessRescan.id.
+  string id = 1;
+  bool ok = 2;
+  // What it printed, or why it failed (capped).
+  string output = 3;
 }

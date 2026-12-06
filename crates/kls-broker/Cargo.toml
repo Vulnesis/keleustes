@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 kls-proto.workspace = true
 kls-llm-presets.workspace = true
+kls-scan.workspace = true
 anyhow.workspace = true
 tokio = { workspace = true, features = ["process", "io-util"] }
 tokio-stream.workspace = true

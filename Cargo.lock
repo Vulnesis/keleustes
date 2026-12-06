@@ -3226,11 +3226,14 @@ dependencies = [
  "egui",
  "gtk",
  "hex",
+ "kls-broker",
  "kls-core",
  "kls-engine",
  "kls-forge",
  "kls-node",
  "kls-proto",
+ "kls-readiness",
+ "kls-scan",
  "kls-store",
  "kls-ui",
  "notify-rust",
@@ -3264,6 +3267,7 @@ dependencies = [
  "hyper-util",
  "kls-llm-presets",
  "kls-proto",
+ "kls-scan",
  "libc",
  "pem 3.0.6",
  "prost",
@@ -3300,6 +3304,7 @@ dependencies = [
  "jiff",
  "kls-libsearch",
  "kls-llm-presets",
+ "kls-scan",
  "kls-store",
  "kls-vault",
  "rand 0.9.5",
@@ -3326,6 +3331,7 @@ dependencies = [
  "jiff",
  "kls-core",
  "kls-forge",
+ "kls-readiness",
  "kls-store",
  "serde",
  "serde_json",
@@ -3413,6 +3419,7 @@ dependencies = [
  "if-addrs",
  "kls-core",
  "kls-proto",
+ "kls-readiness",
  "kls-store",
  "pem 3.0.6",
  "prost",
@@ -3440,6 +3447,46 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+]
+
+[[package]]
+name = "kls-readiness"
+version = "0.1.0-rc.13"
+dependencies = [
+ "anyhow",
+ "futures",
+ "hex",
+ "kls-core",
+ "kls-forge",
+ "kls-proto",
+ "kls-scan",
+ "kls-store",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "kls-scan"
+version = "0.1.0-rc.13"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "futures",
+ "hex",
+ "kls-proto",
+ "prost",
+ "serde_json",
+ "serde_norway",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tonic",
+ "tracing",
 ]
 
 [[package]]
@@ -3475,6 +3522,7 @@ dependencies = [
  "kls-forge",
  "kls-llm-presets",
  "kls-node",
+ "kls-readiness",
  "kls-store",
  "png",
  "serde_json",

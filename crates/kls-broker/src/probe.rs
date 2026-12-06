@@ -44,20 +44,7 @@ pub struct Machine {
 
 /// Finds a program on PATH.
 pub fn which(name: &str) -> Option<PathBuf> {
-    if name.is_empty() || name.contains('/') {
-        let p = PathBuf::from(name);
-        return p.is_file().then_some(p);
-    }
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .map(|d| d.join(name))
-            .find(|p| {
-                use std::os::unix::fs::PermissionsExt;
-                p.metadata()
-                    .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-                    .unwrap_or(false)
-            })
-    })
+    kls_scan::which(name)
 }
 
 /// Runs a fixed argv with the scrubbed environment and returns stdout and

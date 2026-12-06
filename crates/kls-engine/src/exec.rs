@@ -2822,6 +2822,10 @@ impl Engine {
                 let online =
                     kls_core::belai::plan::route_filter(self.core(), online, node.str("provider"))
                         .await;
+                // The tools the step needs: only nodes whose machine has them
+                // ready (readiness facts); none ready waits as no host.
+                let online =
+                    kls_readiness::capabilities::route(self.core(), online, &node.needs()).await?;
                 crate::route::pick_node(&nodes, &online, node.str("agent"), crew, repo)
             }
         }

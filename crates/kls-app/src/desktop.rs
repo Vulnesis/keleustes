@@ -539,10 +539,113 @@ fn show(n: &Note, links: mpsc::UnboundedSender<String>) {
     });
 }
 
+/// One readiness run that found something: (hostname, new, reopened).
+type ReadinessRun = (String, i64, i64);
+
+/// The summary notice for readiness runs that found new or reopened
+/// actions (one note however many machines reported in the burst); `None`
+/// when nothing is new.
+pub fn readiness_note(runs: &[ReadinessRun]) -> Option<Note> {
+    let mut hosts: Vec<&str> = Vec::new();
+    let (mut new, mut reopened) = (0, 0);
+    for (h, n, r) in runs {
+        if n + r <= 0 {
+            continue;
+        }
+        new += n;
+        reopened += r;
+        if !hosts.contains(&h.as_str()) {
+            hosts.push(h);
+        }
+    }
+    let total = new + reopened;
+    if total <= 0 {
+        return None;
+    }
+    let s = |n: i64| if n == 1 { "" } else { "s" };
+    let summary = format!("{total} new readiness action{}", s(total));
+    let mut body = match hosts.as_slice() {
+        [one] => format!("On {one}"),
+        many => format!("On {} machines: {}", many.len(), many.join(", ")),
+    };
+    if reopened > 0 {
+        body.push_str(&format!(" ({reopened} came back after being done)"));
+    }
+    body.push_str(". Open to see what to fix.");
+    Some(Note {
+        key: format!("readiness|{}", kls_store::now_ms()),
+        summary,
+        body,
+        link: "keleustes://readiness".into(),
+    })
+}
+
+/// Whether a readiness notice may show now: desktop notices on, the
+/// readiness switch on, not muted, outside quiet hours.
+async fn readiness_allowed(core: &Core) -> bool {
+    let Ok(eff) = kls_core::audit::config::Effective::load(core).await else {
+        return false;
+    };
+    let quiet = kls_core::control::parse_windows(&eff.notify_quiet).unwrap_or_default();
+    let (day, minute) = kls_core::control::local_slot(kls_store::now_ms(), &eff.schedules_tz);
+    eff.notify_desktop
+        && !eff.notify_muted
+        && !kls_core::control::in_windows(&quiet, day, minute)
+        && kls_readiness::settings::load(core).await.notify
+}
+
+/// Raises one notice per burst of readiness runs (several machines
+/// reporting within a few seconds) that found new or reopened actions.
+/// Runs that found nothing new stay silent.
+fn start_readiness_notes(core: Core, links: mpsc::UnboundedSender<String>) {
+    const COALESCE: std::time::Duration = std::time::Duration::from_secs(10);
+    let run_of = |ev: &kls_store::Event| -> Option<ReadinessRun> {
+        if ev.kind != kls_readiness::kinds::RUN_FINISHED {
+            return None;
+        }
+        let d: serde_json::Value = serde_json::from_str(&ev.data_json).ok()?;
+        let n = d["new"].as_i64().unwrap_or(0);
+        let r = d["reopened"].as_i64().unwrap_or(0);
+        (n + r > 0).then(|| {
+            (
+                d["hostname"].as_str().unwrap_or("a machine").to_string(),
+                n,
+                r,
+            )
+        })
+    };
+    tokio::spawn(async move {
+        let mut bus = core.subscribe();
+        loop {
+            let first = match bus.recv().await {
+                Ok(ev) => run_of(&ev),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => None,
+                Err(_) => return,
+            };
+            let Some(first) = first else { continue };
+            let mut runs = vec![first];
+            let until = tokio::time::Instant::now() + COALESCE;
+            while let Ok(got) = tokio::time::timeout_at(until, bus.recv()).await {
+                match got {
+                    Ok(ev) => runs.extend(run_of(&ev)),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(_) => return,
+                }
+            }
+            if let Some(n) = readiness_note(&runs)
+                && readiness_allowed(&core).await
+            {
+                show(&n, links.clone());
+            }
+        }
+    });
+}
+
 /// Watches the bus for what needs you and raises OS notifications; a click
 /// sends the item's link to `links`. Items present at start are not
 /// announced.
 pub fn start_notifications(core: Core, links: mpsc::UnboundedSender<String>) {
+    start_readiness_notes(core.clone(), links.clone());
     tokio::spawn(async move {
         let mut bus = core.subscribe();
         let mut seen: HashSet<String> = needs_notes(&core)
@@ -873,6 +976,38 @@ mod tests {
         assert_eq!(parse_link("keleustes://"), Some((Screen::Cockpit, None)));
         assert_eq!(parse_link("keleustes://nowhere"), None);
         assert_eq!(percent_decode("a%2"), "a%2");
+    }
+
+    #[test]
+    fn readiness_notes_summarise_a_burst() {
+        // Nothing new: no notice.
+        assert_eq!(readiness_note(&[("box".into(), 0, 0)]), None);
+        assert_eq!(readiness_note(&[]), None);
+        let n = readiness_note(&[("box".into(), 1, 0)]).unwrap();
+        assert_eq!(n.summary, "1 new readiness action");
+        assert_eq!(n.link, "keleustes://readiness");
+        assert!(n.body.starts_with("On box."), "{}", n.body);
+        let n = readiness_note(&[
+            ("a".into(), 2, 0),
+            ("b".into(), 0, 1),
+            ("c".into(), 0, 0),
+            ("a".into(), 1, 0),
+        ])
+        .unwrap();
+        assert_eq!(n.summary, "4 new readiness actions");
+        assert!(
+            n.body.starts_with("On 2 machines: a, b (1 came back"),
+            "{}",
+            n.body
+        );
+        assert_eq!(
+            parse_link("keleustes://readiness"),
+            Some((Screen::Readiness, None))
+        );
+        assert_eq!(
+            parse_link("keleustes://readiness/machines"),
+            Some((Screen::Readiness, Some("machines".into())))
+        );
     }
 
     #[test]

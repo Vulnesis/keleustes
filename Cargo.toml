@@ -20,6 +20,8 @@ kls-engine = { path = "crates/kls-engine" }
 kls-libsearch = { path = "crates/kls-libsearch" }
 kls-llm-presets = { path = "crates/kls-llm-presets" }
 kls-broker = { path = "crates/kls-broker" }
+kls-scan = { path = "crates/kls-scan" }
+kls-readiness = { path = "crates/kls-readiness" }
 
 anyhow = "1"
 thiserror = "2"

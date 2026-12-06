@@ -28,8 +28,10 @@ pub struct Svc {
 }
 
 /// The service, for `Hub::serve` (docs/gaps/host-proto-request.md R1).
+/// A readiness report from a machine with thousands of clones runs to a few
+/// megabytes; the default 4 MiB limit would refuse it.
 pub fn service(hub: Hub) -> HostServer<Svc> {
-    HostServer::new(Svc { hub })
+    HostServer::new(Svc { hub }).max_decoding_message_size(32 << 20)
 }
 
 type ActionStream = Pin<Box<dyn Stream<Item = Result<pb::HostAction, Status>> + Send + 'static>>;
@@ -71,6 +73,37 @@ impl Host for Svc {
         progress_for(&self.hub, &node_id, req.into_inner()).await?;
         Ok(Response::new(pb::Ok {}))
     }
+
+    async fn readiness(
+        &self,
+        req: Request<pb::ReadinessReport>,
+    ) -> Result<Response<pb::ReadinessAck>, Status> {
+        let (node_id, kind) =
+            crate::server::authenticate_kinds(&self.hub, &req, &["node", "broker", "keleustes"])
+                .await?;
+        readiness_for(&self.hub, &node_id, &kind, req.into_inner())
+            .await
+            .map(Response::new)
+    }
+}
+
+/// `Host.Readiness` for an authenticated node of `kind`.
+pub async fn readiness_for(
+    hub: &Hub,
+    node_id: &str,
+    kind: &str,
+    report: pb::ReadinessReport,
+) -> Result<pb::ReadinessAck, Status> {
+    kls_readiness::remote::receive(hub.core(), report, node_id, kind)
+        .await
+        .map_err(|e| {
+            let m = format!("{e:#}");
+            if m.contains("machine key") || m.contains("too many") {
+                Status::invalid_argument(m)
+            } else {
+                internal(e)
+            }
+        })
 }
 
 /// `Host.Report` for an authenticated node.

@@ -1,0 +1,23 @@
+[package]
+name = "kls-scan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Keleustes readiness scanner: git repositories, CI tools, forge CLI sign-in and signing setup on one machine"
+
+[dependencies]
+serde_json.workspace = true
+tonic.workspace = true
+kls-proto.workspace = true
+anyhow.workspace = true
+tokio = { workspace = true, features = ["process", "io-util"] }
+futures.workspace = true
+tracing.workspace = true
+serde_norway.workspace = true
+sha2.workspace = true
+hex.workspace = true
+base64.workspace = true
+prost.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

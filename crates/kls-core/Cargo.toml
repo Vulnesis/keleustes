@@ -23,6 +23,7 @@ serde_norway.workspace = true
 jiff.workspace = true
 reqwest.workspace = true
 kls-llm-presets.workspace = true
+kls-scan.workspace = true
 regex.workspace = true
 ed25519-dalek.workspace = true
 rand.workspace = true
