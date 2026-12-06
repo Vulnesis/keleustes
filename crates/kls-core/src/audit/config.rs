@@ -749,8 +749,12 @@ pub fn notify_allows(level: &str, kind: &str) -> bool {
             | "factory.mode"
             | "session.lost"
             | "github.quota.escalated"
+            | "route.parked"
+            | "route.failed"
+            | "credit.exhausted"
     );
     let hold_or_budget = kind.starts_with("budget.")
+        || kind == "credit.low"
         || matches!(kind, "run.held" | "factory.refused" | "run.notify")
         || kind == "run.failed";
     match level {

@@ -10,6 +10,7 @@ kls-core.workspace = true
 kls-store.workspace = true
 kls-forge.workspace = true
 kls-readiness.workspace = true
+kls-router.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

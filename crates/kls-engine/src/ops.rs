@@ -1437,7 +1437,37 @@ pub async fn unblock_step(core: &Core, step_id: &str, pass: bool, note: &str) ->
     }
     let mut details: Value = serde_json::from_str(&st.details_json).unwrap_or_else(|_| json!({}));
     details["unblocked"] = json!({ "by": OWNER, "pass": pass, "note": note.trim() });
-    let u = if st.error == "deferred:no_host" && pass {
+    if st.error == crate::exec::ROUTE_WAIT
+        && let Some(item) = s.route_item_for("workflow", &st.id).await?
+        && kls_store::router::ROUTE_OPEN.contains(&item.state.as_str())
+    {
+        // Retry routes the item again now; give up cancels it and fails
+        // the step (`unrouted_cancelled`).
+        if pass {
+            kls_router::queue::retry(core, &item.id, OWNER).await?;
+        } else {
+            kls_router::queue::cancel(core, &item.id, OWNER).await?;
+            let u = StepUpdate {
+                status: Some("failed".into()),
+                error: Some("unrouted_cancelled".into()),
+                details_json: Some(details.to_string()),
+                wake_at: Some(None),
+                finished: true,
+                ..Default::default()
+            };
+            if !s.update_step(&st.id, &["waiting"], &u).await? {
+                return Err(EngineError::BadState("the step changed; try again".into()).into());
+            }
+            core.emit(
+                kinds::RUN_STEP,
+                &st.run_id,
+                &json!({ "stepId": st.id, "nodeId": st.node_id, "action": "unblock", "pass": false, "wake": true }),
+            )
+            .await?;
+            return Ok(());
+        }
+    }
+    let u = if (st.error == "deferred:no_host" || st.error == crate::exec::ROUTE_WAIT) && pass {
         // Try again now.
         StepUpdate {
             status: Some("pending".into()),

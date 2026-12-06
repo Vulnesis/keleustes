@@ -23,6 +23,7 @@ kls-broker = { path = "crates/kls-broker" }
 kls-scan = { path = "crates/kls-scan" }
 kls-readiness = { path = "crates/kls-readiness" }
 kls-recommend = { path = "crates/kls-recommend" }
+kls-router = { path = "crates/kls-router" }
 
 anyhow = "1"
 thiserror = "2"

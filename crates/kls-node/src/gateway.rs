@@ -166,7 +166,7 @@ impl Hub {
         )
         .await;
         let load = store.open_jobs_by_node().await?;
-        let mut best: Option<(i64, String)> = None;
+        let mut fit: Vec<(i64, String)> = Vec::new();
         for n in store.nodes().await? {
             if !online.contains(&n.id)
                 || !runs_kind(&n.host.capabilities.job_kinds, kind)
@@ -179,14 +179,24 @@ impl Hub {
                 .find(|(id, _)| *id == n.id)
                 .map(|(_, c)| *c)
                 .unwrap_or(0);
-            if best
-                .as_ref()
-                .is_none_or(|(bl, bid)| (l, &n.id) < (*bl, bid))
-            {
-                best = Some((l, n.id));
-            }
+            fit.push((l, n.id));
         }
-        best.map(|(_, id)| id)
+        // Fewest open jobs first, then the routing queue's score (plan
+        // windows, slots, hardware) reorders when it runs here.
+        fit.sort();
+        let ask = kls_core::gateway::PlaceAsk {
+            dispatch: "job".into(),
+            job_kind: kind.into(),
+            provider: needs.provider.clone().unwrap_or_default(),
+            ..Default::default()
+        };
+        let ranked = self
+            .core()
+            .rank_nodes(&ask, fit.into_iter().map(|(_, id)| id).collect())
+            .await;
+        ranked
+            .into_iter()
+            .next()
             .with_context(|| format!("no online node can run this job ({})", describe(needs)))
     }
 }

@@ -63,6 +63,9 @@ pub enum CheckpointKind {
     DeployGate,
     /// A step that waits on a node coming online.
     NoNode,
+    /// Work nothing can take now (every host, harness or model refused):
+    /// retry, route it where you choose, or give up.
+    Unrouted,
     /// A paused run.
     Paused,
     /// A session asked a question.
@@ -96,13 +99,14 @@ pub enum CheckpointKind {
 }
 
 impl CheckpointKind {
-    pub const ALL: [CheckpointKind; 18] = [
+    pub const ALL: [CheckpointKind; 19] = [
         CheckpointKind::Approval,
         CheckpointKind::Gate,
         CheckpointKind::DeployGate,
         CheckpointKind::CardHeld,
         CheckpointKind::Question,
         CheckpointKind::HostHandoff,
+        CheckpointKind::Unrouted,
         CheckpointKind::NoNode,
         CheckpointKind::Paused,
         CheckpointKind::PullReady,
@@ -123,6 +127,7 @@ impl CheckpointKind {
             CheckpointKind::Gate => "Gate",
             CheckpointKind::DeployGate => "Deploy gate",
             CheckpointKind::NoNode => "Waiting for a node",
+            CheckpointKind::Unrouted => "Nothing to route to",
             CheckpointKind::Paused => "Paused run",
             CheckpointKind::Question => "Question",
             CheckpointKind::PullReview => "Review",
@@ -154,6 +159,7 @@ impl CheckpointKind {
             CheckpointKind::Approval
                 | CheckpointKind::Gate
                 | CheckpointKind::NoNode
+                | CheckpointKind::Unrouted
                 | CheckpointKind::Paused
         )
     }
@@ -165,6 +171,7 @@ impl CheckpointKind {
             CheckpointKind::Gate => "gate",
             CheckpointKind::DeployGate => "deploy_gate",
             CheckpointKind::NoNode => "no_node",
+            CheckpointKind::Unrouted => "unrouted",
             CheckpointKind::Paused => "paused",
             CheckpointKind::Question => "question",
             CheckpointKind::PullReview => "pr_review",
@@ -357,6 +364,7 @@ impl Core {
                     }
                     "deferred:gate" => CheckpointKind::Gate,
                     "deferred:no_host" => CheckpointKind::NoNode,
+                    "deferred:route" => CheckpointKind::Unrouted,
                     _ => continue,
                 };
                 let mut c = base(
@@ -367,6 +375,18 @@ impl Core {
                 );
                 c.step_id = Some(st.id.clone());
                 c.reason = st.error.clone();
+                if kind == CheckpointKind::Unrouted {
+                    // Why nothing could take it, in the router's words.
+                    let d: serde_json::Value =
+                        serde_json::from_str(&st.details_json).unwrap_or_default();
+                    if let Some(why) = d
+                        .get("why")
+                        .and_then(|w| w.as_str())
+                        .filter(|w| !w.is_empty())
+                    {
+                        c.reason = why.to_string();
+                    }
+                }
                 out.push(c);
             }
         }

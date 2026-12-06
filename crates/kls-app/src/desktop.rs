@@ -85,6 +85,7 @@ pub fn parse_link(url: &str) -> Option<(Screen, Option<String>)> {
         "workflow" => Screen::Workflows,
         "approvals" | "approval" | "needs" => Screen::Checkpoints,
         "conflict" => Screen::Conflicts,
+        "route" | "queue" => Screen::Routing,
         h => *Screen::ALL
             .iter()
             .find(|s| s.title().to_ascii_lowercase() == h)?,
@@ -641,11 +642,141 @@ fn start_readiness_notes(core: Core, links: mpsc::UnboundedSender<String>) {
     });
 }
 
+/// Work that parked (title, why, item id).
+type ParkedItem = (String, String, String);
+
+/// One notice for work nothing could take (however many items parked in
+/// the burst); `None` for none.
+pub fn route_note(items: &[ParkedItem]) -> Option<Note> {
+    let (title, why, id) = items.first()?;
+    let (summary, body, link) = if items.len() == 1 {
+        (
+            format!("Nothing can take “{title}” now"),
+            format!("{why}. Open to retry, route it to a host, or give up."),
+            format!("keleustes://routing/{id}"),
+        )
+    } else {
+        (
+            format!("{} items are waiting for a host", items.len()),
+            format!(
+                "“{title}”: {why}; and {} more. Open to route them.",
+                items.len() - 1
+            ),
+            "keleustes://routing".into(),
+        )
+    };
+    Some(Note {
+        key: format!("route|{}", kls_store::now_ms()),
+        summary,
+        body,
+        link,
+    })
+}
+
+/// A provider's credit ran low or out.
+pub fn credit_note(provider: &str, change: &str, left: f64) -> Option<Note> {
+    let (summary, body) = match change {
+        "low" => (
+            format!("{provider} credit is low"),
+            format!("${left:.2} left. Top it up, or work routes to other providers."),
+        ),
+        "exhausted" => (
+            format!("{provider} is out of credit"),
+            "Work that needs it waits or routes to other providers until you top it up."
+                .to_string(),
+        ),
+        _ => return None,
+    };
+    Some(Note {
+        key: format!("credit|{provider}|{}", kls_store::now_ms()),
+        summary,
+        body,
+        link: "keleustes://routing/capacity".into(),
+    })
+}
+
+async fn desktop_allowed(core: &Core) -> bool {
+    let Ok(eff) = kls_core::audit::config::Effective::load(core).await else {
+        return false;
+    };
+    let quiet = kls_core::control::parse_windows(&eff.notify_quiet).unwrap_or_default();
+    let (day, minute) = kls_core::control::local_slot(kls_store::now_ms(), &eff.schedules_tz);
+    eff.notify_desktop && !eff.notify_muted && !kls_core::control::in_windows(&quiet, day, minute)
+}
+
+/// Raises one notice per burst of parked work (`notify.routing`), and one
+/// per credit running low or out.
+fn start_route_notes(core: Core, links: mpsc::UnboundedSender<String>) {
+    const COALESCE: std::time::Duration = std::time::Duration::from_secs(10);
+    let parked_of = |ev: &kls_store::Event| -> Option<ParkedItem> {
+        if ev.kind != kls_router::events::PARKED {
+            return None;
+        }
+        let d: serde_json::Value = serde_json::from_str(&ev.data_json).ok()?;
+        Some((
+            d["title"]
+                .as_str()
+                .filter(|t| !t.is_empty())
+                .unwrap_or("work")
+                .to_string(),
+            d["why"]
+                .as_str()
+                .unwrap_or("every host refused it")
+                .to_string(),
+            ev.subject.clone(),
+        ))
+    };
+    tokio::spawn(async move {
+        let mut bus = core.subscribe();
+        loop {
+            let ev = match bus.recv().await {
+                Ok(ev) => ev,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => return,
+            };
+            if ev.kind == kls_router::events::CREDIT_LOW
+                || ev.kind == kls_router::events::CREDIT_EXHAUSTED
+            {
+                let d: serde_json::Value = serde_json::from_str(&ev.data_json).unwrap_or_default();
+                if let Some(n) = credit_note(
+                    &ev.subject,
+                    d["change"].as_str().unwrap_or(""),
+                    d["balanceUsd"].as_f64().unwrap_or(0.0),
+                ) && desktop_allowed(&core).await
+                    && kls_router::settings::notify_on(&core).await
+                {
+                    show(&n, links.clone());
+                }
+                continue;
+            }
+            let Some(first) = parked_of(&ev) else {
+                continue;
+            };
+            let mut items = vec![first];
+            let until = tokio::time::Instant::now() + COALESCE;
+            while let Ok(got) = tokio::time::timeout_at(until, bus.recv()).await {
+                match got {
+                    Ok(ev) => items.extend(parked_of(&ev)),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(_) => return,
+                }
+            }
+            if let Some(n) = route_note(&items)
+                && desktop_allowed(&core).await
+                && kls_router::settings::notify_on(&core).await
+            {
+                show(&n, links.clone());
+            }
+        }
+    });
+}
+
 /// Watches the bus for what needs you and raises OS notifications; a click
 /// sends the item's link to `links`. Items present at start are not
 /// announced.
 pub fn start_notifications(core: Core, links: mpsc::UnboundedSender<String>) {
     start_readiness_notes(core.clone(), links.clone());
+    start_route_notes(core.clone(), links.clone());
     tokio::spawn(async move {
         let mut bus = core.subscribe();
         let mut seen: HashSet<String> = needs_notes(&core)
@@ -976,6 +1107,30 @@ mod tests {
         assert_eq!(parse_link("keleustes://"), Some((Screen::Cockpit, None)));
         assert_eq!(parse_link("keleustes://nowhere"), None);
         assert_eq!(percent_decode("a%2"), "a%2");
+    }
+
+    #[test]
+    fn route_notes_name_the_work_and_why() {
+        assert_eq!(route_note(&[]), None);
+        let one =
+            route_note(&[("fix typo".into(), "no host is online".into(), "i1".into())]).unwrap();
+        assert_eq!(one.summary, "Nothing can take “fix typo” now");
+        assert!(one.body.starts_with("no host is online."), "{}", one.body);
+        assert_eq!(one.link, "keleustes://routing/i1");
+        let many = route_note(&[
+            ("a".into(), "full".into(), "i1".into()),
+            ("b".into(), "full".into(), "i2".into()),
+        ])
+        .unwrap();
+        assert_eq!(many.summary, "2 items are waiting for a host");
+        assert_eq!(many.link, "keleustes://routing");
+        assert!(
+            credit_note("anthropic", "low", 3.5)
+                .unwrap()
+                .body
+                .starts_with("$3.50 left")
+        );
+        assert!(credit_note("anthropic", "set", 3.5).is_none());
     }
 
     #[test]

@@ -37,16 +37,18 @@ pub enum Screen {
     Library,
     Models,
     Readiness,
+    Routing,
     Fleet,
     Settings,
 }
 
 impl Screen {
-    pub const ALL: [Screen; 22] = [
+    pub const ALL: [Screen; 23] = [
         Screen::Cockpit,
         Screen::Events,
         Screen::Board,
         Screen::Checkpoints,
+        Screen::Routing,
         Screen::Workforce,
         Screen::Sessions,
         Screen::Workflows,
@@ -76,6 +78,7 @@ impl Screen {
                 Screen::Events,
                 Screen::Board,
                 Screen::Checkpoints,
+                Screen::Routing,
                 Screen::Workforce,
                 Screen::Sessions,
                 Screen::Workflows,
@@ -131,6 +134,7 @@ impl Screen {
             Screen::Library => icons::BOOKS,
             Screen::Models => icons::CPU,
             Screen::Readiness => icons::LIST_CHECKS,
+            Screen::Routing => icons::TRAY,
             Screen::Fleet => icons::HARD_DRIVES,
             Screen::Settings => icons::GEAR_SIX,
         }
@@ -158,6 +162,7 @@ impl Screen {
             Screen::Library => "Library",
             Screen::Models => "Local models",
             Screen::Readiness => "Readiness",
+            Screen::Routing => "Routing",
             Screen::Fleet => "Fleet",
             Screen::Settings => "Settings",
         }
@@ -187,6 +192,7 @@ impl Screen {
             Screen::Library => library::READY,
             Screen::Models => models::READY,
             Screen::Readiness => readiness::READY,
+            Screen::Routing => routing::READY,
             Screen::Settings => settings::READY,
         }
     }
@@ -242,6 +248,7 @@ struct Screens {
     library: screens::library::Screen,
     models: screens::models::Screen,
     readiness: screens::readiness::Screen,
+    routing: screens::routing::Screen,
     settings: screens::settings::Screen,
 }
 
@@ -324,6 +331,10 @@ macro_rules! each_screen {
                 let $s = &mut $self.readiness;
                 $body
             }
+            Screen::Routing => {
+                let $s = &mut $self.routing;
+                $body
+            }
             Screen::Settings => {
                 let $s = &mut $self.settings;
                 $body
@@ -356,6 +367,7 @@ impl Screens {
             library: library::Screen::new(m),
             models: models::Screen::new(m),
             readiness: readiness::Screen::new(m),
+            routing: routing::Screen::new(m),
             settings: settings::Screen::new(m),
         }
     }

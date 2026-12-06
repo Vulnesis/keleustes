@@ -3234,6 +3234,7 @@ dependencies = [
  "kls-proto",
  "kls-readiness",
  "kls-recommend",
+ "kls-router",
  "kls-scan",
  "kls-store",
  "kls-ui",
@@ -3333,6 +3334,7 @@ dependencies = [
  "kls-core",
  "kls-forge",
  "kls-readiness",
+ "kls-router",
  "kls-store",
  "serde",
  "serde_json",
@@ -3487,6 +3489,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "kls-router"
+version = "0.1.0-rc.13"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "hex",
+ "kls-core",
+ "kls-readiness",
+ "kls-store",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "kls-scan"
 version = "0.1.0-rc.13"
 dependencies = [
@@ -3540,6 +3562,7 @@ dependencies = [
  "kls-llm-presets",
  "kls-node",
  "kls-readiness",
+ "kls-router",
  "kls-store",
  "png",
  "serde_json",

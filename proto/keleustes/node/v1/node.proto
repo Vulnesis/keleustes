@@ -414,6 +414,27 @@ message HostStatus {
   // Provider plan windows on this host (row 48): routing skips a host
   // whose window is nearly used.
   repeated PlanLimit plan_limits = 5;
+  // The machine now (cores, load, memory, disk, GPUs): routing keeps work off
+  // an overloaded host. Unset from a belai too old to report it.
+  MachineStats machine = 6;
+}
+
+// A host's resources at one moment. Sizes are bytes; load is the 1-minute
+// load average.
+message MachineStats {
+  uint32 cpu_count = 1;
+  double load1 = 2;
+  uint64 ram_total = 3;
+  uint64 ram_free = 4;
+  uint64 disk_free = 5;
+  repeated MachineGpu gpus = 6;
+}
+
+message MachineGpu {
+  string name = 1;
+  uint64 vram_total = 2;
+  uint64 vram_free = 3;
+  uint32 util_pct = 4;
 }
 
 message WorkerStatus {
@@ -1678,7 +1699,7 @@ message HarnessTiming {
 // One provider plan window (belai internal/budget planlimit/intel).
 message PlanLimit {
   string provider = 1;
-  // "5h", "7d", "rpm", "tpm".
+  // "5h", "1d" (daily), "7d", "30d" (monthly), "rpm", "tpm".
   string window = 2;
   // 0..1 of the window used.
   double used_fraction = 3;
