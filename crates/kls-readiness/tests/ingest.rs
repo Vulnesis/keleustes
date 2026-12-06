@@ -73,6 +73,7 @@ fn report(
             ..Default::default()
         }],
         keys: vec![],
+        machine_context: None,
         git_global: Some(pb::ReadinessGitConfig {
             user_name: "Ada".into(),
             user_email: "ada@x.com".into(),
@@ -333,4 +334,54 @@ async fn dismissed_actions_stay_dismissed() {
             .state,
         "open"
     );
+}
+
+/// Repository and machine context are stored with the snapshot, and a
+/// reporter that sends none (an older belai) keeps what was stored.
+#[tokio::test]
+async fn context_is_stored_and_kept_from_older_reporters() {
+    let (core, _d) = core().await;
+    let who = main_reporter();
+    let mut with = repo("~/a", &[]);
+    with.context = Some(pb::ReadinessRepoContext {
+        manifests: vec![pb::ReadinessManifest {
+            path: "package.json".into(),
+            r#type: "package.json".into(),
+            ecosystem: "npm".into(),
+            lock: false,
+        }],
+        hooks: Some(pb::ReadinessGitHooks {
+            managers: vec!["lefthook".into()],
+            hooks: vec![pb::ReadinessHook {
+                event: "pre-commit".into(),
+                source: "lefthook".into(),
+                tokens: vec!["vulnesis".into()],
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let mut r1 = report("m1", vec![with], &[], true);
+    r1.machine_context = Some(pb::ReadinessMachineContext {
+        package_firewall: vec!["npm".into()],
+        ..Default::default()
+    });
+    ingest(&core, &r1, &who, opts()).await.unwrap();
+
+    let check = |rows: Vec<kls_store::readiness::ReadinessRepoRow>| {
+        let a = ingest::repo_from_row(&rows[0]);
+        assert!(a.context.known);
+        assert_eq!(a.context.ecosystems(), vec!["npm"]);
+        assert!(a.context.hooks.runs("pre-commit", |t| t == "vulnesis"));
+    };
+    check(core.store().readiness_repos("m1", false).await.unwrap());
+
+    // The same repository from a reporter without context support.
+    let r2 = report("m1", vec![repo("~/a", &[])], &[], true);
+    ingest(&core, &r2, &who, opts()).await.unwrap();
+    check(core.store().readiness_repos("m1", false).await.unwrap());
+    let host = core.store().readiness_host("m1").await.unwrap().unwrap();
+    let m: kls_readiness::context::MachineContext =
+        serde_json::from_str(&host.machine_json).unwrap();
+    assert_eq!(m.package_firewall, vec!["npm"]);
 }

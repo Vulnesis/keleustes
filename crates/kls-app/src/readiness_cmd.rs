@@ -68,6 +68,50 @@ impl ReadinessCmd {
     }
 }
 
+/// One line of what a repository is built with, for `readiness repos`.
+fn context_line(c: &kls_readiness::context::RepoContext) -> String {
+    let list = |v: Vec<&str>| {
+        if v.is_empty() {
+            "-".to_string()
+        } else {
+            v.join(",")
+        }
+    };
+    let langs: Vec<&str> = c
+        .languages
+        .iter()
+        .take(3)
+        .map(|l| l.name.as_str())
+        .collect();
+    let tests: Vec<&str> = c.test_suites.iter().map(|s| s.name.as_str()).collect();
+    let scanners: Vec<&str> = {
+        let mut v: Vec<&str> = c.scanners.iter().map(|s| s.tool.as_str()).collect();
+        v.dedup();
+        v
+    };
+    let mut hooks: Vec<String> = c
+        .hooks
+        .hooks
+        .iter()
+        .map(|h| format!("{}({})", h.event, h.source))
+        .collect();
+    hooks.dedup();
+    format!(
+        "langs {}  deps {}  iac {}  tests {}  scanners {}  hooks {}  clouds {}",
+        list(langs),
+        list(c.ecosystems()),
+        list(c.iac_kinds()),
+        list(tests),
+        list(scanners),
+        if hooks.is_empty() {
+            "-".into()
+        } else {
+            hooks.join(",")
+        },
+        list(c.clouds.iter().map(String::as_str).collect()),
+    )
+}
+
 fn short(s: &str) -> &str {
     &s[..s.len().min(10)]
 }
@@ -290,6 +334,9 @@ pub async fn run(core: &Core, cmd: &ReadinessCmd, ctx: &Ctx) -> Result<Done> {
                         n(&m.pulls),
                         n(&m.issues)
                     ));
+                }
+                if r.context.known {
+                    ctx.out(format!("    {}", context_line(&r.context)));
                 }
                 out.push(serde_json::to_value(&r)?);
             }

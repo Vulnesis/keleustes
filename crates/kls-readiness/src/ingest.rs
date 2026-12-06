@@ -79,6 +79,7 @@ pub fn repo_from_row(r: &ReadinessRepoRow) -> Repo {
         git: serde_json::from_str(&r.git_json).unwrap_or_default(),
         commits: serde_json::from_str(&r.commits_json).unwrap_or_default(),
         ci: serde_json::from_str(&r.ci_json).unwrap_or_default(),
+        context: serde_json::from_str(&r.context_json).unwrap_or_default(),
     }
 }
 
@@ -106,6 +107,7 @@ fn row_from_repo(
         git_json: js(&r.git),
         commits_json: js(&r.commits),
         ci_json: js(&r.ci),
+        context_json: js(&r.context),
         first_seen_at: prev.map_or(last_seen_at, |p| p.first_seen_at),
         last_seen_at,
         last_seen_generation: generation,
@@ -264,11 +266,20 @@ pub async fn ingest(
     let stored_by: HashMap<&str, &ReadinessRepoRow> =
         stored.iter().map(|r| (r.path.as_str(), r)).collect();
     let mut f: Facts = facts::from_report(report, who.local);
+    // An older reporter sends no machine context: keep the last one.
+    if report.machine_context.is_none()
+        && let Some(h) = &host_prev
+    {
+        f.machine = serde_json::from_str(&h.machine_json).unwrap_or_default();
+    }
     let reported: HashSet<String> = f.repos.iter().map(|r| r.path.clone()).collect();
     // Keep the forge items last found for each remote until looked up again.
     for r in &mut f.repos {
         if let Some(old) = stored_by.get(r.path.as_str()) {
             let old = repo_from_row(old);
+            if !r.context.known {
+                r.context = old.context.clone();
+            }
             for m in &mut r.remotes {
                 if let Some(om) = old
                     .remotes
@@ -350,6 +361,7 @@ pub async fn ingest(
             git_global_json: js(&f.git_global),
             keys_json: js(&f.keys),
             forge_clis_json: js(&f.forge_clis),
+            machine_json: js(&f.machine),
             notes_json: js(&scope.notes),
             first_seen_at: host_prev.as_ref().map_or(now, |h| h.first_seen_at),
             updated_at: now,

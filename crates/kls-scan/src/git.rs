@@ -39,7 +39,7 @@ pub async fn read_repo(git: &Path, dir: &Path, commits: usize) -> pb::ReadinessR
     let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
     let log_format = "--format=%H%x1f%ae%x1f%ce%x1f%G?%x1f%GK%x1f%ct%x1e".to_string();
     let n = format!("-n{}", commits.max(1));
-    let (head, branch, refs, remotes, config, status, log) = tokio::join!(
+    let (head, branch, refs, remotes, config, status, log, hooks_dir, hooks_path) = tokio::join!(
         g(s(&["rev-parse", "--verify", "-q", "HEAD"])),
         g(s(&["symbolic-ref", "-q", "--short", "HEAD"])),
         g(s(&[
@@ -57,9 +57,28 @@ pub async fn read_repo(git: &Path, dir: &Path, commits: usize) -> pb::ReadinessR
                 g(vec!["log".into(), n.clone(), log_format.clone()]).await
             }
         },
+        g(s(&["rev-parse", "--git-path", "hooks"])),
+        g(s(&["config", "--get", "core.hooksPath"])),
     );
     let ok = |o: Option<crate::exec::Out>| o.filter(|o| o.ok).map(|o| o.stdout);
     let branch = ok(branch).map(|b| b.trim().to_string()).unwrap_or_default();
+    let hooks_path = ok(hooks_path)
+        .map(|h| h.trim().to_string())
+        .unwrap_or_default();
+    // Relative to the working tree when git prints a relative path.
+    let hooks_dir = ok(hooks_dir)
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
+        .map(|h| dir.join(h));
+    let context = {
+        let dir = dir.to_path_buf();
+        let hooks_path = hooks_path.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::context::read_repo(&dir, hooks_dir.as_deref(), &hooks_path)
+        })
+        .await
+        .ok()
+    };
     pb::ReadinessRepo {
         path: crate::machine::home_rel(dir),
         worktree: std::fs::symlink_metadata(dir.join(".git")).is_ok_and(|m| m.is_file()),
@@ -72,6 +91,7 @@ pub async fn read_repo(git: &Path, dir: &Path, commits: usize) -> pb::ReadinessR
         git: Some(config_from(&ok(config).unwrap_or_default())),
         commits: ok(log).map(|s| parse_log(&s)).unwrap_or_default(),
         ci: crate::ci::read_repo(dir),
+        context,
     }
 }
 
