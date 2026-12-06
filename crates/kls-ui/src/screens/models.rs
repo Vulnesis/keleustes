@@ -402,10 +402,12 @@ impl Screen {
                                 } else {
                                     0.0
                                 };
-                                kit::meter(ui, frac, p.cyan);
-                                ui.label(
+                                kit::meter_with(
+                                    ui,
+                                    frac,
+                                    p.cyan,
                                     RichText::new(format!(
-                                        "{} / {} GiB",
+                                        "{} / {} GiB used",
                                         used >> 30,
                                         g.vram_total >> 30
                                     ))
@@ -891,6 +893,12 @@ impl Screen {
                     });
                 }
                 ui.add_space(8.0);
+                // With one broker (the usual case) there is nothing to choose.
+                if !data.brokers.iter().any(|b| b.id == lib.broker)
+                    && let Some(b) = data.brokers.first()
+                {
+                    lib.broker = b.id.clone();
+                }
                 ui.label(RichText::new("Pull a model").strong());
                 ui.horizontal_wrapped(|ui| {
                     for b in &data.brokers {
@@ -978,21 +986,23 @@ impl Screen {
                                     kit::chip(ui, "gated: needs an HF token", p.amber);
                                 }
                             });
-                            for (i, a) in c.artifacts.iter().enumerate() {
-                                let label = format!(
-                                    "{:?} {} · {}{}",
-                                    a.format,
-                                    a.quant,
-                                    gib(a.size()),
-                                    if a.mmproj.is_some() { " · vision" } else { "" }
-                                );
-                                if kit::pick_chip(ui, &label, lib.artifact == Some(i), p.cyan)
-                                    .clicked()
-                                {
-                                    lib.artifact = Some(i);
-                                    *lib.preview.lock().unwrap() = None;
+                            ui.horizontal_wrapped(|ui| {
+                                for (i, a) in c.artifacts.iter().enumerate() {
+                                    let label = format!(
+                                        "{} {} · {}{}",
+                                        format!("{:?}", a.format).to_uppercase(),
+                                        a.quant,
+                                        gib(a.size()),
+                                        if a.mmproj.is_some() { " · vision" } else { "" }
+                                    );
+                                    if kit::pick_chip(ui, &label, lib.artifact == Some(i), p.cyan)
+                                        .clicked()
+                                    {
+                                        lib.artifact = Some(i);
+                                        *lib.preview.lock().unwrap() = None;
+                                    }
                                 }
-                            }
+                            });
                             if let Some(a) = lib.artifact.and_then(|i| c.artifacts.get(i))
                                 && ui.button("Preview download").clicked()
                             {
