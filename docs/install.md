@@ -294,6 +294,31 @@ Debian and Ubuntu). Installers (deb, AppImage, pacman, dmg, msi, NSIS,
 rpm) build locally with `just package` and `just package-rpm`; releases
 do not ship them yet.
 
+## When Keleustes can't start: the port is taken
+
+Keleustes listens for hosts on `node.listen_addr` (`0.0.0.0:7443` by
+default), and only one program can hold that port. Most often the holder is
+another Keleustes: one started with `--headless` in a terminal, or an older
+copy still running after an upgrade.
+
+Opened with a window, Keleustes then shows a small window instead of exiting.
+It names the holder (found through `/proc` on Linux and `lsof` on macOS; on
+Windows, and for another user's process, it says it cannot see it) and
+offers:
+
+| Option | What it does |
+| --- | --- |
+| Stop the other Keleustes and open here | Only when the holder is Keleustes. Asks it to stop (`SIGTERM`, `taskkill` on Windows), waits up to 10 seconds for the port, then opens. If it does not stop in time, **Force it to stop** appears (`SIGKILL`, `taskkill /F`). |
+| Use port N instead | Saves `node.listen_addr` with the first free port after the taken one, keeping the host part, then opens. Hosts that connect on the old port must be pointed at the new one. |
+| Try again | Checks the port again. The window also checks every 1.5 seconds and opens by itself once the port is free, so stopping the holder from a terminal is enough. |
+| Copy details | Copies the address, the error, the holder's command line and the commands below. |
+| Quit | Exits. Closing the window does the same. |
+
+With `--headless` there is no window: Keleustes exits with an error that names
+the holder, or the command to find it (`ss -ltnp 'sport = :7443'` on Linux,
+`lsof -nP -iTCP:7443 -sTCP:LISTEN` on macOS, `netstat -ano | findstr :7443`
+on Windows), and `keleustes config node.listen_addr HOST:PORT` to move.
+
 ## Uninstall
 
 | Method | Command |
