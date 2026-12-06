@@ -25,6 +25,10 @@ pub struct PendingAsk {
     /// relay_review (#45): the handoff draft, `{"text","direction"}`.
     #[serde(default)]
     pub relay_json: String,
+    /// The issue or pull request the session filed for this question
+    /// (`kls_core::ask_links`). Untrusted until linked.
+    #[serde(default)]
+    pub forge_url: String,
 }
 
 /// What remote input a session admits.

@@ -425,6 +425,10 @@ impl Core {
             c.card_id = x.card_id.clone();
             c.run_id = x.run_id.clone();
             c.session_id = Some(x.id.clone());
+            // The issue or pull request that carries the question.
+            if let Some(l) = crate::ask_links::current(self, &x.id).await? {
+                c.url = l.url;
+            }
             out.push(c);
         }
 

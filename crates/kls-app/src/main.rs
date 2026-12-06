@@ -10,6 +10,7 @@ use kls_core::Core;
 use std::path::PathBuf;
 
 mod ax;
+mod checkpoint_cmd;
 mod cli;
 mod control;
 mod desktop;
@@ -117,6 +118,12 @@ enum Cmd {
     Library {
         #[command(subcommand)]
         cmd: library_cmd::LibraryCmd,
+    },
+    /// Questions sessions wait on: `checkpoint link <ask-id> <url>` ties one
+    /// to the issue or pull request that carries it.
+    Checkpoint {
+        #[command(subcommand)]
+        cmd: checkpoint_cmd::CheckpointCmd,
     },
     /// The routing queue: submit work, see where it went and why, and act
     /// on what waits (retry, route to a host, give up, requeue).
@@ -363,6 +370,7 @@ fn kind_of(cmd: &Cmd) -> (String, bool) {
         Cmd::Readiness { cmd } => (sub("readiness"), cmd.mutating()),
         Cmd::Hook { cmd } => (cmd.kind().into(), true),
         Cmd::Library { cmd } => (cmd.kind().into(), cmd.mutating()),
+        Cmd::Checkpoint { cmd } => (cmd.kind().into(), cmd.mutating()),
         Cmd::Route { cmd } => (sub("route"), cmd.mutating()),
         Cmd::Credit { cmd } => (sub("credit"), cmd.mutating()),
         Cmd::Llm { .. } => (sub("llm"), false),
@@ -380,6 +388,7 @@ async fn run_verb(cmd: &Cmd, core: &Core, hub: &kls_node::Hub, ctx: &ax::Ctx) ->
         Cmd::Readiness { cmd } => readiness_cmd::run(core, cmd, ctx).await,
         Cmd::Hook { cmd } => hook_cmd::run(core, cmd, ctx).await,
         Cmd::Library { cmd } => library_cmd::run(core, cmd, ctx).await,
+        Cmd::Checkpoint { cmd } => checkpoint_cmd::run(core, cmd, ctx).await,
         Cmd::Route { cmd } => route_cmd::run(core, cmd, ctx).await,
         Cmd::Credit { cmd } => route_cmd::run_credit(core, cmd, ctx).await,
         Cmd::Join { token, replace } => satellite::join(core, token.clone(), *replace, ctx).await,
@@ -753,6 +762,12 @@ fn main() -> Result<()> {
     let _library = (!cli.satellite).then(|| {
         let _g = rt.enter();
         kls_core::library_fs::start(&core)
+    });
+    // A member's comment on the issue a question is linked to answers it
+    // (docs/checkpoints.md). Forge comments arrive here, not on a satellite.
+    let _forge_answers = (!cli.satellite).then(|| {
+        let _g = rt.enter();
+        kls_core::ask_links::start(&core)
     });
 
     // belai and the Vulnesis CLI on this machine, and a local `belai rc`

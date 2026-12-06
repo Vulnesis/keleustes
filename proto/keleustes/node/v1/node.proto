@@ -480,7 +480,7 @@ message HostAdvert {
   string os = 2;
   string arch = 3;
   string belai_version = 4;
-  // The host's belai host id (~/.vulnetix/belai/sync/host-id).
+  // The host's belai host id (~/.vulnesis/belai/sync/host-id).
   string host_id = 5;
   Capabilities capabilities = 6;
   // Directories the host offers for dispatched sessions (/trusted).
@@ -915,6 +915,11 @@ message PendingAsk {
   // relay_review: the handoff draft for review, {"text","direction"} (model
   // text: untrusted).
   string relay_json = 8;
+  // The issue or pull request that carries this question (P4), when the
+  // session filed one: https://<forge host>/<owner>/<repo>/(issues|pull)/<n>.
+  // Keleustes checks it is in the session's repository before it links the
+  // checkpoint to it; a trusted comment there then answers the ask.
+  string forge_url = 9;
 }
 
 message AskOption {

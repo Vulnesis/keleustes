@@ -90,7 +90,7 @@ message BelaiFacts {
   // From the self-update cache; may be empty.
   string latest = 3;
   bool update_available = 4;
-  // $BELAI_HOME, home-relative ("~/.vulnetix/belai").
+  // $BELAI_HOME, home-relative ("~/.vulnesis/belai").
   string root = 5;
 }
 

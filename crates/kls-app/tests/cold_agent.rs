@@ -195,6 +195,7 @@ async fn fake_node(chan: Channel) {
             questions_json: String::new(),
             asked_at_ms: kls_store::now_ms(),
             relay_json: String::new(),
+            forge_url: String::new(),
         }),
         accepts: Some(pb::SessionAccepts {
             prompts: true,
