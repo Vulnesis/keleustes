@@ -215,9 +215,44 @@ struct NewSession {
     commit_mode: String,
     /// #53: files and images on a session's first prompt.
     attach: super::attach::AttachBox,
+    /// An Auto start's route item ("" while it is being submitted): the
+    /// router picks the host, harness and model.
+    route_item: Option<String>,
+    /// Why an Auto start waits: nothing could take it yet.
+    route_note: Option<String>,
 }
 
+/// An Auto start submitted: its route item, and why it waits when nothing
+/// could take it.
+type Routed = (String, Option<String>);
+
+/// The Node choice that lets the router pick the host (docs/routing.md).
+const AUTO_NODE: &str = "@auto";
+
 impl NewSession {
+    /// The router picks the host.
+    fn auto(&self) -> bool {
+        self.node_id == AUTO_NODE
+    }
+
+    /// What an Auto start asks the router for.
+    fn route_request(&self) -> kls_router::request::Request {
+        let spec = self.spec();
+        let clone = self.clone.trim();
+        kls_router::request::Request {
+            prompt: spec.prompt,
+            repo: clone.split('@').next().unwrap_or_default().to_string(),
+            cwd: spec.cwd,
+            dispatch: spec.kind,
+            agent: spec.agent,
+            crew: spec.crew,
+            mode: spec.mode,
+            provider: spec.provider,
+            model: spec.model,
+            ..Default::default()
+        }
+    }
+
     /// The dispatch kind: a crew when one is picked, a worker when asked
     /// for with a profile, else a session.
     fn kind(&self) -> &'static str {
@@ -313,6 +348,9 @@ pub struct Screen {
     selected: Arc<Mutex<Option<String>>>,
     /// Result of the dispatch action just run (set from the async action).
     dispatched: Arc<Mutex<Option<Result<String, String>>>>,
+    /// Result of an Auto start: the route item, and why it waits when
+    /// nothing could take it.
+    routed: Arc<Mutex<Option<Result<Routed, String>>>>,
     filter: String,
     state_filter: StateFilter,
     node_filter: String,
@@ -603,6 +641,7 @@ impl Screen {
             dispatches,
             selected,
             dispatched: Arc::default(),
+            routed: Arc::default(),
             filter: String::new(),
             state_filter: StateFilter::Open,
             node_filter: String::new(),
@@ -2380,6 +2419,31 @@ impl Screen {
                 }
             }
         }
+        if let Some(r) = self.routed.lock().unwrap().take()
+            && let Some(n) = self.new.as_mut()
+        {
+            match r {
+                Ok((item, waits)) => {
+                    n.route_item = Some(item);
+                    n.route_note = waits;
+                }
+                Err(e) => {
+                    n.route_item = None;
+                    n.error = Some(e);
+                }
+            }
+        }
+        // An Auto start: the router's dispatch names the route item in its
+        // origin; from there it is followed like any other.
+        if let Some(n) = self.new.as_mut()
+            && n.sent.is_none()
+            && n.route_note.is_none()
+            && let Some(item) = n.route_item.as_deref().filter(|i| !i.is_empty())
+            && let Some(Ok(ds)) = self.dispatches.get()
+            && let Some(d) = dispatch_of_route(&ds, item)
+        {
+            n.sent = Some(d.id.clone());
+        }
         let Some(sent) = self.new.as_ref().and_then(|n| n.sent.clone()) else {
             return;
         };
@@ -2428,6 +2492,27 @@ impl Screen {
             .resizable(false)
             .open(&mut open)
             .show(ctx, |ui| {
+                if n.sent.is_none() {
+                    if let Some(why) = &n.route_note {
+                        ui.colored_label(
+                            theme::palette(ui.ctx()).amber,
+                            icons::label(icons::TRAY, "Waiting for a host"),
+                        );
+                        ui.label(why);
+                        ui.weak("It starts on its own when a host can take it, and you get a notice. Retry, route it to a host or give up from Routing.");
+                        if ui.button(icons::label(icons::TRAY, "Open Routing")).clicked() {
+                            model.go(crate::Screen::Routing, n.route_item.clone());
+                        }
+                        return;
+                    }
+                    if n.route_item.is_some() {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Routing");
+                        });
+                        return;
+                    }
+                }
                 if let Some(id) = &n.sent {
                     match &dispatch {
                         Some(d) if d.status == "failed" => {
@@ -2462,8 +2547,15 @@ impl Screen {
                     }
                     return;
                 }
-                if rc_nodes.is_empty() {
+                if rc_nodes.is_empty() && !n.auto() {
                     super::harness_picker::no_node_ui(ui, model, &rows);
+                    if ui
+                        .button(icons::label(icons::TRAY, "Queue it for the first free host"))
+                        .on_hover_text("It waits in Routing and starts when a host can take it")
+                        .clicked()
+                    {
+                        n.node_id = AUTO_NODE.into();
+                    }
                     return;
                 }
                 egui::Grid::new("new_session_grid")
@@ -2472,8 +2564,20 @@ impl Screen {
                     .show(ui, |ui| {
                         ui.label("Node");
                         egui::ComboBox::from_id_salt("new_session_node")
-                            .selected_text(node.map(|x| x.name.as_str()).unwrap_or("choose"))
+                            .selected_text(if n.auto() {
+                                "Auto (best host)"
+                            } else {
+                                node.map(|x| x.name.as_str()).unwrap_or("choose")
+                            })
                             .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut n.node_id,
+                                    AUTO_NODE.to_string(),
+                                    "Auto (best host)",
+                                )
+                                .on_hover_text(
+                                    "The router picks the host, harness and model. If none can take it now, it waits and you get a notice.",
+                                );
                                 for r in &rows {
                                     let text = match &r.reason {
                                         Some(why) => format!("{}  · {why}", r.name),
@@ -2699,7 +2803,11 @@ impl Screen {
                     )
                     .on_hover_text("The node may refuse the dispatch");
                 }
-                let ready = node.is_some() && !n.cwd.trim().is_empty();
+                let ready = if n.auto() {
+                    !n.prompt.trim().is_empty() || !n.agent.trim().is_empty() || !n.crew.trim().is_empty()
+                } else {
+                    node.is_some() && !n.cwd.trim().is_empty()
+                };
                 if ui
                     .add_enabled_ui(ready, |ui| {
                         theme::primary_button(ui, &icons::label(icons::PLAY, "Start"))
@@ -2710,7 +2818,31 @@ impl Screen {
                     send = true;
                 }
             });
-        if send {
+        if send && n.auto() {
+            let req = n.route_request();
+            n.route_item = Some(String::new());
+            n.route_note = None;
+            n.error = None;
+            let slot = self.routed.clone();
+            model.act(move |m| async move {
+                let event = serde_json::json!({
+                    "source": "console", "prompt": req.prompt, "cwd": req.cwd, "repo": req.repo,
+                });
+                let r =
+                    kls_router::intake::submit_from(m.core(), "console", req, event, 3, "owner")
+                        .await;
+                *slot.lock().unwrap() = Some(match &r {
+                    Ok((item, _)) if item.state == "failed" => Err(item.park_reason.clone()),
+                    Ok((item, kls_router::queue::Outcome::Parked(d))) => {
+                        Ok((item.id.clone(), Some(d.summary.clone())))
+                    }
+                    Ok((item, _)) => Ok((item.id.clone(), None)),
+                    Err(e) => Err(format!("{e:#}")),
+                });
+                m.egui_ctx().request_repaint();
+                r.map(|_| None)
+            });
+        } else if send {
             let node_id = n.node_id.clone();
             let spec = n.spec();
             let harness = n.picker.request(&n.node_id, &n.cwd, &n.prompt);
@@ -2787,6 +2919,16 @@ impl Screen {
             self.new = None;
         }
     }
+}
+
+/// The dispatch the router sent for a route item (its origin names it).
+fn dispatch_of_route<'a>(ds: &'a [Dispatch], item: &str) -> Option<&'a Dispatch> {
+    ds.iter().find(|d| {
+        serde_json::from_str::<DispatchSpec>(&d.spec_json)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s.origin_json).ok())
+            .is_some_and(|o| o["routeItem"] == item)
+    })
 }
 
 /// The agent a session runs: a third-party harness id, or belai (K2).
@@ -3962,5 +4104,46 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(usage(&s), "2.0k tok · $0.12");
+    }
+
+    #[test]
+    fn auto_start_asks_the_router_and_finds_its_dispatch() {
+        let n = NewSession {
+            node_id: AUTO_NODE.into(),
+            prompt: " fix the typo ".into(),
+            clone: "acme/web@main".into(),
+            agent: "reviewer".into(),
+            mode: "agent".into(),
+            ..Default::default()
+        };
+        assert!(n.auto());
+        let r = n.route_request();
+        assert_eq!(r.prompt, "fix the typo");
+        assert_eq!(r.repo, "acme/web");
+        assert_eq!(r.agent, "reviewer");
+        assert_eq!(r.dispatch, "session");
+        assert!(r.node.is_empty(), "Auto pins no host");
+
+        let spec = |item: &str| DispatchSpec {
+            origin_json: serde_json::json!({ "actor": "router", "routeItem": item }).to_string(),
+            ..Default::default()
+        };
+        let ds = vec![
+            Dispatch {
+                id: "d1".into(),
+                spec_json: serde_json::to_string(&spec("other")).unwrap(),
+                ..Default::default()
+            },
+            Dispatch {
+                id: "d2".into(),
+                spec_json: serde_json::to_string(&spec("item-1")).unwrap(),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            dispatch_of_route(&ds, "item-1").map(|d| d.id.as_str()),
+            Some("d2")
+        );
+        assert!(dispatch_of_route(&ds, "item-9").is_none());
     }
 }

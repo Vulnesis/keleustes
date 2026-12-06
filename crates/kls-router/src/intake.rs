@@ -18,6 +18,19 @@ pub async fn submit(
     priority: i64,
     who: &str,
 ) -> Result<(RouteItem, queue::Outcome)> {
+    submit_from(core, "intake", request, event, priority, who).await
+}
+
+/// [submit] from a named source (`intake`, or `console` for the new-session
+/// dialog's Auto host).
+pub async fn submit_from(
+    core: &Core,
+    source: &str,
+    request: Request,
+    event: Value,
+    priority: i64,
+    who: &str,
+) -> Result<(RouteItem, queue::Outcome)> {
     if request.prompt.trim().is_empty() && request.agent.is_empty() && request.crew.is_empty() {
         bail!("say what to do: a prompt, an agent or a crew");
     }
@@ -34,7 +47,7 @@ pub async fn submit(
     let item = queue::submit(
         core,
         Submit {
-            source: "intake".into(),
+            source: source.into(),
             source_ref: who.into(),
             event,
             request,
