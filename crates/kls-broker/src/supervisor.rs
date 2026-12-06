@@ -394,6 +394,7 @@ impl Supervisor {
             host: "127.0.0.1".into(),
             port,
             sandbox,
+            hf_cache: Some(self.dirs.cache.join("huggingface").display().to_string()),
         })
     }
 
@@ -773,6 +774,12 @@ impl Supervisor {
                 }
             }
         }
+        if matches!(spec.profile.runner, Runner::Container { .. }) {
+            // A container left by a crash or an unclean stop holds the name
+            // and the restart would fail; the cache must exist to be mounted.
+            cleanup_container(&spec.profile).await;
+            let _ = std::fs::create_dir_all(self.dirs.cache.join("huggingface"));
+        }
         self.logs
             .info(&src, &format!("starting: {}", redact_plan(&plan)));
         let mut cmd = tokio::process::Command::new(&plan.program);
@@ -869,7 +876,7 @@ impl Supervisor {
                     return Outcome::Failed { class, ready_before: ready };
                 }
                 _ = stop.changed() => {
-                    terminate(&mut child, pid, spec.profile.runtime).await;
+                    terminate(&mut child, pid, &self.effective(&spec.profile)).await;
                     return Outcome::Stopped;
                 }
                 _ = tokio::time::sleep(Duration::from_millis(if ready { 10_000 } else { 500 })) => {}
@@ -895,7 +902,7 @@ impl Supervisor {
                         if let Some(why) = why {
                             self.logs
                                 .push(&src, "error", &format!("could not pull {tag}: {why}"));
-                            terminate(&mut child, pid, spec.profile.runtime).await;
+                            terminate(&mut child, pid, &self.effective(&spec.profile)).await;
                             return Outcome::Failed {
                                 class: "model",
                                 ready_before: false,
@@ -928,7 +935,7 @@ impl Supervisor {
                 } else if Instant::now() > deadline {
                     self.logs
                         .push(&src, "error", "did not become ready in time");
-                    terminate(&mut child, pid, spec.profile.runtime).await;
+                    terminate(&mut child, pid, &self.effective(&spec.profile)).await;
                     return Outcome::Failed {
                         class: "exit",
                         ready_before: false,
@@ -1171,8 +1178,14 @@ async fn max_model_len(client: &reqwest::Client, root: &str, plan: &LaunchPlan, 
     0
 }
 
-/// belai's `makeStop`: TERM the process group, wait, then KILL.
-async fn terminate(child: &mut tokio::process::Child, pid: u32, runtime: Runtime) {
+/// belai's `makeStop`: TERM the process group, wait, then KILL. A container
+/// outlives a killed engine client, so it is removed by name as well.
+async fn terminate(child: &mut tokio::process::Child, pid: u32, profile: &LaunchProfile) {
+    terminate_process(child, pid, profile.runtime).await;
+    cleanup_container(profile).await;
+}
+
+async fn terminate_process(child: &mut tokio::process::Child, pid: u32, runtime: Runtime) {
     if pid > 0 {
         // SAFETY: signalling a process group we created.
         unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
@@ -1197,7 +1210,11 @@ pub async fn cleanup_container(p: &LaunchProfile) {
         && let Some(e) = crate::probe::which(engine)
     {
         let name = format!("kls-{}", p.served_model_name.replace(['/', ':', '@'], "-"));
-        let _ = crate::probe::run(&e, &["rm", "-f", &name], Duration::from_secs(30)).await;
+        // The server already had its grace period, so the engine may kill
+        // quickly: `rm -f` alone waits podman's 10 s stop timeout, and a vLLM
+        // worker freeing a dozen GiB under memory pressure overran that.
+        let _ = crate::probe::run(&e, &["stop", "-t", "2", &name], Duration::from_secs(60)).await;
+        let _ = crate::probe::run(&e, &["rm", "-f", &name], Duration::from_secs(60)).await;
     }
 }
 

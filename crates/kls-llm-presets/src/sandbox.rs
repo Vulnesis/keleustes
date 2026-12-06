@@ -224,6 +224,7 @@ mod tests {
                 host: "127.0.0.1".into(),
                 port: 18080,
                 sandbox: Some(spec()),
+                hf_cache: None,
             })
             .unwrap();
         assert!(plan.sandboxed);

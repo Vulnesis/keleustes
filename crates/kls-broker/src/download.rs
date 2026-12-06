@@ -721,6 +721,7 @@ mod tests {
                 host: "127.0.0.1".into(),
                 port: 1,
                 sandbox: None,
+                hf_cache: None,
             })
             .unwrap();
         let argv = plan.display();

@@ -18,7 +18,7 @@ and streams every log line back to Keleustes.
 | llama.cpp `llama-server` | `llama-server` | GGUF. Vulkan, CUDA, ROCm, Metal or CPU, as built. |
 | vLLM on CUDA | `vllm-cuda` | AWQ, GPTQ, FP8 or BF16 weights. |
 | vLLM on ROCm | `vllm-rocm` | As above. On a GPU ROCm does not list, the profile sets `HSA_OVERRIDE_GFX_VERSION` and is labelled experimental. |
-| vLLM CPU backend | `vllm-cpu` | BF16. Slow at long context; for testing. Reserves `gpu_memory_utilization` of all RAM (0.5 in the built-in profiles); a container gets a 4 GiB `/dev/shm`. Checked with vLLM 0.29 in the CPU release image under podman. |
+| vLLM CPU backend | `vllm-cpu` | BF16. Slow at long context; for testing. Reserves `gpu_memory_utilization` of all RAM (0.5 in the built-in profiles); a container gets a 4 GiB `/dev/shm`. Checked with vLLM 0.29 in the CPU release image under podman. A container that downloads its own model mounts the broker's Hugging Face cache (`<data>/cache/huggingface`), so a restart does not fetch it again; `HF_TOKEN` is passed by name only. A stopped server's container is removed by name, and so is a leftover one before each start. |
 | ollama | `ollama` | Pulls through ollama's own API. |
 | LiteLLM proxy | `litellm` | |
 | LM Studio | `lmstudio` | `lms server start`. |
