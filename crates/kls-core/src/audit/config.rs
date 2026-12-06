@@ -868,21 +868,23 @@ fn split_list(s: &str) -> Vec<String> {
         .collect()
 }
 
-/// The value a stored text reads as.
+/// The value a stored text reads as. A number that does not parse reads as
+/// the field's default, and as `null` (unset) when the default is not a
+/// number either: an empty default means "unset" (router.park_ttl_hours).
 pub fn decode(f: &Field, raw: &str) -> Value {
     let raw = raw.trim();
-    match f.kind {
-        Kind::Bool => Value::Bool(matches!(raw, "true" | "1" | "on" | "yes")),
-        Kind::Int | Kind::Pct => raw
-            .parse::<i64>()
-            .map(Value::from)
-            .unwrap_or_else(|_| decode(f, f.default)),
-        Kind::Num => raw
+    let int = |s: &str| s.trim().parse::<i64>().ok().map(Value::from);
+    let num = |s: &str| {
+        s.trim()
             .parse::<f64>()
             .ok()
             .and_then(serde_json::Number::from_f64)
             .map(Value::Number)
-            .unwrap_or_else(|| decode(f, f.default)),
+    };
+    match f.kind {
+        Kind::Bool => Value::Bool(matches!(raw, "true" | "1" | "on" | "yes")),
+        Kind::Int | Kind::Pct => int(raw).or_else(|| int(f.default)).unwrap_or(Value::Null),
+        Kind::Num => num(raw).or_else(|| num(f.default)).unwrap_or(Value::Null),
         Kind::StrList | Kind::GlobList | Kind::AddrList => {
             Value::Array(split_list(raw).into_iter().map(Value::String).collect())
         }
@@ -1897,5 +1899,30 @@ mod tests {
         let server = changes(&[("a", json!(1)), ("b", json!("x"))]);
         let draft = changes(&[("a", json!(1)), ("b", json!("y"))]);
         assert_eq!(dirty_keys(&server, &draft), vec!["b".to_string()]);
+    }
+
+    /// A number field with an empty default (router.park_ttl_hours) once
+    /// recursed forever on a value that did not parse, overflowing the
+    /// stack as the window opened.
+    #[test]
+    fn a_number_with_no_default_reads_as_unset() {
+        let num = Field::new("test.num.unset", "Hours", Kind::Num, "");
+        assert_eq!(decode(&num, ""), Value::Null);
+        assert_eq!(decode(&num, "soon"), Value::Null);
+        assert_eq!(decode(&num, " 2.5 "), json!(2.5));
+        let int = Field::new("test.int.unset", "Count", Kind::Int, "");
+        assert_eq!(decode(&int, "x"), Value::Null);
+        let pct = Field::new("test.pct.default", "Share", Kind::Pct, "40");
+        assert_eq!(decode(&pct, "lots"), json!(40));
+        assert_eq!(encode(&decode(&num, "")), "");
+    }
+
+    /// Every registered field decodes an empty and a nonsense value.
+    #[test]
+    fn every_field_decodes_bad_input() {
+        for f in fields() {
+            let _ = decode(f, "");
+            let _ = decode(f, "not a value");
+        }
     }
 }
