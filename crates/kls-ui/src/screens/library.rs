@@ -32,6 +32,15 @@ struct Editor {
     loaded: i64,
 }
 
+/// The Library screen's tabs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tab {
+    Items,
+    Discover,
+    Files,
+    Map,
+}
+
 pub struct Screen {
     items: Loader<Vec<LibraryItem>>,
     versions: Option<(String, Loader<Vec<LibraryVersion>>)>,
@@ -46,12 +55,13 @@ pub struct Screen {
     confirm_delete: Option<(String, String)>,
     /// A new item just saved: select it by (kind, name) when it appears.
     pending_name: Option<(String, String)>,
+    tab: Tab,
     /// The Discover tab (library search, `library_search.rs`).
     discover: super::library_search::Discover,
-    discover_on: bool,
     /// The Files tab: the library folder (`library_files.rs`).
     files: super::library_files::Files,
-    files_on: bool,
+    /// The Map tab: trigger to model tier (`library_map.rs`).
+    map: super::library_map::Map,
     /// Where imported items came from (library search provenance).
     origins: Loader<
         Vec<(
@@ -244,9 +254,9 @@ impl Screen {
             confirm_delete: None,
             pending_name: None,
             discover: super::library_search::Discover::new(model),
-            discover_on: false,
+            tab: Tab::Items,
             files: super::library_files::Files::new(model),
-            files_on: false,
+            map: super::library_map::Map::new(model),
             nodes: Loader::new(model, &["node."], |core| async move {
                 Ok(core
                     .store()
@@ -263,8 +273,18 @@ impl Screen {
         }
     }
 
-    /// An item id, or a kind (`prompt`, `skill`, `command`, `process`).
+    /// An item id, a kind (`prompt`, `skill`, `command`, `process`), or a
+    /// tab (`files`, `map`, `discover`).
     pub fn focus(&mut self, id: &str) {
+        self.tab = match id {
+            "files" => Tab::Files,
+            "map" => Tab::Map,
+            "discover" => Tab::Discover,
+            _ => Tab::Items,
+        };
+        if self.tab != Tab::Items {
+            return;
+        }
         let k = id.trim_end_matches('s');
         if LIBRARY_KINDS.contains(&k) {
             self.kind = k.to_string();
@@ -291,31 +311,22 @@ impl Screen {
 
     pub fn ui(&mut self, ui: &mut egui::Ui, model: &Model) {
         kit::page_header(ui, icons::BOOKS, "Library", |ui| {
-            if self.discover_on {
-                self.discover.header_actions(ui, model);
-            } else if self.files_on {
-                self.files.header_actions(ui, model);
+            match self.tab {
+                Tab::Discover => self.discover.header_actions(ui, model),
+                Tab::Files => self.files.header_actions(ui, model),
+                _ => {}
             }
-            if kit::tab(
-                ui,
-                &icons::label(icons::MAGNIFYING_GLASS, "Discover"),
-                self.discover_on,
-            )
-            .clicked()
-            {
-                self.discover_on = true;
-                self.files_on = false;
+            for (t, icon, name) in [
+                (Tab::Discover, icons::MAGNIFYING_GLASS, "Discover"),
+                (Tab::Map, icons::TREE_STRUCTURE, "Map"),
+                (Tab::Files, icons::FOLDER, "Files"),
+                (Tab::Items, icons::BOOKS, "Items"),
+            ] {
+                if kit::tab(ui, &icons::label(icon, name), self.tab == t).clicked() {
+                    self.tab = t;
+                }
             }
-            if kit::tab(ui, &icons::label(icons::FOLDER, "Files"), self.files_on).clicked() {
-                self.files_on = true;
-                self.discover_on = false;
-            }
-            let items_on = !self.discover_on && !self.files_on;
-            if kit::tab(ui, &icons::label(icons::BOOKS, "Items"), items_on).clicked() {
-                self.discover_on = false;
-                self.files_on = false;
-            }
-            if !items_on {
+            if self.tab != Tab::Items {
                 return;
             }
             if theme::primary_button(ui, &icons::label(icons::PLUS, "New item")).clicked() {
@@ -331,13 +342,17 @@ impl Screen {
             }
             self.io_bar(ui, model);
         });
-        if self.discover_on {
-            self.discover.ui(ui, model);
-            return;
-        }
-        if self.files_on {
-            self.files.ui(ui, model);
-            return;
+        match self.tab {
+            Tab::Discover => return self.discover.ui(ui, model),
+            Tab::Files => return self.files.ui(ui, model),
+            Tab::Map => {
+                if let Some(super::library_map::Go::File(p)) = self.map.ui(ui, model) {
+                    self.files.open_path(model, &p);
+                    self.tab = Tab::Files;
+                }
+                return;
+            }
+            Tab::Items => {}
         }
         let items = match self.items.get() {
             None => {

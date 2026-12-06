@@ -43,6 +43,28 @@ Library, Files shows the folder as a tree, with each file's state:
 The tab writes only library files and `models.yaml`; a path with `..`, a
 hidden part or outside the layout is refused.
 
+## The Map tab
+
+Library, Map draws what starts each published workflow and what it uses,
+in columns:
+
+Triggers → Workflows → Crews → Agents → Skills, and Workflows → Model tiers.
+
+- A trigger box is shared by every workflow it starts (`label sf:fix`,
+  a cron schedule).
+- A crew step joins its workflow to the crew, or to the agent when it
+  names one agent. A saved crew or agent is drawn in place of the builtin
+  with that name, as runs use it; a builtin shows "builtin".
+- An agent joins the skills its file lists. A skill that is not in the
+  library is drawn in red: the agent runs without it.
+- A step that names a tier joins its workflow to the tier, and a decision
+  step joins `decide`. Each tier shows the model `models.yaml` gives it.
+- A name no saved or builtin item has is drawn in red ("not found").
+
+Picking a box lights everything upstream and downstream of it. A box
+with a file opens it in the Files tab; a workflow also opens in
+Workflows. Only items a published workflow reaches are drawn.
+
 ## Layout
 
 | Item | File |

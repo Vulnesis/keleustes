@@ -82,6 +82,12 @@ impl Files {
         self.confirm_delete = false;
     }
 
+    /// Opens a file from elsewhere (the Map tab).
+    pub fn open_path(&mut self, model: &Model, path: &str) {
+        self.last = None;
+        self.load(model, path);
+    }
+
     fn select(&mut self, model: &Model, f: &FileState) {
         if self.open.as_ref().is_some_and(|o| o.path == f.path) {
             return;
