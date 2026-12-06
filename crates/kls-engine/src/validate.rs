@@ -1340,6 +1340,69 @@ fn check_graph(c: &mut Ctx) {
             );
         }
     }
+    check_remediation(c);
+}
+
+/// Security work writes VEX before it opens a pull request, and the steps
+/// a remediation output names exist upstream of it.
+fn check_remediation(c: &mut Ctx) {
+    let g = c.g;
+    let security = is_security_graph(g);
+    let is_action = |n: &Node, a: &str| n.kind == "github" && n.str("action") == a;
+    for (i, n) in g.nodes.iter().enumerate() {
+        if n.kind != "github" {
+            continue;
+        }
+        if security && is_action(n, "draft_pr") && !has_upstream(g, &n.id, |x| is_action(x, "vex"))
+        {
+            c.err(
+                "vex_required",
+                format!("nodes[{i}]"),
+                Some(n),
+                format!("\"{}\" opens a pull request for security work. Add a GitHub step with the action vex before it, so the pull request carries a VEX document.", name(n)),
+            );
+        }
+        let names: &[(&str, &str, &str)] = match n.str("action") {
+            "draft_pr" => &[("from", "crew", ""), ("refs", "github", "create_issue")],
+            "issue_candidates" => &[("issue", "github", "create_issue")],
+            _ => &[],
+        };
+        for (key, kind, action) in names {
+            let id = n.str(key).trim();
+            if id.is_empty() {
+                continue;
+            }
+            let ok = g.node(id).is_some_and(|x| {
+                x.kind == *kind && (action.is_empty() || x.str("action") == *action)
+            }) && has_upstream(g, &n.id, |x| x.id == id);
+            if !ok {
+                let what = if action.is_empty() {
+                    (*kind).to_string()
+                } else {
+                    format!("{kind} {action}")
+                };
+                c.err(
+                    "unknown_step",
+                    format!("nodes[{i}].config.{key}"),
+                    Some(n),
+                    format!(
+                        "In \"{}\", {key} must name a {what} step that comes before it.",
+                        name(n)
+                    ),
+                );
+            }
+        }
+    }
+    if g.nodes.iter().any(|n| is_action(n, "issue_candidates"))
+        && !g.nodes.iter().any(|n| is_action(n, "create_issue"))
+    {
+        c.err(
+            "issue_missing",
+            "nodes".into(),
+            None,
+            "Listing candidate pull requests needs an issue to list them on. Add a GitHub step with the action create_issue before it.".into(),
+        );
+    }
 }
 
 /// A node on a cycle of the graph without loop edges, if any.
@@ -1799,5 +1862,81 @@ mod tests {
         assert_eq!(order, ["n1", "n2", "n3", "n4", "n5"]);
         let err = Invalid(validate(&Graph::default(), Mode::Publish));
         assert!(err.to_string().starts_with("Add a trigger"));
+    }
+
+    fn chain(nodes: Vec<Node>) -> Graph {
+        let edges = nodes.windows(2).map(|w| edge(&w[0].id, &w[1].id)).collect();
+        Graph {
+            nodes,
+            edges,
+            ..Default::default()
+        }
+    }
+
+    fn crew(name: &str) -> Node {
+        node(
+            "c",
+            "crew",
+            json!({"dispatch":"crew","crew":name,"mode":"goal","await":"session"}),
+        )
+    }
+
+    #[test]
+    fn security_work_writes_vex_before_its_pull_request() {
+        let trig = || node("t", "trigger", json!({"kind":"manual"}));
+        let pr = || node("p", "github", json!({"action":"draft_pr"}));
+        let vex = || node("v", "github", json!({"action":"vex"}));
+        let has = |g: &Graph| codes(g, Mode::Publish).contains(&"vex_required".to_string());
+        assert!(has(&chain(vec![trig(), crew("belai:security"), pr()])));
+        assert!(!has(&chain(vec![
+            trig(),
+            crew("belai:security"),
+            vex(),
+            pr()
+        ])));
+        // Not security work: no VEX needed.
+        assert!(!has(&chain(vec![trig(), crew("belai:bug"), pr()])));
+        // A security scan counts too.
+        assert!(is_security_node(&node("s", "scan", json!({"job":"sca"}))));
+        assert!(!is_security_node(&node("s", "scan", json!({"job":"sbom"}))));
+    }
+
+    #[test]
+    fn remediation_outputs_name_earlier_steps() {
+        let g = chain(vec![
+            node("t", "trigger", json!({"kind":"manual"})),
+            node("i", "github", json!({"action":"create_issue"})),
+            crew("belai:bug"),
+            node(
+                "p",
+                "github",
+                json!({"action":"draft_pr","from":"c","refs":"i"}),
+            ),
+            node(
+                "l",
+                "github",
+                json!({"action":"issue_candidates","issue":"i"}),
+            ),
+        ]);
+        let ok: Vec<String> = codes(&g, Mode::Publish)
+            .into_iter()
+            .filter(|c| c == "unknown_step" || c == "issue_missing")
+            .collect();
+        assert!(ok.is_empty(), "{ok:?}");
+        let mut bad = g.clone();
+        bad.nodes[3].config.insert("from".into(), json!("i"));
+        bad.nodes[4].config.insert("issue".into(), json!("zz"));
+        let c = codes(&bad, Mode::Publish);
+        assert_eq!(
+            c.iter().filter(|x| *x == "unknown_step").count(),
+            2,
+            "{c:?}"
+        );
+        // Candidates need an issue at all.
+        let none = chain(vec![
+            node("t", "trigger", json!({"kind":"manual"})),
+            node("l", "github", json!({"action":"issue_candidates"})),
+        ]);
+        assert!(codes(&none, Mode::Publish).contains(&"issue_missing".to_string()));
     }
 }

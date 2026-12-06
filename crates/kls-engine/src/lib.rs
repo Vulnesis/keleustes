@@ -5,6 +5,7 @@
 //! The UI and other areas call [`ops`] and [`templates`] with a `Core`;
 //! [`start`] runs the scheduler and executor for the life of the process.
 
+pub mod candidates;
 pub mod catalogue;
 pub mod conflicts;
 pub mod cron;

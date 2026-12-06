@@ -3277,6 +3277,9 @@ fn node_ui(ui: &mut egui::Ui, ed: &mut Editor, id: &str) {
                         &["skip", "fail"],
                         &salt,
                     );
+                    text(ui, cfg, "from", "Branch from crew step (id)");
+                    text(ui, cfg, "refs", "Refers to the issue of step (id)");
+                    text(ui, cfg, "strategy", "Strategy (candidate pull requests)");
                 }
                 "file_issues" => {
                     text(ui, cfg, "label", "Label");
@@ -3298,6 +3301,14 @@ fn node_ui(ui: &mut egui::Ui, ed: &mut Editor, id: &str) {
                         &salt,
                     );
                     int(ui, cfg, "maxIssues", "Max issues", 1, 100);
+                }
+                "create_issue" => {
+                    text(ui, cfg, "title", "Title (default: from the findings)");
+                    multiline(ui, cfg, "body", "Body", g::MAX_MESSAGE);
+                    text(ui, cfg, "label", "Labels (comma separated)");
+                }
+                "issue_candidates" => {
+                    text(ui, cfg, "issue", "Issue step (id)");
                 }
                 "check_run" => {
                     text(ui, cfg, "name", "Check name");

@@ -383,6 +383,16 @@ pub trait ForgeApi: Send + Sync {
         Err(unsupported(c, "issue updates"))
     }
 
+    /// Closes a pull request without merging it (its branch stays). On
+    /// GitHub and Gitea a pull request closes like an issue.
+    async fn close_pull(&self, c: &Client, key: &str, n: i64, caller: &str) -> Result<()> {
+        let e = IssueEdit {
+            state: Some("closed".into()),
+            ..Default::default()
+        };
+        self.update_issue(c, key, n, &e, caller).await
+    }
+
     /// Issues (not pull requests) carrying `label`, newest first, at most 500.
     async fn issues_labelled(
         &self,

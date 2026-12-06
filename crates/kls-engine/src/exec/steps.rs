@@ -141,6 +141,40 @@ pub fn branch_ok(b: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | '.'))
 }
 
+/// What the run's newest `vex` step left before a step.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Vex {
+    /// No `vex` step succeeded.
+    Missing,
+    /// It ran and the run had no findings: nothing to record.
+    NoFindings,
+    Doc(Value),
+}
+
+/// The newest succeeded `vex` step before `before` (the latest attempt of
+/// each node).
+pub fn latest_vex(g: &Graph, steps: &[RunStep], before: i64) -> Vex {
+    let vex_nodes: Vec<&str> = g
+        .nodes
+        .iter()
+        .filter(|n| n.kind == "github" && n.str("action") == "vex")
+        .map(|n| n.id.as_str())
+        .collect();
+    let newest = steps
+        .iter()
+        .filter(|s| s.seq < before && vex_nodes.contains(&s.node_id.as_str()))
+        .filter(|s| s.status == "succeeded")
+        .max_by_key(|s| s.seq);
+    let Some(s) = newest else {
+        return Vex::Missing;
+    };
+    let d: Value = serde_json::from_str(&s.details_json).unwrap_or(Value::Null);
+    match d.get("vex") {
+        Some(doc) if doc.is_object() => Vex::Doc(doc.clone()),
+        _ => Vex::NoFindings,
+    }
+}
+
 /// The OpenVEX document of `f` for `repo` (web `outputVEX`): one statement
 /// per finding that is not a secret, `fixed` after a gate, else `affected`.
 pub fn vex_doc(run_id: &str, repo: &str, f: &outputs::Findings, fixed: bool, at: &str) -> Value {
@@ -510,6 +544,46 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_newest_vex_step_decides() {
+        let g: Graph = serde_json::from_value(json!({
+            "nodes": [
+                {"id":"v","type":"github","title":"VEX","config":{"action":"vex"}},
+                {"id":"x","type":"github","title":"Other","config":{"action":"file_issues"}},
+            ],
+            "edges": []
+        }))
+        .unwrap();
+        let st = |seq: i64, node: &str, status: &str, d: Value| RunStep {
+            seq,
+            node_id: node.into(),
+            node_type: "github".into(),
+            status: status.into(),
+            details_json: d.to_string(),
+            ..Default::default()
+        };
+        assert_eq!(latest_vex(&g, &[], 9), Vex::Missing);
+        // Another github step that skipped is not a VEX step.
+        let other = st(1, "x", "succeeded", json!({"skipped":"no_findings"}));
+        assert_eq!(
+            latest_vex(&g, std::slice::from_ref(&other), 9),
+            Vex::Missing
+        );
+        let none = st(2, "v", "succeeded", json!({"skipped":"no_findings"}));
+        assert_eq!(
+            latest_vex(&g, &[other.clone(), none.clone()], 9),
+            Vex::NoFindings
+        );
+        let doc = st(3, "v", "succeeded", json!({"vex": {"statements": []}}));
+        let failed = st(4, "v", "failed", json!({}));
+        assert_eq!(
+            latest_vex(&g, &[none.clone(), doc.clone(), failed], 9),
+            Vex::Doc(json!({"statements": []}))
+        );
+        // Only steps before the asking one count.
+        assert_eq!(latest_vex(&g, &[none, doc], 3), Vex::NoFindings);
+    }
 
     #[test]
     fn cli_result_follows_the_web_grammar() {

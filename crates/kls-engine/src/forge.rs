@@ -232,6 +232,77 @@ fn signed(body: &str, a: &attribution::Context) -> String {
     attribution::append(body, a, true)
 }
 
+/// The branch an earlier crew step pushed (its route card's branch, or the
+/// branch it handed off), "" when `node` is empty or it pushed none.
+pub(crate) fn step_branch(ctx: &StepContext, node: &str) -> String {
+    if node.is_empty() {
+        return String::new();
+    }
+    let s = &ctx.context["steps"][node];
+    [
+        s.get("branch"),
+        s.get("handoff").and_then(|h| h.get("branch")),
+    ]
+    .into_iter()
+    .map(as_text)
+    .find(|b| !b.trim().is_empty())
+    .unwrap_or("")
+    .trim()
+    .to_string()
+}
+
+/// Where a run's VEX document goes in the repository (belai's layout,
+/// `.vulnetix/vex/<id>.openvex.json`).
+pub fn vex_path(run_id: &str) -> String {
+    format!(".vulnetix/vex/keleustes-{}.openvex.json", short_id(run_id))
+}
+
+/// Marks the issue a run opened, so an attempt never opens a second one.
+fn issue_marker(ctx: &StepContext) -> String {
+    format!(
+        "<!-- keleustes:issue run={} node={} -->",
+        short_id(&ctx.run.id),
+        ctx.node.id
+    )
+}
+
+/// The candidate pull requests of `issue` among the run's steps: every
+/// `draft_pr` step that refers to it, oldest node first.
+pub(crate) fn candidates_of(ctx: &StepContext, issue: i64) -> Vec<(i64, String, String)> {
+    let mut out: Vec<(i64, String, String)> = ctx.context["steps"]
+        .as_object()
+        .into_iter()
+        .flat_map(|m| m.values())
+        .filter(|s| s.get("refs").and_then(as_int) == Some(issue))
+        .filter_map(|s| {
+            Some((
+                s.get("number").and_then(as_int)?,
+                as_text(s.get("url")).to_string(),
+                as_text(s.get("strategy")).to_string(),
+            ))
+        })
+        .collect();
+    out.sort_by_key(|c| c.0);
+    out.dedup_by_key(|c| c.0);
+    out
+}
+
+/// The checklist comment that lists an issue's candidates.
+pub fn candidates_body(candidates: &[(i64, String, String)]) -> String {
+    let mut b = String::from(
+        "Candidate pull requests for this issue, each trying a different approach. \
+         Merge the one you prefer: Keleustes then closes the others and keeps their branches.\n\n",
+    );
+    for (n, _, strategy) in candidates {
+        if strategy.is_empty() {
+            b.push_str(&format!("- [ ] #{n}\n"));
+        } else {
+            b.push_str(&format!("- [ ] #{n}: {strategy}\n"));
+        }
+    }
+    b
+}
+
 /// `belai/K-` + `K-1a2b3c` -> `belai/K-1a2b3c` (no doubled `K-`).
 pub fn branch_name(prefix: &str, key: &str) -> String {
     let p = prefix.trim();
@@ -328,6 +399,141 @@ impl GitHubForge {
         })
     }
 
+    /// `create_issue`: one issue for the run (a hard problem the crews then
+    /// try to fix several ways). An attempt again finds the issue it opened.
+    async fn create_issue(&self, c: &Client, ctx: &StepContext, t: &Target) -> Result<Value> {
+        let core = c.core();
+        let repo = need_repo(t)?;
+        let who = caller(ctx);
+        let steps = run_steps(core, ctx).await;
+        if let Some((n, url)) = steps
+            .iter()
+            .filter(|s| s.node_id == ctx.node.id && s.seq < ctx.step.seq)
+            .filter_map(|s| serde_json::from_str::<Value>(&s.details_json).ok())
+            .find_map(|d| {
+                Some((
+                    d.get("number").and_then(as_int)?,
+                    as_text(d.get("url")).to_string(),
+                ))
+            })
+        {
+            return Ok(
+                json!({ "repo": repo, "number": n, "url": url, "created": false, "issue": true }),
+            );
+        }
+        let found = outputs::findings(&steps, ctx.step.seq);
+        let title = match ctx.node.str("title").trim() {
+            "" => match &found {
+                Some(f) if f.total() > 0 => format!(
+                    "{} security findings need a decision ({} critical, {} high)",
+                    f.total(),
+                    f.critical,
+                    f.high
+                ),
+                _ => format!("{} ({})", ctx.node.title, short_id(&ctx.run.id)),
+            },
+            s => fill(s, ctx, t),
+        };
+        let mut body = fill(ctx.node.str("body"), ctx, t);
+        if let Some(f) = &found {
+            let mut items: Vec<&outputs::Finding> = f.items.iter().collect();
+            items.sort_by_key(|i| -outputs::sev_rank(&i.severity));
+            if !items.is_empty() {
+                body.push_str("\n\n| Finding | Severity | Where |\n|---|---|---|\n");
+                for i in items.iter().take(30) {
+                    body.push_str(&format!("| {} | {} | `{}` |\n", i.id, i.severity, i.path));
+                }
+                if items.len() > 30 {
+                    body.push_str(&format!("\n{} more not listed.\n", items.len() - 30));
+                }
+            }
+        }
+        body.push_str(&format!(
+            "\n\nOpened by run {}. Candidate fixes will be linked here.\n\n{}",
+            short_id(&ctx.run.id),
+            issue_marker(ctx)
+        ));
+        let body = signed(body.trim(), &attribution_of(t, found.as_ref()));
+        let labels: Vec<String> = ctx
+            .node
+            .str("label")
+            .split(',')
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+        let v = c
+            .api()
+            .create_issue(c, repo, &title, &body, &labels, &who)
+            .await?;
+        let n = v
+            .get("number")
+            .or_else(|| v.get("iid"))
+            .and_then(as_int)
+            .context("the forge did not say which issue it opened")?;
+        sync::note_authored(c, repo, sync::Authored::Issue, n, &who).await;
+        let url = as_text(v.get("html_url").or_else(|| v.get("web_url"))).to_string();
+        Ok(json!({ "repo": repo, "number": n, "url": url, "created": true, "issue": true }))
+    }
+
+    /// `issue_candidates`: records the run's pull requests that refer to
+    /// the issue and lists them on it, once per run.
+    async fn issue_candidates(&self, c: &Client, ctx: &StepContext, t: &Target) -> Result<Value> {
+        let core = c.core();
+        let repo = need_repo(t)?;
+        let who = caller(ctx);
+        let issue_node = match ctx.node.str("issue") {
+            "" => ctx.context["steps"]
+                .as_object()
+                .and_then(|m| {
+                    m.iter()
+                        .find(|(_, s)| s.get("issue").and_then(Value::as_bool) == Some(true))
+                        .map(|(k, _)| k.clone())
+                })
+                .unwrap_or_default(),
+            s => s.to_string(),
+        };
+        let issue = ctx.context["steps"][&issue_node]
+            .get("number")
+            .and_then(as_int)
+            .context("no issue to list candidates on (run a create_issue step first)")?;
+        let candidates = candidates_of(ctx, issue);
+        if candidates.is_empty() {
+            return Ok(json!({ "repo": repo, "issue": issue, "skipped": "no_candidates" }));
+        }
+        for (pull, url, strategy) in &candidates {
+            core.store()
+                .put_issue_candidate(&kls_store::candidates::IssueCandidate {
+                    repo: repo.to_string(),
+                    issue,
+                    pull: *pull,
+                    strategy: strategy.clone(),
+                    run_id: ctx.run.id.clone(),
+                    url: url.clone(),
+                    ..Default::default()
+                })
+                .await?;
+        }
+        let pulls: Vec<i64> = candidates.iter().map(|c| c.0).collect();
+        // Listed already by an earlier attempt: record only.
+        let listed = run_steps(core, ctx)
+            .await
+            .iter()
+            .filter(|s| s.node_id == ctx.node.id && s.seq < ctx.step.seq)
+            .any(|s| s.details_json.contains("\"commentId\""));
+        if listed {
+            return Ok(json!({ "repo": repo, "issue": issue, "pulls": pulls, "listed": false }));
+        }
+        let body = signed(&candidates_body(&candidates), &attribution_of(t, None));
+        let v = c.api().comment(c, repo, issue, &body, &who).await?;
+        let id = v.get("id").and_then(Value::as_i64).unwrap_or(0);
+        sync::note_authored(c, repo, sync::Authored::Comment, id, &who).await;
+        Ok(
+            json!({ "repo": repo, "issue": issue, "pulls": pulls, "listed": true,
+                   "commentId": v.get("id"), "url": v.get("html_url") }),
+        )
+    }
+
     async fn draft_pr(&self, c: &Client, ctx: &StepContext, t: &Target) -> Result<Value> {
         let core = c.core();
         let repo = need_repo(t)?;
@@ -339,8 +545,10 @@ impl GitHubForge {
             .map(|e| e.branch_prefix.clone())
             .unwrap_or_else(|| "belai/K-".into());
         let mut named = false;
+        let from = step_branch(ctx, ctx.node.str("from"));
         let mut branch = [
             as_text(cfg.get("branch")),
+            from.as_str(),
             t.card.as_ref().map(|c| c.branch.as_str()).unwrap_or(""),
             as_text(ctx.context["inputs"].get("branch")),
         ]
@@ -383,6 +591,11 @@ impl GitHubForge {
             .await?
             .into_iter()
             .find(|p| p.head_ref == branch);
+        let refs = Some(ctx.node.str("refs"))
+            .filter(|r| !r.is_empty())
+            .and_then(|r| ctx.context["steps"][r].get("number").and_then(as_int));
+        let strategy = ctx.node.str("strategy").trim().to_string();
+        let mut vex_written: Option<String> = None;
         let mut opened = false;
         let pull = match existing {
             Some(p) => p,
@@ -393,11 +606,42 @@ impl GitHubForge {
                     ("", None) => format!("{} ({})", ctx.node.title, short_id(&ctx.run.id)),
                     (s, _) => fill(s, ctx, t),
                 };
+                let title = if !strategy.is_empty() && ctx.node.str("title").is_empty() {
+                    format!("{title}: {strategy}")
+                } else {
+                    title
+                };
                 let mut body = t.card.as_ref().map(|c| c.body.clone()).unwrap_or_default();
                 if let Some(card) = &t.card {
                     body.push_str(&format!("\n\nCard: {}", card.key));
                 }
                 body.push_str(&format!("\nRun: {}", short_id(&ctx.run.id)));
+                if let Some(n) = refs {
+                    body.push_str(&format!("\nRefs #{n}"));
+                }
+                if !strategy.is_empty() {
+                    body.push_str(&format!("\n\nStrategy: {strategy}"));
+                }
+                // Security work: the run's VEX document goes onto the branch
+                // before the pull request opens, so it is part of the change.
+                if let Some(doc) = ctx.context.get("vex").filter(|v| v.is_object()) {
+                    let path = vex_path(&ctx.run.id);
+                    let text = format!("{}\n", serde_json::to_string_pretty(doc)?);
+                    let msg = format!("Record VEX for run {}", short_id(&ctx.run.id));
+                    let files = [(path.clone(), text)];
+                    match kls_forge::forge::propose::commit_files(
+                        c, repo, &branch, &files, &msg, &who,
+                    )
+                    .await
+                    {
+                        Ok(()) => vex_written = Some(path),
+                        Err(e) if named && ctx.node.str("ifNoBranch") == "skip" => {
+                            tracing::debug!(branch, "draft_pr vex: {e:#}");
+                            return Ok(json!({ "skipped": "no branch", "branch": branch }));
+                        }
+                        Err(e) => return Err(e.context("writing the VEX document to the branch")),
+                    }
+                }
                 let steps = run_steps(core, ctx).await;
                 let found = outputs::findings(&steps, ctx.step.seq);
                 let body = signed(body.trim(), &attribution_of(t, found.as_ref()));
@@ -455,6 +699,15 @@ impl GitHubForge {
         }
         let mut out = pull_json(&pull);
         out["opened"] = json!(opened);
+        if let Some(n) = refs {
+            out["refs"] = json!(n);
+        }
+        if !strategy.is_empty() {
+            out["strategy"] = json!(strategy);
+        }
+        if let Some(p) = vex_written {
+            out["vexPath"] = json!(p);
+        }
         out["base"] = json!(pull.base_ref);
         if opened {
             out["reviewers"] = self.request_reviewers(c, ctx, repo, &pull).await;
@@ -1040,7 +1293,9 @@ const PROFILE_MARKER: &str = "<!-- keleustes:profile -->";
 fn capability(action: &str) -> &'static str {
     match action {
         "pr_review" => "reviews",
-        "add_label" | "file_issues" | "repo_profile" => "issues",
+        "add_label" | "file_issues" | "repo_profile" | "create_issue" | "issue_candidates" => {
+            "issues"
+        }
         "check_run" => "checks",
         "approve_ready" => "draft",
         _ => "pull_requests",
@@ -1078,6 +1333,8 @@ impl Forge for GitHubForge {
             "pr_review" => self.pr_review(&c, ctx, &t).await,
             "check_run" => self.check_run(&c, ctx, &t).await,
             "file_issues" => self.file_issues(&c, ctx, &t).await,
+            "create_issue" => self.create_issue(&c, ctx, &t).await,
+            "issue_candidates" => self.issue_candidates(&c, ctx, &t).await,
             "repo_profile" => self.repo_profile(&c, ctx, &t).await,
             "merge" => {
                 bail!(
