@@ -373,3 +373,68 @@ async fn models_yaml_holds_the_tiers_in_the_settings() {
     assert_eq!(r.written, ["models.yaml"], "{r:?}");
     assert!(read(&root, "models.yaml").contains("model: anthropic/claude-haiku-5-5"));
 }
+
+#[tokio::test]
+async fn the_screen_saves_files_and_shows_why_one_was_refused() {
+    let (core, _d) = core().await;
+    reconcile(&core).await.unwrap();
+
+    let agent = "---\nname: ana\ndescription: Helps\n---\nYou help.\n";
+    let rep = save(&core, "agents/ana.md", agent).await.unwrap();
+    assert_eq!(rep.read, vec!["agents/ana.md".to_string()]);
+    assert!(
+        core.store()
+            .agent_profile_by_name("ana")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(super::read(&core, "agents/ana.md").await.unwrap(), agent);
+
+    let rep = save(&core, "crews/bad.yaml", "name: [\n").await.unwrap();
+    assert_eq!(rep.refused.len(), 1, "{rep:?}");
+    let (_, list) = files(&core).await.unwrap();
+    let state = |p: &str| list.iter().find(|f| f.path == p).map(|f| f.status.clone());
+    assert_eq!(state("agents/ana.md"), Some(FileStatus::Synced));
+    assert_eq!(state(models::PATH), Some(FileStatus::Synced));
+    match state("crews/bad.yaml") {
+        Some(FileStatus::Refused(why)) => assert!(!why.is_empty()),
+        other => panic!("{other:?}"),
+    }
+    // A fixed file is accepted and the refusal goes.
+    let rep = save(
+        &core,
+        "crews/bad.yaml",
+        "name: bad\nprocess: parallel\nmembers:\n- agent: ana\n  role: help\n  count: 1\n",
+    )
+    .await
+    .unwrap();
+    let (_, list) = files(&core).await.unwrap();
+    assert!(rep.refused.is_empty(), "{rep:?}");
+    assert!(
+        list.iter()
+            .any(|f| f.path == "crews/bad.yaml" && f.status == FileStatus::Synced)
+    );
+
+    for bad in [
+        "../x.md",
+        "/etc/passwd",
+        "agents/../../x.md",
+        ".git/config",
+        "notes.md",
+        "builtin/agents/x.md",
+    ] {
+        assert!(save(&core, bad, "x").await.is_err(), "{bad}");
+    }
+    assert!(super::read(&core, "../x").await.is_err());
+
+    let rep = delete(&core, "agents/ana.md").await.unwrap();
+    assert_eq!(rep.deleted, vec!["agents/ana.md".to_string()]);
+    assert!(
+        core.store()
+            .agent_profile_by_name("ana")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

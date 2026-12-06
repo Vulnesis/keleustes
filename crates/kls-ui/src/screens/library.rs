@@ -49,6 +49,9 @@ pub struct Screen {
     /// The Discover tab (library search, `library_search.rs`).
     discover: super::library_search::Discover,
     discover_on: bool,
+    /// The Files tab: the library folder (`library_files.rs`).
+    files: super::library_files::Files,
+    files_on: bool,
     /// Where imported items came from (library search provenance).
     origins: Loader<
         Vec<(
@@ -242,6 +245,8 @@ impl Screen {
             pending_name: None,
             discover: super::library_search::Discover::new(model),
             discover_on: false,
+            files: super::library_files::Files::new(model),
+            files_on: false,
             nodes: Loader::new(model, &["node."], |core| async move {
                 Ok(core
                     .store()
@@ -288,6 +293,8 @@ impl Screen {
         kit::page_header(ui, icons::BOOKS, "Library", |ui| {
             if self.discover_on {
                 self.discover.header_actions(ui, model);
+            } else if self.files_on {
+                self.files.header_actions(ui, model);
             }
             if kit::tab(
                 ui,
@@ -297,11 +304,18 @@ impl Screen {
             .clicked()
             {
                 self.discover_on = true;
+                self.files_on = false;
             }
-            if kit::tab(ui, &icons::label(icons::BOOKS, "Items"), !self.discover_on).clicked() {
+            if kit::tab(ui, &icons::label(icons::FOLDER, "Files"), self.files_on).clicked() {
+                self.files_on = true;
                 self.discover_on = false;
             }
-            if self.discover_on {
+            let items_on = !self.discover_on && !self.files_on;
+            if kit::tab(ui, &icons::label(icons::BOOKS, "Items"), items_on).clicked() {
+                self.discover_on = false;
+                self.files_on = false;
+            }
+            if !items_on {
                 return;
             }
             if theme::primary_button(ui, &icons::label(icons::PLUS, "New item")).clicked() {
@@ -319,6 +333,10 @@ impl Screen {
         });
         if self.discover_on {
             self.discover.ui(ui, model);
+            return;
+        }
+        if self.files_on {
+            self.files.ui(ui, model);
             return;
         }
         let items = match self.items.get() {

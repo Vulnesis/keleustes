@@ -1,4 +1,4 @@
-//! The library on disk (migration 0281): which file holds which library
+//! The library on disk (migrations 0281, 0282): which file holds which library
 //! item, agent or crew, and the content hash last synced between them.
 
 use crate::{Store, now_ms};
@@ -17,10 +17,12 @@ pub struct LibraryFsEntry {
     pub sha256: String,
     /// A file hash the validators refused; not retried until it changes.
     pub refused_sha256: String,
+    /// Why it was refused.
+    pub refused_reason: String,
     pub synced_at: i64,
 }
 
-const COLS: &str = "path, kind, item_id, sha256, refused_sha256, synced_at";
+const COLS: &str = "path, kind, item_id, sha256, refused_sha256, refused_reason, synced_at";
 
 fn row(r: &sqlx::any::AnyRow) -> Result<LibraryFsEntry> {
     Ok(LibraryFsEntry {
@@ -29,6 +31,7 @@ fn row(r: &sqlx::any::AnyRow) -> Result<LibraryFsEntry> {
         item_id: r.try_get("item_id")?,
         sha256: r.try_get("sha256")?,
         refused_sha256: r.try_get("refused_sha256")?,
+        refused_reason: r.try_get("refused_reason")?,
         synced_at: r.try_get("synced_at")?,
     })
 }
@@ -61,13 +64,14 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         sqlx::query(self.sql(&format!(
-            "INSERT INTO library_fs ({COLS}) VALUES (?, ?, ?, ?, ?, ?)"
+            "INSERT INTO library_fs ({COLS}) VALUES (?, ?, ?, ?, ?, ?, ?)"
         )))
         .bind(&e.path)
         .bind(&e.kind)
         .bind(&e.item_id)
         .bind(&e.sha256)
         .bind(&e.refused_sha256)
+        .bind(&e.refused_reason)
         .bind(if e.synced_at == 0 {
             now_ms()
         } else {

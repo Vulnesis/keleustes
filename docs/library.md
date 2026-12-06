@@ -17,6 +17,32 @@ The folder is `library` in the data directory (on Linux
 pass now. The running app also runs one at start, after every save in the
 app, and every 3 seconds.
 
+## The Files tab
+
+Library, Files shows the folder as a tree, with each file's state:
+
+| State | Meaning |
+|---|---|
+| In step | The library holds what the file says. |
+| Edited | Changed on disk and not read in yet; the next pass reads it. |
+| Refused | The checks refused this text. The reason is shown; the file is left as written. |
+| Read-only | A builtin copy under `builtin/`. |
+
+- Save writes the file and runs a pass at once, so a refusal shows
+  straight away. A pass can rewrite the file in its usual form (an
+  agent's front matter in a fixed order); the editor shows the result.
+- New file takes a path from the layout below (`agents/ana.md`,
+  `workflows/nightly.yaml`) and opens the shape of that kind.
+- Delete removes the file and the item it holds, the same as deleting
+  it in a file manager.
+- On a builtin, Make my own opens a copy at the same path without
+  `builtin/`; save it to use it in place of the builtin.
+- A file that changes on disk while open is reloaded, unless it has
+  unsaved edits.
+
+The tab writes only library files and `models.yaml`; a path with `..`, a
+hidden part or outside the layout is refused.
+
 ## Layout
 
 | Item | File |
