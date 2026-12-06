@@ -674,7 +674,12 @@ pub async fn reconcile(core: &Core) -> Result<Report> {
 
 /// [`reconcile`]; with `db` false only the folder is read (the poll), and
 /// the database side runs only when the folder changed.
+/// One pass at a time: a save from the Library screen runs its own pass
+/// while the background loop may be running one.
+static PASS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn pass(core: &Core, db: bool) -> Result<Report> {
+    let _one = PASS.lock().await;
     let mut rep = Report::default();
     if !enabled(core).await {
         return Ok(rep);
@@ -715,13 +720,14 @@ async fn pass(core: &Core, db: bool) -> Result<Report> {
                 index.insert(path.clone(), e);
             }
             Err(err) => {
-                refuse(core, &mut rep, path, &err).await?;
+                let reason = refuse(core, &mut rep, path, &err).await?;
                 let mut e = known.cloned().unwrap_or(LibraryFsEntry {
                     path: path.clone(),
                     kind,
                     ..Default::default()
                 });
                 e.refused_sha256 = h;
+                e.refused_reason = reason;
                 s.put_library_fs(&e).await?;
                 index.insert(path.clone(), e);
             }
@@ -746,7 +752,7 @@ async fn pass(core: &Core, db: bool) -> Result<Report> {
                 Err(err) => {
                     let mut e = known.unwrap_or_else(|| models_entry(String::new()));
                     e.refused_sha256 = h;
-                    refuse(core, &mut rep, models::PATH, &err).await?;
+                    e.refused_reason = refuse(core, &mut rep, models::PATH, &err).await?;
                     s.put_library_fs(&e).await?;
                     index.insert(e.path.clone(), e);
                 }
@@ -904,10 +910,142 @@ async fn pass(core: &Core, db: bool) -> Result<Report> {
             })
             .await?;
         }
+    }
+    if rep.changed() || !rep.refused.is_empty() {
         core.emit(SYNCED, &root.display().to_string(), &json!(rep))
             .await?;
     }
     Ok(rep)
+}
+
+// ---- the Library screen's file view -----------------------------------------------
+
+/// Where a file in the folder stands against the database.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", content = "reason", rename_all = "snake_case")]
+pub enum FileStatus {
+    /// The database holds what the file says.
+    Synced,
+    /// Edited and not read in yet (the next pass reads it).
+    Waiting,
+    /// The validators refused this text; the reason.
+    Refused(String),
+    /// A builtin copy under `builtin/`: rewritten every pass.
+    ReadOnly,
+}
+
+/// A file in the library folder.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct FileState {
+    /// Relative to the folder, with `/` separators.
+    pub path: String,
+    /// The kind it holds (`agent`, `crew`, `workflow`, `models`, ...), or
+    /// `builtin`.
+    pub kind: String,
+    pub status: FileStatus,
+}
+
+/// The folder and every file in it the library reads, in path order.
+pub async fn files(core: &Core) -> Result<(PathBuf, Vec<FileState>)> {
+    let root = root(core).await;
+    let index: HashMap<String, LibraryFsEntry> = core
+        .store()
+        .library_fs_entries()
+        .await?
+        .into_iter()
+        .map(|e| (e.path.clone(), e))
+        .collect();
+    let mut disk = files_on_disk(&root);
+    if let Ok(t) = std::fs::read_to_string(root.join(models::PATH)) {
+        disk.insert(models::PATH.into(), t);
+    }
+    let mut out: Vec<FileState> = disk
+        .iter()
+        .map(|(path, text)| {
+            let h = sha(text);
+            let status = match index.get(path) {
+                Some(e) if e.sha256 == h => FileStatus::Synced,
+                Some(e) if e.refused_sha256 == h => FileStatus::Refused(e.refused_reason.clone()),
+                _ => FileStatus::Waiting,
+            };
+            let kind = if path == models::PATH {
+                models::KIND.to_string()
+            } else {
+                kind_of_path(path).map(|k| k.0).unwrap_or_default()
+            };
+            FileState {
+                path: path.clone(),
+                kind,
+                status,
+            }
+        })
+        .collect();
+    let mut fixed = Vec::new();
+    all_files(&root, &root.join(BUILTIN_DIR), &mut fixed);
+    out.extend(fixed.into_iter().map(|path| FileState {
+        path,
+        kind: BUILTIN_DIR.into(),
+        status: FileStatus::ReadOnly,
+    }));
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok((root, out))
+}
+
+/// A relative path inside the folder: no `..`, no root, no hidden part.
+fn inside(path: &str) -> Result<()> {
+    let bad = path.is_empty()
+        || path.starts_with('/')
+        || path.contains('\\')
+        || path
+            .split('/')
+            .any(|p| p.is_empty() || p == ".." || p.starts_with('.'));
+    if bad {
+        bail!("{path:?} is not a path inside the library folder");
+    }
+    Ok(())
+}
+
+/// Whether the screen may write `path`: a library file or models.yaml,
+/// and not a builtin copy.
+pub fn writable(path: &str) -> Result<()> {
+    inside(path)?;
+    if path.split('/').next() == Some(BUILTIN_DIR) {
+        bail!("builtin/ is read-only: copy the file into agents/ or crews/ to change it");
+    }
+    if path != models::PATH && kind_of_path(path).is_none() {
+        bail!("{path} is not a library file (see the layout in docs/library.md)");
+    }
+    Ok(())
+}
+
+/// The text of a file in the folder.
+pub async fn read(core: &Core, path: &str) -> Result<String> {
+    inside(path)?;
+    let p = root(core).await.join(path);
+    std::fs::read_to_string(&p).with_context(|| format!("reading {path}"))
+}
+
+/// Writes a file and runs a pass, so the screen sees at once whether it was
+/// read in or refused. The same as saving it in an editor.
+pub async fn save(core: &Core, path: &str, text: &str) -> Result<Report> {
+    writable(path)?;
+    if !enabled(core).await {
+        bail!("library.files is off: the library is kept in the database only");
+    }
+    let root = root(core).await;
+    write_file(&root, path, text)?;
+    reconcile(core).await
+}
+
+/// Deletes a file and runs a pass (the item it held is deleted, as when the
+/// file is deleted in a file manager).
+pub async fn delete(core: &Core, path: &str) -> Result<Report> {
+    writable(path)?;
+    if !enabled(core).await {
+        bail!("library.files is off: the library is kept in the database only");
+    }
+    remove_file(&root(core).await, path);
+    reconcile(core).await
 }
 
 fn models_entry(sha256: String) -> LibraryFsEntry {
@@ -932,7 +1070,7 @@ async fn apply_models(core: &Core, text: &str) -> Result<()> {
 }
 
 /// Records a refused file: in the report and the audit ledger.
-async fn refuse(core: &Core, rep: &mut Report, path: &str, err: &anyhow::Error) -> Result<()> {
+async fn refuse(core: &Core, rep: &mut Report, path: &str, err: &anyhow::Error) -> Result<String> {
     let reason = format!("{err:#}");
     rep.refused.push((path.to_string(), reason.clone()));
     core.audit_record(kls_store::audit::LedgerDraft {
@@ -945,7 +1083,7 @@ async fn refuse(core: &Core, rep: &mut Report, path: &str, err: &anyhow::Error) 
         ..Default::default()
     })
     .await?;
-    Ok(())
+    Ok(reason)
 }
 
 /// Events after which the database holds something the files do not.

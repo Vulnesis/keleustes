@@ -16,6 +16,8 @@ pub mod host;
 pub mod init_draft;
 pub mod knowledge;
 pub mod library;
+pub mod library_files;
+pub mod library_map;
 pub mod library_search;
 pub mod memory;
 pub mod models;
