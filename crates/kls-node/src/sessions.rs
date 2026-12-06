@@ -108,6 +108,7 @@ fn extras_of(u: &pb::SessionUpsert) -> kls_core::belai::ExtrasUpdate {
             questions_json: a.questions_json.clone(),
             asked_at: a.asked_at_ms,
             relay_json: a.relay_json.clone(),
+            forge_url: a.forge_url.clone(),
         }),
         None if !u.pending_question_id.is_empty() => Some(PendingAsk {
             id: u.pending_question_id.clone(),

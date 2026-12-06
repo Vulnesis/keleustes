@@ -103,6 +103,7 @@ fn clean_ask(mut a: PendingAsk) -> Option<PendingAsk> {
     a.kind = cap(a.kind.trim(), 32);
     a.title = cap(&a.title, MAX_TITLE);
     a.tool = cap(&a.tool, 120);
+    a.forge_url = cap(a.forge_url.trim(), 300);
     a.options.truncate(MAX_OPTIONS);
     a.options.retain(|o| !o.id.trim().is_empty());
     for o in &mut a.options {
@@ -262,6 +263,16 @@ impl Core {
                 &json!({ "nodeId": node_id, "ask": x.pending_ask.as_ref().map(|a| &a.id) }),
             )
             .await?;
+        }
+        // The issue or pull request the session filed for its question. A
+        // bad link is refused and audited; it does not fail the upsert.
+        if let Some(a) = x.pending_ask.as_ref().filter(|a| !a.forge_url.is_empty())
+            && before.pending_ask.as_ref().map(|b| (&b.id, &b.forge_url))
+                != Some((&a.id, &a.forge_url))
+            && let Err(e) =
+                crate::ask_links::link(self, session_id, &a.id, &a.forge_url, "host").await
+        {
+            tracing::debug!("question link from {node_id}: {e:#}");
         }
         // Usage rows for Budgets: one per model; an older host's session
         // totals as one row, only while no per-model rows exist.

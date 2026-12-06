@@ -16,6 +16,7 @@ pub use kls_store;
 
 pub mod artifacts;
 /// Prompt and dispatch attachments (#53) and agent files (agent B).
+pub mod ask_links;
 pub mod attachments;
 pub mod audit;
 pub mod belai;

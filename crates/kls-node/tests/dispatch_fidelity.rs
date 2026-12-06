@@ -388,6 +388,7 @@ async fn p3_fields_cross_the_wire_behind_their_features() {
                 })
                 .to_vec(),
             relay_json: r#"{"text":"draft","direction":""}"#.into(),
+            forge_url: "https://github.com/acme/api/issues/7".into(),
             ..Default::default()
         }),
         checkpoints: vec![pb::Checkpoint {
@@ -410,7 +411,10 @@ async fn p3_fields_cross_the_wire_behind_their_features() {
         .unwrap()
         .unwrap();
     assert_eq!(x.checkpoints[0].entry_id, "e3");
-    assert!(x.pending_ask.unwrap().relay_json.contains("draft"));
+    let ask = x.pending_ask.unwrap();
+    assert!(ask.relay_json.contains("draft"));
+    // P4: the issue the session filed for its question reaches the store.
+    assert_eq!(ask.forge_url, "https://github.com/acme/api/issues/7");
     h.core()
         .queue_action("s1", "rewind", &["cp1".into()], "owner")
         .await
