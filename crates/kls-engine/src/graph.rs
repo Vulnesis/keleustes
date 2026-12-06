@@ -783,7 +783,9 @@ pub const SEVERITIES: [&str; 4] = ["info", "notice", "warning", "critical"];
 /// The factory never merges: there is no `merge` output. `conflict_cards`
 /// runs in the engine (`kls_engine::conflicts`), not through the forge;
 /// `vex` keeps an OpenVEX document on the step and calls nothing.
-pub const GITHUB_ACTIONS: [&str; 9] = [
+/// `create_issue` opens one issue for the run; `issue_candidates` lists the
+/// run's pull requests on that issue so a person picks one to merge.
+pub const GITHUB_ACTIONS: [&str; 11] = [
     "draft_pr",
     "issue_comment",
     "pr_review",
@@ -793,7 +795,61 @@ pub const GITHUB_ACTIONS: [&str; 9] = [
     "add_label",
     "conflict_cards",
     "vex",
+    "create_issue",
+    "issue_candidates",
 ];
+
+/// CLI scan jobs that are security work.
+pub const SECURITY_JOBS: [&str; 13] = [
+    "sca",
+    "sast",
+    "secrets",
+    "iac",
+    "malscan",
+    "containers",
+    "image",
+    "fix",
+    "vex-apply",
+    "scan",
+    "triage",
+    "gha-advisories",
+    "gha-code-scanning",
+];
+
+/// Whether a node does security work: a scan with a security job, or a
+/// crew or agent whose name says security.
+pub fn is_security_node(n: &Node) -> bool {
+    match n.kind.as_str() {
+        "scan" => SECURITY_JOBS.contains(&n.str("job")),
+        "crew" => [n.str("crew"), n.str("agent"), n.str("profile")]
+            .iter()
+            .any(|s| s.contains("security")),
+        _ => false,
+    }
+}
+
+/// Whether a workflow does security work. Its pull requests must carry a
+/// VEX document, so a `vex` step has to come before each `draft_pr`.
+pub fn is_security_graph(g: &Graph) -> bool {
+    g.nodes.iter().any(is_security_node)
+}
+
+/// Whether some node upstream of `id` (following edges backwards) matches.
+pub fn has_upstream(g: &Graph, id: &str, pred: impl Fn(&Node) -> bool) -> bool {
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut queue: Vec<&str> = vec![id];
+    while let Some(at) = queue.pop() {
+        for e in g.incoming(at) {
+            if seen.insert(e.from.as_str()) {
+                if g.node(&e.from).is_some_and(&pred) {
+                    return true;
+                }
+                queue.push(e.from.as_str());
+            }
+        }
+    }
+    false
+}
 /// Board statuses (M2's lists).
 pub const CARD_STATUSES: [&str; 6] = ["triage", "backlog", "todo", "doing", "review", "done"];
 

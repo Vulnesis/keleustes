@@ -714,6 +714,17 @@ impl ForgeApi for GitLabApi {
         Ok(())
     }
 
+    async fn close_pull(&self, c: &Client, key: &str, n: i64, caller: &str) -> Result<()> {
+        c.request(
+            "PUT",
+            &format!("{}/merge_requests/{n}", project(c, key)),
+            Some(&json!({ "state_event": "close" })),
+            caller,
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn add_labels(
         &self,
         c: &Client,

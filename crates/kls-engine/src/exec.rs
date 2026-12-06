@@ -1043,6 +1043,9 @@ impl Engine {
         if ev.kind.starts_with("dispatch.") || ev.kind.starts_with("session.") {
             self.settle_dispatch(ev, &data).await?;
         }
+        if let Err(e) = crate::candidates::on_event(self.core(), &ev.kind, &data).await {
+            tracing::warn!("issue candidates: {e:#}");
+        }
         if ev.kind == crate::conflicts::EVENT
             && let Err(e) = crate::conflicts::on_conflict(self.core(), &data).await
         {
@@ -2601,6 +2604,28 @@ impl Engine {
                             json!({ "skipped": "autonomy", "required": need, "autonomy": have, "action": action }),
                         )
                         .await;
+                }
+                // Security work carries VEX: its pull request needs a `vex`
+                // step before it, and the document goes onto the branch.
+                let mut ctx = ctx;
+                if action == "draft_pr" && crate::graph::is_security_graph(g) {
+                    match steps::latest_vex(g, steps, st.seq) {
+                        steps::Vex::Missing => {
+                            let why = "security work opens a pull request only after a vex step records its VEX";
+                            guard::refuse(
+                                self.core(),
+                                "github",
+                                why,
+                                json!({ "runId": run.id, "stepId": st.id, "repo": run.repo, "action": action }),
+                            )
+                            .await?;
+                            return self
+                                .fail(&st, "vex_required", json!({ "error": why }))
+                                .await;
+                        }
+                        steps::Vex::Doc(doc) => ctx["vex"] = doc,
+                        steps::Vex::NoFindings => {}
+                    }
                 }
                 let sc = StepContext {
                     run: run.clone(),

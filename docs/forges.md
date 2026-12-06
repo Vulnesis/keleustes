@@ -42,7 +42,9 @@ Deep links: `keleustes://repos/signin[:refresh][:browser|:token][@<connection id
 - While the factory is stopped, automation (poller, workflow steps) is
   refused (`forge.refused`, audited). A person's click still works.
 - The factory never merges: only a person's Merge click does, and not on a
-  repository whose autonomy is `observe`.
+  repository whose autonomy is `observe`. When a person merges one of an
+  issue's candidate pull requests, the factory closes the others
+  ([Remediation workflows](remediation.md)).
 - Off GitHub a conflict resolution is a merge commit built with git and
   pushed with `--force-with-lease` (`signing: unsigned_push`); it needs the
   local CLI.

@@ -1544,3 +1544,258 @@ async fn profile_step_below_suggest_stores_the_profile_and_writes_nothing() {
                 && e.subject["target"]["action"] == "repo_profile")
     );
 }
+
+// ---- remediation: one issue, candidate pull requests, VEX ---------------------
+
+/// A step context for node `b` after `earlier` steps (node id, type,
+/// details), in a fresh run of a one-node workflow.
+async fn ctx_after(t: &T, node: Value, earlier: &[(&str, &str, Value)]) -> StepContext {
+    // Published as a plain step: the node under test names steps this
+    // one-node workflow does not have.
+    let plain =
+        json!({"id":"b","type":"github","title":"Plain","config":{"action":"issue_comment"}});
+    let wf = published(&t.core, flow(json!({"kind":"manual"}), plain)).await;
+    let out = ops::start_run(
+        &t.core,
+        StartRun {
+            workflow_id: wf,
+            trigger: TriggerInfo {
+                kind: "manual".into(),
+                ..Default::default()
+            },
+            repo: "acme/api".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let run = out.run().unwrap().clone();
+    let s = t.core.store();
+    let mut all: Vec<(&str, &str, Value, &str)> = earlier
+        .iter()
+        .map(|(id, kind, d)| (*id, *kind, d.clone(), "succeeded"))
+        .collect();
+    all.push(("b", "github", json!({}), "running"));
+    let mut seen: Vec<&str> = Vec::new();
+    for (id, kind, details, status) in all {
+        let attempt = seen.iter().filter(|x| **x == id).count() as i64 + 1;
+        seen.push(id);
+        s.insert_step(&RunStep {
+            attempt,
+            id: uuid::Uuid::now_v7().to_string(),
+            run_id: run.id.clone(),
+            node_id: id.into(),
+            node_type: kind.into(),
+            status: status.into(),
+            details_json: details.to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    }
+    let steps = s.run_steps(&run.id).await.unwrap();
+    let step = steps.iter().rfind(|x| x.node_id == "b").unwrap().clone();
+    StepContext {
+        context: crate::exec::run_context(&run, &steps),
+        run,
+        node: serde_json::from_value(node).unwrap(),
+        step,
+    }
+}
+
+#[tokio::test]
+async fn create_issue_opens_one_issue_with_the_findings() {
+    let t = setup().await;
+    let f = forge_of(&t);
+    t.gh.on(
+        "POST",
+        "/repos/acme/api/issues",
+        201,
+        json!({"number": 7, "html_url": "https://github.com/acme/api/issues/7"}),
+    );
+    let node =
+        json!({"id":"b","type":"github","title":"Capture","config":{"action":"create_issue"}});
+    let scan = json!({"result": scan_result(
+        json!([{"id":"CVE-2024-0001","kind":"vuln","path":"package.json","severity":"high","ref":"lodash@4"}]), 1)});
+    let ctx = ctx_after(&t, node.clone(), &[("s", "scan", scan.clone())]).await;
+    let out = f.action(&ctx, "create_issue").await.unwrap();
+    assert_eq!(
+        (out["number"].as_i64(), out["created"].as_bool()),
+        (Some(7), Some(true))
+    );
+    let made = posted(&t.gh, "POST", "/repos/acme/api/issues");
+    assert_eq!(made.len(), 1);
+    assert!(
+        made[0]["title"]
+            .as_str()
+            .unwrap()
+            .contains("3 security findings"),
+        "{}",
+        made[0]
+    );
+    let body = made[0]["body"].as_str().unwrap();
+    assert!(
+        body.contains("| CVE-2024-0001 | high | `package.json` |"),
+        "{body}"
+    );
+    assert!(body.contains("<!-- keleustes:issue run="));
+
+    // A retry of the same node finds the issue it opened.
+    let again = ctx_after(
+        &t,
+        node,
+        &[("s", "scan", scan), ("b", "github", out.clone())],
+    )
+    .await;
+    let out = f.action(&again, "create_issue").await.unwrap();
+    assert_eq!(
+        (out["number"].as_i64(), out["created"].as_bool()),
+        (Some(7), Some(false))
+    );
+    assert_eq!(t.gh.count("POST", "/repos/acme/api/issues"), 1);
+}
+
+#[tokio::test]
+async fn draft_pr_takes_the_crews_branch_refers_to_the_issue_and_carries_vex() {
+    let t = setup().await;
+    let f = forge_of(&t);
+    t.gh.on(
+        "POST",
+        "/repos/acme/api/pulls",
+        201,
+        json!({"number": 21, "html_url": "https://github.com/acme/api/pull/21"}),
+    );
+    register(&t.gh, 21, true, &["success"]);
+    let node = json!({"id":"b","type":"github","title":"Candidate","config":{
+        "action":"draft_pr","from":"c","refs":"i","strategy":"upgrade lodash"}});
+    let mut ctx = ctx_after(
+        &t,
+        node,
+        &[
+            ("i", "github", json!({"number": 7, "issue": true})),
+            ("c", "crew", json!({"branch": "belai/K-abc/a1"})),
+        ],
+    )
+    .await;
+    ctx.context["vex"] = json!({"@context": "https://openvex.dev/ns/v0.2.0", "statements": []});
+    let vex_put = format!(
+        "/repos/acme/api/contents/{}",
+        crate::forge::vex_path(&ctx.run.id)
+    );
+    t.gh.on("PUT", &vex_put, 201, json!({}));
+    let out = f.action(&ctx, "draft_pr").await.unwrap();
+    assert_eq!(out["refs"], 7, "{out}");
+    assert_eq!(out["strategy"], "upgrade lodash");
+    let vex = posted(&t.gh, "PUT", &vex_put);
+    assert_eq!(vex.len(), 1, "the VEX document is committed to the branch");
+    assert_eq!(vex[0]["branch"], "belai/K-abc/a1");
+    let pr = posted(&t.gh, "POST", "/repos/acme/api/pulls");
+    assert_eq!(pr[0]["head"], "belai/K-abc/a1");
+    let body = pr[0]["body"].as_str().unwrap();
+    assert!(
+        body.contains("Refs #7") && body.contains("Strategy: upgrade lodash"),
+        "{body}"
+    );
+    assert!(
+        pr[0]["title"]
+            .as_str()
+            .unwrap()
+            .ends_with(": upgrade lodash")
+    );
+}
+
+#[tokio::test]
+async fn issue_candidates_lists_the_runs_pull_requests_once() {
+    let t = setup().await;
+    let f = forge_of(&t);
+    t.gh.on(
+        "POST",
+        "/repos/acme/api/issues/7/comments",
+        201,
+        json!({"id": 99, "html_url": "https://github.com/acme/api/issues/7#c99"}),
+    );
+    let node = json!({"id":"b","type":"github","title":"List","config":{"action":"issue_candidates","issue":"i"}});
+    let earlier = [
+        ("i", "github", json!({"number": 7, "issue": true})),
+        (
+            "p1",
+            "github",
+            json!({"number": 21, "refs": 7, "strategy": "upgrade", "url": "u21"}),
+        ),
+        (
+            "p2",
+            "github",
+            json!({"number": 22, "refs": 7, "strategy": "replace", "url": "u22"}),
+        ),
+        ("p3", "github", json!({"number": 23, "refs": 8})),
+    ];
+    let ctx = ctx_after(&t, node, &earlier).await;
+    let out = f.action(&ctx, "issue_candidates").await.unwrap();
+    assert_eq!(out["pulls"], json!([21, 22]), "{out}");
+    let c = posted(&t.gh, "POST", "/repos/acme/api/issues/7/comments");
+    let body = c[0]["body"].as_str().unwrap();
+    assert!(
+        body.contains("- [ ] #21: upgrade\n- [ ] #22: replace"),
+        "{body}"
+    );
+    let rows = t
+        .core
+        .store()
+        .issue_candidates("acme/api", 7)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.iter().map(|r| r.pull).collect::<Vec<_>>(),
+        vec![21, 22]
+    );
+    assert_eq!(rows[0].run_id, ctx.run.id);
+
+    // A merge closes the sibling and says so; its branch is not touched.
+    t.gh.on(
+        "PATCH",
+        "/repos/acme/api/issues/22",
+        200,
+        json!({"number": 22}),
+    );
+    t.gh.on(
+        "POST",
+        "/repos/acme/api/issues/22/comments",
+        201,
+        json!({"id": 1}),
+    );
+    // As on_event does for the merge, with the fake forge client.
+    let s = t.core.store();
+    s.set_issue_candidate_state("acme/api", 21, "merged")
+        .await
+        .unwrap();
+    let me = s.issue_candidate("acme/api", 21).await.unwrap().unwrap();
+    let all = s.issue_candidates("acme/api", 7).await.unwrap();
+    let close = crate::candidates::plan(&all, 21, true);
+    assert_eq!(close, vec![22]);
+    let c = Client::new(t.gh.clone(), t.core.clone());
+    crate::candidates::close_siblings(&t.core, &c, &me, 21, &close)
+        .await
+        .unwrap();
+    let closed = posted(&t.gh, "PATCH", "/repos/acme/api/issues/22");
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0]["state"], "closed");
+    assert!(
+        posted(&t.gh, "POST", "/repos/acme/api/issues/22/comments")[0]["body"]
+            .as_str()
+            .unwrap()
+            .contains("#21 was merged for #7")
+    );
+    assert_eq!(t.gh.count("POST", "/repos/acme/api/issues/7/comments"), 2);
+    assert!(
+        t.gh.calls().iter().all(|c| c.method != "DELETE"),
+        "branches are kept"
+    );
+    let rows = t
+        .core
+        .store()
+        .issue_candidates("acme/api", 7)
+        .await
+        .unwrap();
+    let states: Vec<&str> = rows.iter().map(|r| r.state.as_str()).collect();
+    assert_eq!(states, vec!["merged", "closed"]);
+}

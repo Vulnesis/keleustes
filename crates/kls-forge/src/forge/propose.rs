@@ -201,6 +201,77 @@ pub async fn propose_file(c: &Client, key: &str, p: &Proposal, caller: &str) -> 
     Ok(pr)
 }
 
+/// Adds or replaces files on an existing branch (the factory's VEX
+/// document on a fix branch): one commit per file, one in all on GitLab.
+/// Every write goes through `Client::request` (kill switch, cap, audit).
+pub async fn commit_files(
+    c: &Client,
+    key: &str,
+    branch: &str,
+    files: &[(String, String)],
+    message: &str,
+    caller: &str,
+) -> Result<()> {
+    for (path, _) in files {
+        if path.is_empty() || path.starts_with('/') || path.contains("..") {
+            bail!("not a repository path: {path}");
+        }
+    }
+    let r = c.forge_name(key).to_string();
+    match c.api().dialect() {
+        Dialect::GitHub | Dialect::Gitea => {
+            let gitea = c.api().dialect() == Dialect::Gitea;
+            for (path, content) in files {
+                let url = format!("/repos/{r}/contents/{}", encode_path(path));
+                let sha = c
+                    .get_json(&format!("{url}?ref={}", encode_component(branch)), caller)
+                    .await
+                    .ok()
+                    .map(|v| s(&v, "sha").to_string())
+                    .filter(|x| !x.is_empty());
+                let mut body =
+                    json!({ "message": message, "content": b64(content), "branch": branch });
+                let method = match (&sha, gitea) {
+                    (Some(x), _) => {
+                        body["sha"] = json!(x);
+                        "PUT"
+                    }
+                    (None, true) => "POST",
+                    (None, false) => "PUT",
+                };
+                c.request(method, &url, Some(&body), caller).await?;
+            }
+        }
+        Dialect::GitLab => {
+            let project = super::gitlab::project(c, key);
+            let mut actions = Vec::new();
+            for (path, content) in files {
+                let exists = c
+                    .get_json(
+                        &format!(
+                            "{project}/repository/files/{}?ref={}",
+                            encode_component(path),
+                            encode_component(branch)
+                        ),
+                        caller,
+                    )
+                    .await
+                    .is_ok();
+                actions.push(json!({ "action": if exists { "update" } else { "create" },
+                                     "file_path": path, "content": content }));
+            }
+            c.request(
+                "POST",
+                &format!("{project}/repository/commits"),
+                Some(&json!({ "branch": branch, "commit_message": message, "actions": actions })),
+                caller,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
 /// Accepts a pending AGENTS.md draft: opens its pull request (with the
 /// person's edits, when they made any) and records the decision. Refused
 /// under the kill switch before any write.

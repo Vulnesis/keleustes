@@ -1124,10 +1124,11 @@
     "id": "security-patch-train",
     "category": "Security",
     "name": "Security patch train",
-    "description": "Every week the security crew scans for known vulnerabilities, patches them and verifies each fix; green checks gate a draft pull request.",
+    "description": "Every week the security crew scans for known vulnerabilities, patches them and verifies each fix; the run records VEX and green checks gate a draft pull request that carries it.",
     "flow": [
       "weekly",
       "belai:security",
+      "VEX",
       "checks",
       "draft PR"
     ],
@@ -1190,7 +1191,7 @@
             "prState": "draft"
           },
           "position": {
-            "x": 480,
+            "x": 700,
             "y": 80
           }
         },
@@ -1203,7 +1204,19 @@
             "onFail": "end_run"
           },
           "position": {
-            "x": 700,
+            "x": 920,
+            "y": 80
+          }
+        },
+        {
+          "id": "n5",
+          "type": "github",
+          "title": "Record VEX",
+          "config": {
+            "action": "vex"
+          },
+          "position": {
+            "x": 480,
             "y": 80
           }
         }
@@ -1215,6 +1228,10 @@
         },
         {
           "from": "n2",
+          "to": "n5"
+        },
+        {
+          "from": "n5",
           "to": "n3"
         },
         {
@@ -4279,6 +4296,307 @@
       "limits": {
         "runBudgetTokens": 40000
       }
+    }
+  },
+  {
+    "id": "remediation-candidates",
+    "category": "Security",
+    "name": "Remediate: fix now or offer candidates",
+    "description": "Label an issue or pull request sf:remediate. The repository is scanned and the run records VEX. Easy findings are fixed in one session and proposed as a draft pull request that carries the VEX document. Hard ones (any critical, or more than three high) become an issue; two crews each try a different strategy, open a draft pull request that refers to it, and the issue lists both so a person merges one. Keleustes closes the others when one merges.",
+    "flow": [
+      "label sf:remediate",
+      "scan",
+      "VEX",
+      "easy or hard",
+      "draft PR | issue + candidate PRs"
+    ],
+    "trigger": {
+      "kind": "label",
+      "label": "label sf:remediate"
+    },
+    "output": "Draft PR, or an issue with candidate PRs",
+    "badges": [
+      "needs GitHub"
+    ],
+    "requires": {
+      "crews": [
+        "belai:security"
+      ],
+      "integrations": [
+        "github"
+      ]
+    },
+    "graph": {
+      "nodes": [
+        {
+          "id": "n1",
+          "type": "trigger",
+          "title": "Label sf:remediate",
+          "config": {
+            "kind": "label",
+            "label": "sf:remediate",
+            "overlap": "skip_if_running",
+            "maxRunsPerHour": 4
+          },
+          "position": {
+            "x": 40,
+            "y": 200
+          }
+        },
+        {
+          "id": "n2",
+          "type": "scan",
+          "title": "Scan dependencies",
+          "config": {
+            "source": "cli",
+            "job": "sca"
+          },
+          "position": {
+            "x": 260,
+            "y": 200
+          }
+        },
+        {
+          "id": "n3",
+          "type": "github",
+          "title": "Record VEX",
+          "config": {
+            "action": "vex"
+          },
+          "position": {
+            "x": 480,
+            "y": 200
+          }
+        },
+        {
+          "id": "n4",
+          "type": "condition",
+          "title": "Easy to fix?",
+          "config": {
+            "rules": [
+              {
+                "path": "steps.n2.result.counts.critical",
+                "op": "gt",
+                "value": 0,
+                "outcome": "hard"
+              },
+              {
+                "path": "steps.n2.result.counts.high",
+                "op": "gt",
+                "value": 3,
+                "outcome": "hard"
+              }
+            ],
+            "default": "easy",
+            "outcomes": [
+              {
+                "value": "easy"
+              },
+              {
+                "value": "hard"
+              }
+            ]
+          },
+          "position": {
+            "x": 700,
+            "y": 200
+          }
+        },
+        {
+          "id": "n5",
+          "type": "crew",
+          "title": "Fix in one session",
+          "config": {
+            "dispatch": "crew",
+            "crew": "belai:security",
+            "mode": "goal",
+            "await": "session",
+            "maxAttempts": 2,
+            "brief": "Fix the findings from the scan in this session with the smallest safe change, run the tests, and push the branch."
+          },
+          "position": {
+            "x": 920,
+            "y": 80
+          }
+        },
+        {
+          "id": "n6",
+          "type": "github",
+          "title": "Draft PR",
+          "config": {
+            "action": "draft_pr",
+            "prState": "draft",
+            "from": "n5",
+            "ifNoBranch": "skip"
+          },
+          "position": {
+            "x": 1140,
+            "y": 80
+          }
+        },
+        {
+          "id": "n7",
+          "type": "gate",
+          "title": "Checks pass",
+          "config": {
+            "check": "forge",
+            "onFail": "end_run"
+          },
+          "position": {
+            "x": 1360,
+            "y": 80
+          }
+        },
+        {
+          "id": "n8",
+          "type": "github",
+          "title": "Capture the problem as an issue",
+          "config": {
+            "action": "create_issue"
+          },
+          "position": {
+            "x": 920,
+            "y": 320
+          }
+        },
+        {
+          "id": "n9",
+          "type": "crew",
+          "title": "Strategy: smallest safe upgrade",
+          "config": {
+            "dispatch": "crew",
+            "crew": "belai:security",
+            "mode": "goal",
+            "await": "session",
+            "maxAttempts": 1,
+            "brief": "Fix the findings by upgrading each affected dependency to the nearest version that is not vulnerable, keeping every other version as it is. Run the tests and push the branch."
+          },
+          "position": {
+            "x": 1140,
+            "y": 260
+          }
+        },
+        {
+          "id": "n10",
+          "type": "crew",
+          "title": "Strategy: replace or remove",
+          "config": {
+            "dispatch": "crew",
+            "crew": "belai:security",
+            "mode": "goal",
+            "await": "session",
+            "maxAttempts": 1,
+            "brief": "Fix the findings by replacing or removing the affected dependencies (a maintained alternative, or code that no longer needs them), not by upgrading them. Run the tests and push the branch."
+          },
+          "position": {
+            "x": 1140,
+            "y": 380
+          }
+        },
+        {
+          "id": "n11",
+          "type": "github",
+          "title": "Candidate PR: upgrade",
+          "config": {
+            "action": "draft_pr",
+            "prState": "draft",
+            "from": "n9",
+            "refs": "n8",
+            "strategy": "smallest safe upgrade",
+            "ifNoBranch": "skip"
+          },
+          "position": {
+            "x": 1360,
+            "y": 260
+          }
+        },
+        {
+          "id": "n12",
+          "type": "github",
+          "title": "Candidate PR: replace",
+          "config": {
+            "action": "draft_pr",
+            "prState": "draft",
+            "from": "n10",
+            "refs": "n8",
+            "strategy": "replace or remove",
+            "ifNoBranch": "skip"
+          },
+          "position": {
+            "x": 1360,
+            "y": 380
+          }
+        },
+        {
+          "id": "n13",
+          "type": "github",
+          "title": "List the candidates on the issue",
+          "config": {
+            "action": "issue_candidates",
+            "issue": "n8"
+          },
+          "position": {
+            "x": 1580,
+            "y": 320
+          }
+        }
+      ],
+      "edges": [
+        {
+          "from": "n1",
+          "to": "n2"
+        },
+        {
+          "from": "n2",
+          "to": "n3"
+        },
+        {
+          "from": "n3",
+          "to": "n4"
+        },
+        {
+          "from": "n4",
+          "to": "n5",
+          "outcome": "easy"
+        },
+        {
+          "from": "n5",
+          "to": "n6"
+        },
+        {
+          "from": "n6",
+          "to": "n7"
+        },
+        {
+          "from": "n4",
+          "to": "n8",
+          "outcome": "hard"
+        },
+        {
+          "from": "n8",
+          "to": "n9"
+        },
+        {
+          "from": "n8",
+          "to": "n10"
+        },
+        {
+          "from": "n9",
+          "to": "n11"
+        },
+        {
+          "from": "n10",
+          "to": "n12"
+        },
+        {
+          "from": "n11",
+          "to": "n13"
+        },
+        {
+          "from": "n12",
+          "to": "n13"
+        }
+      ]
     }
   }
 ]
