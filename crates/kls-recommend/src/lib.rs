@@ -20,6 +20,7 @@
 //! close when the hook appears and stay dismissed when dismissed.
 
 pub mod eval;
+pub mod library;
 pub mod rules;
 pub mod script;
 
@@ -28,7 +29,8 @@ use std::path::{Path, PathBuf};
 /// Rule family prefix: findings are `recommend.<id>`.
 pub const FAMILY: &str = "recommend";
 
-/// Where user rules live under a data directory.
+/// Where user rules live under a data directory, unless `library.dir`
+/// names another library folder ([`library::use_library`]).
 pub fn rules_dir(data: &Path) -> PathBuf {
     data.join("library").join("recommendations")
 }
@@ -37,10 +39,11 @@ pub fn rules_dir(data: &Path) -> PathBuf {
 /// again on every evaluation, so an edited file applies at the next scan.
 /// Every process that ingests reports calls this before its first ingest.
 pub fn register(data: &Path) {
-    let dir = rules_dir(data);
+    let fallback = rules_dir(data);
     kls_readiness::rules::register(
         FAMILY,
         Box::new(move |f, _l, _o| {
+            let dir = library::dir().unwrap_or_else(|| fallback.clone());
             let (rules, problems) = rules::load(Some(&dir));
             for p in problems {
                 tracing::warn!("recommendation rules: {p}");

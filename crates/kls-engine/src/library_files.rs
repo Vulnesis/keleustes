@@ -26,7 +26,7 @@ pub const KIND: &str = "workflow";
 /// Adds workflows and the builtin copies to the library folder.
 pub fn register() {
     library_fs::register(Arc::new(Workflows));
-    library_fs::register_builtins(Arc::new(builtins));
+    library_fs::register_builtins("engine", Arc::new(builtins));
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -192,7 +192,7 @@ impl FileKind for Workflows {
 pub fn builtins() -> Vec<(String, String)> {
     let mut out = vec![(
         "README.md".to_string(),
-        "# Builtin agents and crews\n\nRead-only copies of the agents and crews Keleustes ships, rewritten on\nevery sync. Copy one into `agents/` or `crews/` at the top of the library\nto make it your own: yours is used in place of the builtin with that name.\n".to_string(),
+        "# Builtin agents, crews and recommendation rules\n\nRead-only copies of what Keleustes ships, rewritten on every sync. Copy an\nagent or crew into `agents/` or `crews/` at the top of the library to make\nit your own: yours is used in place of the builtin with that name. Rules\nin `recommendations/` replace a built-in rule with the same id.\n".to_string(),
     )];
     for p in crate::catalogue::profiles() {
         let mut meta = p.clone();

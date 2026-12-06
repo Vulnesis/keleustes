@@ -641,6 +641,10 @@ fn main() -> Result<()> {
         }
         (Err(e), _) => return Err(e),
     };
+    // Every kind of library file, for every verb as well as the window:
+    // a `keleustes library sync` must read workflows and rule files too.
+    kls_engine::library_files::register();
+    rt.block_on(kls_recommend::library::use_library(&core));
 
     if let (Some(cmd), Some(ctx)) = (&cli.cmd, &verb) {
         // Verbs owned elsewhere keep their own output and exit code; under

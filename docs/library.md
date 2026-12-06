@@ -75,7 +75,8 @@ Workflows. Only items a published workflow reaches are drawn.
 | Any other kind (`prompt`, `command`, `process`, `hook`, `mcp`, `repo`, `budget`, `provider`, `rewrite`) | `<kind>/<name>.md` |
 | Model tiers | `models.yaml` (see [Model tiers](#model-tiers-modelsyaml)) |
 | Workflow | `workflows/<slug>.yaml` |
-| Builtin agents and crews (read-only) | `builtin/agents/<name>.md`, `builtin/crews/<name>.yaml` |
+| Recommendation rules (docs/recommendations.md) | `recommendations/<name>.yaml` |
+| Builtin agents, crews and rules (read-only) | `builtin/agents/<name>.md`, `builtin/crews/<name>.yaml`, `builtin/recommendations.yaml` |
 
 A `:` in a name is written as `+` in the file name, so `belai:security` is
 `agents/belai+security.md`. The name inside the file is the one that counts.
@@ -163,9 +164,11 @@ Runs keep the version they started on.
 
 ## Builtin agents and crews
 
-`builtin/` holds read-only copies of the agents and crews Keleustes ships,
-written again on every pass (an edit there is undone). To change one, copy
-it into `agents/` or `crews/`. A saved agent with a builtin's name is used
+`builtin/` holds read-only copies of the agents, crews and recommendation
+rules Keleustes ships, written again on every pass (an edit there is
+undone). To change an agent or crew, copy it into `agents/` or `crews/`;
+to change a rule, copy it into a file in `recommendations/` (a rule with
+a built-in's id replaces it). A saved agent with a builtin's name is used
 in its place; a saved crew with a builtin's name sets that crew's members.
 
 ## Model tiers: models.yaml

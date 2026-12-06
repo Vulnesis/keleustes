@@ -533,6 +533,10 @@ pub fn starter(path: &str) -> String {
         "workflow" => format!(
             "name: {name}\ndescription: \nenabled: true\ngraph:\n  nodes: []\n  edges: []\n"
         ),
+        // docs/recommendations.md, Your own rules.
+        "recommendation" => {
+            "rules:\n  - id: \n    title: \n    event: pre-commit\n    files: any\n".into()
+        }
         k => lf::render_item(k, &name, "", ""),
     }
 }
