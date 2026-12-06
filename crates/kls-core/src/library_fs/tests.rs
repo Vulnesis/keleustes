@@ -1,0 +1,310 @@
+use super::*;
+
+async fn core() -> (Core, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    (Core::open(dir.path(), None).await.unwrap(), dir)
+}
+
+fn read(root: &Path, rel: &str) -> String {
+    std::fs::read_to_string(root.join(rel)).unwrap()
+}
+
+#[test]
+fn every_kind_has_one_path_and_back() {
+    for (kind, name, path) in [
+        ("agent", "belai:security", "agents/belai+security.md"),
+        ("crew", "fixers", "crews/fixers.yaml"),
+        ("skill", "triage", "skills/triage/SKILL.md"),
+        ("prompt", "review.v2", "prompt/review.v2.md"),
+        ("mcp", "github", "mcp/github.md"),
+    ] {
+        assert_eq!(path_for(kind, name), path);
+        assert_eq!(
+            kind_of_path(path),
+            Some((kind.into(), name.into())),
+            "{path}"
+        );
+    }
+    for not in [
+        "notes.md",
+        "agents/a.txt",
+        "skill/x.md",
+        "skills/x/README.md",
+        "unknown/x.md",
+        "agents/.md",
+    ] {
+        assert_eq!(kind_of_path(not), None, "{not}");
+    }
+}
+
+#[test]
+fn an_agent_file_round_trips_with_its_skills_on_their_own_line() {
+    let a = AgentProfile {
+        id: "a1".into(),
+        name: "belai:fixer".into(),
+        description: "Fixes things".into(),
+        prompt: "You fix things.\n\nCarefully.".into(),
+        provider: "anthropic".into(),
+        model: "claude-x".into(),
+        tools: vec!["Read".into(), "Edit".into()],
+        avatar_svg: "<svg/>".into(),
+        meta_json: json!({"skills": ["triage"], "mode": "worker"}).to_string(),
+        ..Default::default()
+    };
+    let text = render_agent(&a);
+    assert!(text.contains("\nskills: triage\n"), "{text}");
+    assert!(text.contains("\nmodel: anthropic/claude-x\n"), "{text}");
+    assert!(!text.contains("\"skills\""), "{text}");
+    let back = parse_agent(&text, "ignored", &a).unwrap();
+    assert_eq!(back.name, a.name);
+    assert_eq!(back.prompt, a.prompt);
+    assert_eq!(back.tools, a.tools);
+    assert_eq!(
+        (back.provider.as_str(), back.model.as_str()),
+        ("anthropic", "claude-x")
+    );
+    assert_eq!(back.avatar_svg, "<svg/>", "the avatar is the saved one");
+    let meta: Value = serde_json::from_str(&back.meta_json).unwrap();
+    assert_eq!(meta, json!({"skills": ["triage"], "mode": "worker"}));
+    // A hand-written Claude agent file needs only a name and a prompt.
+    let plain = parse_agent(
+        "---\nname: helper\ntools: Read, Grep\n---\nHelp.\n",
+        "x",
+        &AgentProfile::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        (plain.name.as_str(), plain.prompt.as_str()),
+        ("helper", "Help.")
+    );
+    assert!(plain.meta_json.is_empty());
+    assert!(
+        parse_agent(
+            "---\nname: x\nmeta: [1]\n---\n",
+            "x",
+            &AgentProfile::default()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn a_crew_file_round_trips() {
+    let c = Crew {
+        id: "c1".into(),
+        name: "fixers".into(),
+        description: "Two fixers".into(),
+        process: "parallel".into(),
+        members: vec![CrewMember {
+            agent: "ana".into(),
+            role: "lead".into(),
+            count: 2,
+            model: String::new(),
+        }],
+        ..Default::default()
+    };
+    let text = render_crew(&c);
+    let back = parse_crew(&text, "x", &c).unwrap();
+    assert_eq!(back, c);
+    assert!(parse_crew("members: [", "x", &c).is_err());
+}
+
+#[tokio::test]
+async fn the_folder_and_the_database_stay_in_step() {
+    let (core, _d) = core().await;
+    let root = root(&core).await;
+    let (pid, _) = vault::save_library(
+        &core,
+        "",
+        "prompt",
+        "review",
+        "Reviews",
+        "Review the diff.",
+        "",
+    )
+    .await
+    .unwrap();
+    let ana = vault::save_agent(
+        &core,
+        &AgentProfile {
+            name: "ana".into(),
+            prompt: "Be careful.".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // The first pass writes the library out.
+    let r = reconcile(&core).await.unwrap();
+    assert_eq!(r.written.len(), 2, "{r:?}");
+    assert_eq!(
+        read(&root, "prompt/review.md"),
+        "---\nkind: prompt\nname: review\ndescription: Reviews\n---\nReview the diff."
+    );
+    assert!(read(&root, "agents/ana.md").ends_with("---\nBe careful.\n"));
+    let has_git = std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if has_git {
+        assert!(r.committed, "one commit for the export");
+        assert!(root.join(".git").exists());
+    }
+    // Nothing changed, nothing happens.
+    assert!(!reconcile(&core).await.unwrap().changed());
+
+    // An edit on disk is a new version.
+    std::fs::write(
+        root.join("prompt/review.md"),
+        "---\nkind: prompt\nname: review\ndescription: Reviews\n---\nReview the diff twice.",
+    )
+    .unwrap();
+    let r = reconcile(&core).await.unwrap();
+    assert_eq!(r.read, ["prompt/review.md"]);
+    let v = core.store().library_latest(&pid).await.unwrap().unwrap();
+    assert_eq!(
+        (v.body.as_str(), v.note.as_str()),
+        ("Review the diff twice.", "edited on disk")
+    );
+    assert!(!reconcile(&core).await.unwrap().changed());
+
+    // A file the validators refuse stays as it is, once.
+    std::fs::write(
+        root.join("agents/ana.md"),
+        "---\nname: ana\nmeta: not json\n---\nBe careful.\n",
+    )
+    .unwrap();
+    let r = reconcile(&core).await.unwrap();
+    assert_eq!(r.refused.len(), 1, "{r:?}");
+    assert!(
+        read(&root, "agents/ana.md").contains("not json"),
+        "the edit is kept"
+    );
+    assert_eq!(
+        core.store()
+            .agent_profile(&ana.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .prompt,
+        "Be careful."
+    );
+    assert!(
+        reconcile(&core).await.unwrap().refused.is_empty(),
+        "not retried"
+    );
+
+    // A new file is a new item; renaming in the file moves it.
+    std::fs::create_dir_all(root.join("crews")).unwrap();
+    std::fs::write(
+        root.join("crews/pair.yaml"),
+        "name: pair\nmembers:\n- agent: ana\n  role: lead\n  count: 1\n",
+    )
+    .unwrap();
+    let r = reconcile(&core).await.unwrap();
+    assert_eq!(r.read, ["crews/pair.yaml"], "{r:?}");
+    let crew = core
+        .store()
+        .crews()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.name == "pair")
+        .unwrap();
+    std::fs::write(
+        root.join("crews/pair.yaml"),
+        "name: duo\nmembers:\n- agent: ana\n  role: lead\n  count: 1\n",
+    )
+    .unwrap();
+    reconcile(&core).await.unwrap();
+    assert!(!root.join("crews/pair.yaml").exists());
+    assert!(read(&root, "crews/duo.yaml").contains("name: duo"));
+    assert_eq!(
+        core.store().crew(&crew.id).await.unwrap().unwrap().name,
+        "duo"
+    );
+
+    // Deleting a file deletes the item.
+    std::fs::remove_file(root.join("crews/duo.yaml")).unwrap();
+    let r = reconcile(&core).await.unwrap();
+    assert_eq!(r.deleted, ["crews/duo.yaml"]);
+    assert!(core.store().crew(&crew.id).await.unwrap().is_none());
+
+    // A save in the app writes the file; a delete removes it.
+    vault::save_library(&core, &pid, "prompt", "review", "Reviews", "Review it.", "")
+        .await
+        .unwrap();
+    let r = reconcile(&core).await.unwrap();
+    assert_eq!(r.written, ["prompt/review.md"]);
+    assert!(read(&root, "prompt/review.md").ends_with("Review it."));
+    vault::delete_library(&core, &pid).await.unwrap();
+    let r = reconcile(&core).await.unwrap();
+    assert_eq!(r.removed, ["prompt/review.md"]);
+    assert!(!root.join("prompt/review.md").exists());
+
+    // Off: the folder is left alone.
+    core.store().set_setting(FILES, "false").await.unwrap();
+    vault::save_library(&core, "", "prompt", "late", "", "Late.", "")
+        .await
+        .unwrap();
+    assert!(!reconcile(&core).await.unwrap().changed());
+    assert!(!root.join("prompt/late.md").exists());
+}
+
+#[tokio::test]
+async fn files_already_in_the_folder_are_read_in_on_the_first_pass() {
+    let (core, _d) = core().await;
+    let root = root(&core).await;
+    std::fs::create_dir_all(root.join("skills/triage")).unwrap();
+    std::fs::write(
+        root.join("skills/triage/SKILL.md"),
+        "---\nname: triage\ndescription: Sort findings\n---\nSort them.\n",
+    )
+    .unwrap();
+    let r = reconcile(&core).await.unwrap();
+    assert_eq!(r.read, ["skills/triage/SKILL.md"], "{r:?}");
+    let it = core
+        .store()
+        .library_item_by_name("skill", "triage")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(it.description, "Sort findings");
+    assert!(read(&root, "skills/triage/SKILL.md").contains("Sort them."));
+}
+
+#[tokio::test]
+async fn each_pass_that_changes_something_is_one_commit() {
+    let has_git = std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_git {
+        return;
+    }
+    let (core, _d) = core().await;
+    let root = root(&core).await;
+    vault::save_library(&core, "", "prompt", "a", "", "A.", "")
+        .await
+        .unwrap();
+    reconcile(&core).await.unwrap();
+    std::fs::write(
+        root.join("prompt/a.md"),
+        "---\nkind: prompt\nname: a\ndescription: \n---\nA, edited.",
+    )
+    .unwrap();
+    reconcile(&core).await.unwrap();
+    reconcile(&core).await.unwrap();
+    let log = git(&root, &["log", "--format=%s"]).unwrap();
+    let subjects = String::from_utf8_lossy(&log.stdout).to_string();
+    let lines: Vec<&str> = subjects.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "edited on disk: prompt/a.md",
+            "Write the library out of the database"
+        ],
+        "{subjects}"
+    );
+}

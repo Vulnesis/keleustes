@@ -879,6 +879,7 @@ pub mod candidates;
 pub mod engine;
 pub mod github;
 pub mod host;
+pub mod library_fs;
 pub mod libsearch;
 pub mod llm;
 pub mod native;

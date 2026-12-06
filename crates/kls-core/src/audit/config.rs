@@ -359,6 +359,10 @@ pub static SECTIONS: &[Section] = &[
             f(super::keys::TELEPORT_RETENTION_HOURS, "Keep teleport bundles (hours)", Kind::Int, "168")
                 .range(1.0, 720.0),
             f("audit.calls", "Log every model call with its input hash", Kind::Bool, "true"),
+            f(crate::library_fs::FILES, "Keep the library as files", Kind::Bool, "true")
+                .help("Agents, crews, skills and the other library items live as files in a git repository, and edits on disk are read back in."),
+            f(crate::library_fs::DIR, "Library folder", Kind::Str, "")
+                .help("Empty: the library folder in the data directory."),
         ],
     },
     Section {

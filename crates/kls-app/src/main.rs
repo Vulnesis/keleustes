@@ -16,6 +16,7 @@ mod desktop;
 mod forge_cmd;
 mod hook_cmd;
 mod host_cmd;
+mod library_cmd;
 mod llm_cmd;
 mod menu_entry;
 mod readiness_cmd;
@@ -109,6 +110,12 @@ enum Cmd {
     Hook {
         #[command(subcommand)]
         cmd: hook_cmd::HookCmd,
+    },
+    /// The library as files: `library dir` prints the folder, `library sync`
+    /// reads edits on disk in and writes saves out.
+    Library {
+        #[command(subcommand)]
+        cmd: library_cmd::LibraryCmd,
     },
     /// The routing queue: submit work, see where it went and why, and act
     /// on what waits (retry, route to a host, give up, requeue).
@@ -354,6 +361,7 @@ fn kind_of(cmd: &Cmd) -> (String, bool) {
         Cmd::Host { .. } => (sub("host"), false),
         Cmd::Readiness { cmd } => (sub("readiness"), cmd.mutating()),
         Cmd::Hook { cmd } => (cmd.kind().into(), true),
+        Cmd::Library { cmd } => (cmd.kind().into(), cmd.mutating()),
         Cmd::Route { cmd } => (sub("route"), cmd.mutating()),
         Cmd::Credit { cmd } => (sub("credit"), cmd.mutating()),
         Cmd::Llm { .. } => (sub("llm"), false),
@@ -370,6 +378,7 @@ async fn run_verb(cmd: &Cmd, core: &Core, hub: &kls_node::Hub, ctx: &ax::Ctx) ->
     match cmd {
         Cmd::Readiness { cmd } => readiness_cmd::run(core, cmd, ctx).await,
         Cmd::Hook { cmd } => hook_cmd::run(core, cmd, ctx).await,
+        Cmd::Library { cmd } => library_cmd::run(core, cmd, ctx).await,
         Cmd::Route { cmd } => route_cmd::run(core, cmd, ctx).await,
         Cmd::Credit { cmd } => route_cmd::run_credit(core, cmd, ctx).await,
         Cmd::Join { token, replace } => satellite::join(core, token.clone(), *replace, ctx).await,
@@ -724,6 +733,12 @@ fn main() -> Result<()> {
         let _g = rt.enter();
         kls_core::sweeps::start(&core)
     };
+    // The library as files (docs/library.md): a git folder kept in step
+    // with the database. Not on a satellite.
+    let _library = (!cli.satellite).then(|| {
+        let _g = rt.enter();
+        kls_core::library_fs::start(&core)
+    });
 
     // belai and the Vulnesis CLI on this machine, and a local `belai rc`
     // (kls_core::belai::bootstrap), on a background task: the window never

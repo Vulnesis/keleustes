@@ -1,0 +1,780 @@
+//! The library as files (docs/library.md): agents, crews, skills and the
+//! other library items live in a git repository on disk, and the database
+//! is an index of it.
+//!
+//! Layout under the library folder (`<data>/library` unless [`DIR`] names
+//! another):
+//! - `agents/<name>.md`: front matter (`name`, `description`, `display_name`,
+//!   `tools`, `model`, `skills`, `meta`), the system prompt as the body.
+//! - `crews/<name>.yaml`: name, description, process, members.
+//! - `skills/<name>/SKILL.md`: the skill as written.
+//! - `<kind>/<name>.md` for every other kind (`prompt`, `hook`, `mcp`...):
+//!   front matter `kind`, `name`, `description`, then the body.
+//!
+//! A `:` in a name is `+` in its file name (`belai:security` is
+//! `agents/belai+security.md`); the name in the file is the one that counts.
+//!
+//! [`reconcile`] keeps the two in step. An edit on disk is saved through the
+//! same validators as an edit in the app (a file they refuse is left as it
+//! is and not retried until it changes); deleting a file deletes the item.
+//! A save in the app writes the file. Each pass that changed anything is one
+//! git commit. The first pass, with an empty folder, writes out the whole
+//! library.
+
+use crate::Core;
+use crate::vault::{self, AGENT_KIND, CREW_KIND, LIBRARY_KINDS};
+use anyhow::{Context, Result, anyhow, bail};
+use kls_store::library_fs::LibraryFsEntry;
+use kls_store::vault::{AgentProfile, Crew, CrewMember};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Setting: `false` turns the library files off (the database alone).
+pub const FILES: &str = "library.files";
+/// Setting: the library folder (empty: `<data>/library`).
+pub const DIR: &str = "library.dir";
+/// Event after a pass that changed files or items.
+pub const SYNCED: &str = "library.files_synced";
+
+const AGENT_DIR: &str = "agents";
+const CREW_DIR: &str = "crews";
+const SKILL_DIR: &str = "skills";
+const SKILL_FILE: &str = "SKILL.md";
+
+/// Whether the library is kept as files.
+pub async fn enabled(core: &Core) -> bool {
+    !matches!(
+        core.store().setting(FILES).await.ok().flatten().as_deref(),
+        Some("false" | "off" | "0")
+    )
+}
+
+/// The library folder.
+pub async fn root(core: &Core) -> PathBuf {
+    match core.store().setting(DIR).await.ok().flatten() {
+        Some(d) if !d.trim().is_empty() => PathBuf::from(d.trim()),
+        _ => core.data_dir().join("library"),
+    }
+}
+
+// ---- paths ------------------------------------------------------------------
+
+fn stem(name: &str) -> String {
+    name.replace(':', "+")
+}
+
+fn unstem(stem: &str) -> String {
+    stem.replace('+', ":")
+}
+
+/// Where an item of `kind` named `name` lives, relative to the folder.
+pub fn path_for(kind: &str, name: &str) -> String {
+    let s = stem(name);
+    match kind {
+        AGENT_KIND => format!("{AGENT_DIR}/{s}.md"),
+        CREW_KIND => format!("{CREW_DIR}/{s}.yaml"),
+        "skill" => format!("{SKILL_DIR}/{s}/{SKILL_FILE}"),
+        k => format!("{k}/{s}.md"),
+    }
+}
+
+/// The kind and name a path holds, if it is a library file.
+pub fn kind_of_path(path: &str) -> Option<(String, String)> {
+    let parts: Vec<&str> = path.split('/').collect();
+    match parts.as_slice() {
+        [AGENT_DIR, f] => Some((AGENT_KIND.into(), unstem(f.strip_suffix(".md")?))),
+        [CREW_DIR, f] => Some((CREW_KIND.into(), unstem(f.strip_suffix(".yaml")?))),
+        [SKILL_DIR, d, f] if *f == SKILL_FILE => Some(("skill".into(), unstem(d))),
+        [k, f] if LIBRARY_KINDS.contains(k) && *k != "skill" => {
+            Some(((*k).into(), unstem(f.strip_suffix(".md")?)))
+        }
+        _ => None,
+    }
+    .filter(|(_, n)| !n.is_empty())
+}
+
+pub fn sha(text: &str) -> String {
+    hex::encode(Sha256::digest(text.as_bytes()))
+}
+
+// ---- front matter -------------------------------------------------------------
+
+fn one_line(s: &str) -> String {
+    s.replace(['\n', '\r'], " ").trim().to_string()
+}
+
+/// `(fields, body)` of a `---` front matter document. Values are one line
+/// each; a missing front matter gives no fields and the whole text.
+fn front_matter(text: &str) -> (BTreeMap<String, String>, String) {
+    let t = text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(text)
+        .replace("\r\n", "\n");
+    let Some(rest) = t.strip_prefix("---\n") else {
+        return (BTreeMap::new(), t);
+    };
+    let Some(end) = rest.find("\n---") else {
+        return (BTreeMap::new(), t.clone());
+    };
+    let (head, tail) = rest.split_at(end);
+    let body = tail
+        .strip_prefix("\n---")
+        .unwrap_or(tail)
+        .strip_prefix('\n')
+        .unwrap_or_default()
+        .to_string();
+    let mut out = BTreeMap::new();
+    for line in head.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            let v = v.trim();
+            let v = v
+                .strip_prefix('"')
+                .and_then(|x| x.strip_suffix('"'))
+                .unwrap_or(v);
+            out.insert(k.trim().to_string(), v.to_string());
+        }
+    }
+    (out, body)
+}
+
+fn list(s: &str) -> Vec<String> {
+    s.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .split(',')
+        .map(|x| x.trim().trim_matches('"').to_string())
+        .filter(|x| !x.is_empty())
+        .collect()
+}
+
+// ---- agents -------------------------------------------------------------------
+
+/// An agent as a Claude-style Markdown file. `skills` comes out of the
+/// profile's routing extras so it can be read and edited on its own line.
+pub fn render_agent(a: &AgentProfile) -> String {
+    let mut meta: Value = serde_json::from_str(&a.meta_json).unwrap_or(Value::Null);
+    let skills: Vec<String> = meta
+        .get("skills")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    if let Some(m) = meta.as_object_mut() {
+        m.remove("skills");
+    }
+    let model = match (a.provider.trim(), a.model.trim()) {
+        ("", m) => m.to_string(),
+        (p, "") => format!("{p}/"),
+        (p, m) => format!("{p}/{m}"),
+    };
+    let mut s = format!("---\nname: {}\n", a.name);
+    let mut put = |k: &str, v: &str| {
+        if !v.trim().is_empty() {
+            s.push_str(&format!("{k}: {}\n", one_line(v)));
+        }
+    };
+    put("description", &a.description);
+    put("display_name", &a.display_name);
+    put("tools", &a.tools.join(", "));
+    put("model", &model);
+    put("skills", &skills.join(", "));
+    if meta.as_object().is_some_and(|m| !m.is_empty()) {
+        put("meta", &meta.to_string());
+    }
+    s.push_str("---\n");
+    s.push_str(&a.prompt);
+    if !a.prompt.ends_with('\n') && !a.prompt.is_empty() {
+        s.push('\n');
+    }
+    s
+}
+
+/// Reads [`render_agent`] output onto `base` (the saved profile, which
+/// keeps its id and avatar).
+pub fn parse_agent(text: &str, path_name: &str, base: &AgentProfile) -> Result<AgentProfile> {
+    let (f, body) = front_matter(text);
+    let mut a = base.clone();
+    a.name = f
+        .get("name")
+        .cloned()
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| path_name.to_string());
+    a.description = f.get("description").cloned().unwrap_or_default();
+    a.display_name = f.get("display_name").cloned().unwrap_or_default();
+    a.tools = f.get("tools").map(|t| list(t)).unwrap_or_default();
+    let model = f.get("model").cloned().unwrap_or_default();
+    (a.provider, a.model) = match model.split_once('/') {
+        Some((p, m)) => (p.trim().to_string(), m.trim().to_string()),
+        None => (String::new(), model.trim().to_string()),
+    };
+    let mut meta = match f.get("meta").map(|m| m.trim()).filter(|m| !m.is_empty()) {
+        Some(m) => serde_json::from_str::<Value>(m).context("meta is not one line of JSON")?,
+        None => json!({}),
+    };
+    if !meta.is_object() {
+        bail!("meta is not a JSON object");
+    }
+    let skills = f.get("skills").map(|s| list(s)).unwrap_or_default();
+    if !skills.is_empty() {
+        meta["skills"] = json!(skills);
+    }
+    a.meta_json = if meta.as_object().is_some_and(|m| m.is_empty()) {
+        String::new()
+    } else {
+        meta.to_string()
+    };
+    a.prompt = body.trim_end_matches('\n').to_string();
+    Ok(a)
+}
+
+// ---- crews --------------------------------------------------------------------
+
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+struct CrewFile {
+    name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    description: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    process: String,
+    #[serde(default)]
+    members: Vec<CrewMember>,
+}
+
+pub fn render_crew(c: &Crew) -> String {
+    serde_norway::to_string(&CrewFile {
+        name: c.name.clone(),
+        description: c.description.clone(),
+        process: c.process.clone(),
+        members: c.members.clone(),
+    })
+    .unwrap_or_default()
+}
+
+pub fn parse_crew(text: &str, path_name: &str, base: &Crew) -> Result<Crew> {
+    let f: CrewFile = serde_norway::from_str(text).context("the crew file is not valid YAML")?;
+    let mut c = base.clone();
+    c.name = if f.name.trim().is_empty() {
+        path_name.to_string()
+    } else {
+        f.name
+    };
+    c.description = f.description;
+    c.process = f.process;
+    c.members = f.members;
+    Ok(c)
+}
+
+// ---- other items --------------------------------------------------------------
+
+/// A library item's file: a skill is its SKILL.md as written; any other
+/// kind gets a small front matter.
+pub fn render_item(kind: &str, name: &str, description: &str, body: &str) -> String {
+    if kind == "skill" {
+        return body.to_string();
+    }
+    format!(
+        "---\nkind: {kind}\nname: {name}\ndescription: {}\n---\n{body}",
+        one_line(description)
+    )
+}
+
+/// `(name, description, body)` of an item file.
+pub fn parse_item(kind: &str, path_name: &str, text: &str) -> (String, String, String) {
+    let (f, body) = front_matter(text);
+    let desc = f.get("description").cloned().unwrap_or_default();
+    if kind == "skill" {
+        // The skill keeps its own front matter; its folder names it.
+        return (path_name.to_string(), desc, text.to_string());
+    }
+    let name = f
+        .get("name")
+        .cloned()
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| path_name.to_string());
+    (name, desc, body)
+}
+
+// ---- what the database holds ----------------------------------------------------
+
+/// One item as the database holds it, rendered.
+#[derive(Clone, Debug)]
+struct Held {
+    kind: String,
+    id: String,
+    path: String,
+    text: String,
+}
+
+async fn held(core: &Core) -> Result<Vec<Held>> {
+    let s = core.store();
+    let mut out = Vec::new();
+    for a in s.agent_profiles().await? {
+        out.push(Held {
+            kind: AGENT_KIND.into(),
+            path: path_for(AGENT_KIND, &a.name),
+            text: render_agent(&a),
+            id: a.id,
+        });
+    }
+    for c in s.crews().await? {
+        out.push(Held {
+            kind: CREW_KIND.into(),
+            path: path_for(CREW_KIND, &c.name),
+            text: render_crew(&c),
+            id: c.id,
+        });
+    }
+    for it in s.library_items("").await? {
+        // Versioned backups of profiles and crews are not files of their own.
+        if !LIBRARY_KINDS.contains(&it.kind.as_str()) {
+            continue;
+        }
+        let body = s
+            .library_latest(&it.id)
+            .await?
+            .map(|v| v.body)
+            .unwrap_or_default();
+        out.push(Held {
+            path: path_for(&it.kind, &it.name),
+            text: render_item(&it.kind, &it.name, &it.description, &body),
+            kind: it.kind,
+            id: it.id,
+        });
+    }
+    Ok(out)
+}
+
+// ---- applying a file --------------------------------------------------------------
+
+/// Saves the file at `path` through the app's own save (and validators).
+/// Returns the item id.
+async fn apply(
+    core: &Core,
+    path: &str,
+    text: &str,
+    known: Option<&LibraryFsEntry>,
+) -> Result<String> {
+    let (kind, path_name) = kind_of_path(path).ok_or_else(|| anyhow!("not a library file"))?;
+    let s = core.store();
+    let known_id = known
+        .map(|e| e.item_id.as_str())
+        .filter(|id| !id.is_empty());
+    match kind.as_str() {
+        AGENT_KIND => {
+            let base = match known_id {
+                Some(id) => s.agent_profile(id).await?,
+                None => None,
+            };
+            let base = match base {
+                Some(b) => b,
+                None => s
+                    .agent_profile_by_name(&path_name)
+                    .await?
+                    .unwrap_or_default(),
+            };
+            let a = parse_agent(text, &path_name, &base)?;
+            Ok(vault::save_agent(core, &a).await?.id)
+        }
+        CREW_KIND => {
+            let base = match known_id {
+                Some(id) => s.crew(id).await?,
+                None => None,
+            };
+            let base = match base {
+                Some(b) => b,
+                None => s
+                    .crews()
+                    .await?
+                    .into_iter()
+                    .find(|c| c.name == path_name)
+                    .unwrap_or_default(),
+            };
+            let c = parse_crew(text, &path_name, &base)?;
+            Ok(vault::save_crew(core, &c).await?.id)
+        }
+        k => {
+            let (name, desc, body) = parse_item(k, &path_name, text);
+            let id = match known_id {
+                Some(id) if s.library_item(id).await?.is_some() => id.to_string(),
+                _ => String::new(),
+            };
+            let (id, _) =
+                vault::save_library(core, &id, k, &name, &desc, &body, "edited on disk").await?;
+            Ok(id)
+        }
+    }
+}
+
+async fn remove_item(core: &Core, kind: &str, id: &str) -> Result<bool> {
+    match kind {
+        AGENT_KIND => vault::delete_agent(core, id).await,
+        CREW_KIND => vault::delete_crew(core, id).await,
+        _ => vault::delete_library(core, id).await,
+    }
+}
+
+// ---- the folder -----------------------------------------------------------------
+
+fn walk(root: &Path, dir: &Path, out: &mut Vec<String>, depth: usize) {
+    if depth > 3 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        if p.is_dir() {
+            walk(root, &p, out, depth + 1);
+        } else if let Ok(rel) = p.strip_prefix(root) {
+            let rel = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().to_string())
+                .collect::<Vec<_>>()
+                .join("/");
+            if kind_of_path(&rel).is_some() {
+                out.push(rel);
+            }
+        }
+    }
+}
+
+/// The library files on disk with their text (files over 1 MiB are skipped).
+fn files_on_disk(root: &Path) -> BTreeMap<String, String> {
+    let mut paths = Vec::new();
+    walk(root, root, &mut paths, 0);
+    let mut out = BTreeMap::new();
+    for p in paths {
+        let full = root.join(&p);
+        if std::fs::metadata(&full).is_ok_and(|m| m.len() <= 1 << 20)
+            && let Ok(t) = std::fs::read_to_string(&full)
+        {
+            out.insert(p, t);
+        }
+    }
+    out
+}
+
+fn write_file(root: &Path, rel: &str, text: &str) -> Result<()> {
+    let p = root.join(rel);
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    std::fs::write(&p, text).with_context(|| format!("writing {rel}"))
+}
+
+fn remove_file(root: &Path, rel: &str) {
+    let p = root.join(rel);
+    let _ = std::fs::remove_file(&p);
+    // A skill's folder goes with its SKILL.md when nothing else is in it.
+    if let Some(d) = p.parent()
+        && d != root
+    {
+        let _ = std::fs::remove_dir(d);
+    }
+}
+
+fn git(root: &Path, args: &[&str]) -> Option<std::process::Output> {
+    let prog = std::env::var("KELEUSTES_GIT").unwrap_or_else(|_| "git".into());
+    std::process::Command::new(prog)
+        .arg("-C")
+        .arg(root)
+        .args([
+            "-c",
+            "user.name=Keleustes",
+            "-c",
+            "user.email=keleustes@localhost",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .ok()
+}
+
+/// Commits everything in the folder (a repository of its own, made here if
+/// need be). Without git the files are kept all the same.
+fn commit(root: &Path, message: &str) -> bool {
+    if !root.join(".git").exists() {
+        match git(root, &["init", "-q"]) {
+            Some(o) if o.status.success() => {}
+            _ => return false,
+        }
+    }
+    let added = git(root, &["add", "-A"]).is_some_and(|o| o.status.success());
+    added && git(root, &["commit", "-q", "-m", message]).is_some_and(|o| o.status.success())
+}
+
+// ---- reconcile -------------------------------------------------------------------
+
+/// What a pass did.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Report {
+    /// Files written from the database.
+    pub written: Vec<String>,
+    /// Files saved into the database (edited on disk).
+    pub read: Vec<String>,
+    /// Files refused by the validators: `(path, reason)`.
+    pub refused: Vec<(String, String)>,
+    /// Items deleted because their file was deleted.
+    pub deleted: Vec<String>,
+    /// Files removed because their item was deleted.
+    pub removed: Vec<String>,
+    pub committed: bool,
+}
+
+impl Report {
+    pub fn changed(&self) -> bool {
+        !(self.written.is_empty()
+            && self.read.is_empty()
+            && self.deleted.is_empty()
+            && self.removed.is_empty())
+    }
+
+    fn message(&self) -> String {
+        let mut parts = Vec::new();
+        let mut add = |what: &str, v: &[String]| {
+            if !v.is_empty() {
+                parts.push(format!("{what} {}", v.join(", ")));
+            }
+        };
+        add("edited on disk:", &self.read);
+        add("deleted on disk:", &self.deleted);
+        add("saved:", &self.written);
+        add("removed:", &self.removed);
+        let s = parts.join("; ");
+        if s.chars().count() > 200 {
+            format!("{}...", s.chars().take(200).collect::<String>())
+        } else {
+            s
+        }
+    }
+}
+
+/// One pass between the folder and the database. Files edited on disk are
+/// read first, so an edit is never overwritten by the item it replaces.
+pub async fn reconcile(core: &Core) -> Result<Report> {
+    pass(core, true).await
+}
+
+/// [`reconcile`]; with `db` false only the folder is read (the poll), and
+/// the database side runs only when the folder changed.
+async fn pass(core: &Core, db: bool) -> Result<Report> {
+    let mut rep = Report::default();
+    if !enabled(core).await {
+        return Ok(rep);
+    }
+    let root = root(core).await;
+    std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
+    let s = core.store();
+    let mut index: HashMap<String, LibraryFsEntry> = s
+        .library_fs_entries()
+        .await?
+        .into_iter()
+        .map(|e| (e.path.clone(), e))
+        .collect();
+    let disk = files_on_disk(&root);
+    // The first pass has nothing to compare with: nothing on disk is a
+    // deletion, and a file already there is read in.
+    let first = index.is_empty();
+
+    // 1. Disk to database.
+    for (path, text) in &disk {
+        let h = sha(text);
+        let known = index.get(path);
+        if known.is_some_and(|e| e.sha256 == h || e.refused_sha256 == h) {
+            continue;
+        }
+        let kind = kind_of_path(path).map(|k| k.0).unwrap_or_default();
+        match apply(core, path, text, known).await {
+            Ok(id) => {
+                rep.read.push(path.clone());
+                let e = LibraryFsEntry {
+                    path: path.clone(),
+                    kind,
+                    item_id: id,
+                    sha256: h,
+                    ..Default::default()
+                };
+                s.put_library_fs(&e).await?;
+                index.insert(path.clone(), e);
+            }
+            Err(err) => {
+                let reason = format!("{err:#}");
+                rep.refused.push((path.clone(), reason.clone()));
+                let mut e = known.cloned().unwrap_or(LibraryFsEntry {
+                    path: path.clone(),
+                    kind,
+                    ..Default::default()
+                });
+                e.refused_sha256 = h;
+                s.put_library_fs(&e).await?;
+                index.insert(path.clone(), e);
+                core.audit_record(kls_store::audit::LedgerDraft {
+                    kind: "library".into(),
+                    actor: "owner".into(),
+                    actor_kind: "user".into(),
+                    msg: format!("library file {path} refused: {reason}"),
+                    subject: json!({ "path": path }),
+                    payload: json!({ "path": path, "reason": reason, "outcome": "refused" }),
+                    ..Default::default()
+                })
+                .await?;
+            }
+        }
+    }
+    if !first {
+        let gone: Vec<LibraryFsEntry> = index
+            .values()
+            .filter(|e| !disk.contains_key(&e.path))
+            .cloned()
+            .collect();
+        for e in gone {
+            if !e.item_id.is_empty() && remove_item(core, &e.kind, &e.item_id).await? {
+                rep.deleted.push(e.path.clone());
+            }
+            s.delete_library_fs(&e.path).await?;
+            index.remove(&e.path);
+        }
+    }
+
+    // 2. Database to disk.
+    if !(db || first || !rep.read.is_empty() || !rep.deleted.is_empty()) {
+        return Ok(rep);
+    }
+    let items = held(core).await?;
+    let live: BTreeSet<(String, String)> = items
+        .iter()
+        .map(|h| (h.kind.clone(), h.id.clone()))
+        .collect();
+    for h in &items {
+        // The file this item was last synced to, if it moved (a rename).
+        let old = index
+            .values()
+            .find(|e| e.kind == h.kind && e.item_id == h.id && e.path != h.path)
+            .cloned();
+        if let Some(o) = old {
+            remove_file(&root, &o.path);
+            s.delete_library_fs(&o.path).await?;
+            index.remove(&o.path);
+            rep.removed.push(o.path);
+        }
+        let want = sha(&h.text);
+        let known = index.get(&h.path);
+        // A refused edit stays on disk until the person fixes it.
+        if known.is_some_and(|e| {
+            !e.refused_sha256.is_empty()
+                && disk.get(&h.path).map(|t| sha(t)) == Some(e.refused_sha256.clone())
+        }) {
+            continue;
+        }
+        let on_disk = std::fs::read_to_string(root.join(&h.path)).ok();
+        if on_disk.as_deref() != Some(h.text.as_str()) {
+            write_file(&root, &h.path, &h.text)?;
+            // A file just read in and normalised is not news.
+            if !rep.read.contains(&h.path) {
+                rep.written.push(h.path.clone());
+            }
+        }
+        if known.is_none_or(|e| e.sha256 != want || e.item_id != h.id) {
+            let e = LibraryFsEntry {
+                path: h.path.clone(),
+                kind: h.kind.clone(),
+                item_id: h.id.clone(),
+                sha256: want,
+                ..Default::default()
+            };
+            s.put_library_fs(&e).await?;
+            index.insert(h.path.clone(), e);
+        }
+    }
+    // Items deleted in the app take their files with them.
+    let orphans: Vec<LibraryFsEntry> = index
+        .values()
+        .filter(|e| !e.item_id.is_empty() && !live.contains(&(e.kind.clone(), e.item_id.clone())))
+        .cloned()
+        .collect();
+    for e in orphans {
+        remove_file(&root, &e.path);
+        s.delete_library_fs(&e.path).await?;
+        rep.removed.push(e.path);
+    }
+
+    if rep.changed() {
+        let msg = if first && rep.read.is_empty() {
+            "Write the library out of the database".to_string()
+        } else {
+            rep.message()
+        };
+        rep.committed = commit(&root, &msg);
+        if !rep.read.is_empty() || !rep.deleted.is_empty() {
+            core.audit_record(kls_store::audit::LedgerDraft {
+                kind: "library".into(),
+                actor: "owner".into(),
+                actor_kind: "user".into(),
+                msg: format!("library files changed on disk: {}", rep.message()),
+                subject: json!({ "folder": root.display().to_string() }),
+                payload: json!({ "read": rep.read, "deleted": rep.deleted }),
+                ..Default::default()
+            })
+            .await?;
+        }
+        core.emit(SYNCED, &root.display().to_string(), &json!(rep))
+            .await?;
+    }
+    Ok(rep)
+}
+
+/// Events after which the database holds something the files do not.
+fn touches_library(kind: &str) -> bool {
+    matches!(
+        kind,
+        vault::kinds::LIBRARY_SAVED
+            | vault::kinds::LIBRARY_DELETED
+            | vault::kinds::AGENT_SAVED
+            | vault::kinds::AGENT_DELETED
+            | vault::kinds::CREW_SAVED
+            | vault::kinds::CREW_DELETED
+    )
+}
+
+/// How often the folder is read for edits.
+pub const POLL: Duration = Duration::from_secs(3);
+
+/// Keeps the folder and the database in step for the life of the process:
+/// a pass at start, after every library save, and every [`POLL`].
+pub fn start(core: &Core) -> tokio::task::JoinHandle<()> {
+    let core = core.clone();
+    tokio::spawn(async move {
+        let mut bus = core.subscribe();
+        let mut tick = tokio::time::interval(POLL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut full = true;
+        loop {
+            if let Err(e) = pass(&core, full).await {
+                tracing::warn!("library files: {e:#}");
+            }
+            full = loop {
+                tokio::select! {
+                    _ = tick.tick() => break false,
+                    ev = bus.recv() => match ev {
+                        Ok(ev) if touches_library(&ev.kind) => break true,
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break true,
+                        Err(_) => return,
+                    },
+                }
+            };
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests;
