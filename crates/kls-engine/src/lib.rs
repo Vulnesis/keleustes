@@ -19,6 +19,7 @@ pub mod followup;
 pub mod forge;
 pub mod graph;
 pub mod guard;
+pub mod library_files;
 pub mod ops;
 pub mod read;
 pub mod route;

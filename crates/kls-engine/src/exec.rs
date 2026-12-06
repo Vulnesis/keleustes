@@ -606,6 +606,8 @@ impl Drop for EngineHandle {
 /// core's board and GitHub through the process's GitHub plane
 /// (`kls_forge::service`, the same instance `kls_forge::start` polls with).
 pub async fn start(core: Core) -> Result<EngineHandle> {
+    // Workflows and the builtin catalogue in the library folder.
+    crate::library_files::register();
     let integrations = Integrations {
         forge: Some(Arc::new(crate::forge::GitHubForge::new(
             kls_forge::service(&core),
