@@ -607,8 +607,7 @@ async fn pass(core: &Core, db: bool) -> Result<Report> {
                 index.insert(path.clone(), e);
             }
             Err(err) => {
-                let reason = format!("{err:#}");
-                rep.refused.push((path.clone(), reason.clone()));
+                refuse(core, &mut rep, path, &err).await?;
                 let mut e = known.cloned().unwrap_or(LibraryFsEntry {
                     path: path.clone(),
                     kind,
@@ -617,23 +616,39 @@ async fn pass(core: &Core, db: bool) -> Result<Report> {
                 e.refused_sha256 = h;
                 s.put_library_fs(&e).await?;
                 index.insert(path.clone(), e);
-                core.audit_record(kls_store::audit::LedgerDraft {
-                    kind: "library".into(),
-                    actor: "owner".into(),
-                    actor_kind: "user".into(),
-                    msg: format!("library file {path} refused: {reason}"),
-                    subject: json!({ "path": path }),
-                    payload: json!({ "path": path, "reason": reason, "outcome": "refused" }),
-                    ..Default::default()
-                })
-                .await?;
+            }
+        }
+    }
+    // models.yaml: the model tiers, kept in the settings.
+    let models_text = std::fs::read_to_string(root.join(models::PATH)).ok();
+    if let Some(t) = &models_text {
+        let h = sha(t);
+        let known = index.get(models::PATH).cloned();
+        if known
+            .as_ref()
+            .is_none_or(|e| e.sha256 != h && e.refused_sha256 != h)
+        {
+            match apply_models(core, t).await {
+                Ok(()) => {
+                    rep.read.push(models::PATH.into());
+                    let e = models_entry(h);
+                    s.put_library_fs(&e).await?;
+                    index.insert(e.path.clone(), e);
+                }
+                Err(err) => {
+                    let mut e = known.unwrap_or_else(|| models_entry(String::new()));
+                    e.refused_sha256 = h;
+                    refuse(core, &mut rep, models::PATH, &err).await?;
+                    s.put_library_fs(&e).await?;
+                    index.insert(e.path.clone(), e);
+                }
             }
         }
     }
     if !first {
         let gone: Vec<LibraryFsEntry> = index
             .values()
-            .filter(|e| !disk.contains_key(&e.path))
+            .filter(|e| e.kind != models::KIND && !disk.contains_key(&e.path))
             .cloned()
             .collect();
         for e in gone {
@@ -698,13 +713,38 @@ async fn pass(core: &Core, db: bool) -> Result<Report> {
     // Items deleted in the app take their files with them.
     let orphans: Vec<LibraryFsEntry> = index
         .values()
-        .filter(|e| !e.item_id.is_empty() && !live.contains(&(e.kind.clone(), e.item_id.clone())))
+        .filter(|e| {
+            e.kind != models::KIND
+                && !e.item_id.is_empty()
+                && !live.contains(&(e.kind.clone(), e.item_id.clone()))
+        })
         .cloned()
         .collect();
     for e in orphans {
         remove_file(&root, &e.path);
         s.delete_library_fs(&e.path).await?;
         rep.removed.push(e.path);
+    }
+    // models.yaml from the settings, unless an edit there was refused.
+    let doc = core.settings_doc().await?;
+    let want = models::render(&doc, models_text.as_deref());
+    let pending = index.get(models::PATH).is_some_and(|e| {
+        !e.refused_sha256.is_empty()
+            && models_text.as_deref().map(sha) == Some(e.refused_sha256.clone())
+    });
+    if !pending {
+        if models_text.as_deref() != Some(want.as_str()) {
+            write_file(&root, models::PATH, &want)?;
+            if !rep.read.iter().any(|p| p == models::PATH) {
+                rep.written.push(models::PATH.into());
+            }
+        }
+        if index
+            .get(models::PATH)
+            .is_none_or(|e| e.sha256 != sha(&want))
+        {
+            s.put_library_fs(&models_entry(sha(&want))).await?;
+        }
     }
 
     if rep.changed() {
@@ -732,6 +772,44 @@ async fn pass(core: &Core, db: bool) -> Result<Report> {
     Ok(rep)
 }
 
+fn models_entry(sha256: String) -> LibraryFsEntry {
+    LibraryFsEntry {
+        path: models::PATH.into(),
+        kind: models::KIND.into(),
+        item_id: models::KIND.into(),
+        sha256,
+        ..Default::default()
+    }
+}
+
+/// Saves models.yaml into the settings (validated and audited there).
+async fn apply_models(core: &Core, text: &str) -> Result<()> {
+    let doc = core.settings_doc().await?;
+    let changes = models::changes(text, &doc)?;
+    if !changes.is_empty() {
+        core.settings_save_as(doc.revision, changes, "owner:library-file")
+            .await?;
+    }
+    Ok(())
+}
+
+/// Records a refused file: in the report and the audit ledger.
+async fn refuse(core: &Core, rep: &mut Report, path: &str, err: &anyhow::Error) -> Result<()> {
+    let reason = format!("{err:#}");
+    rep.refused.push((path.to_string(), reason.clone()));
+    core.audit_record(kls_store::audit::LedgerDraft {
+        kind: "library".into(),
+        actor: "owner".into(),
+        actor_kind: "user".into(),
+        msg: format!("library file {path} refused: {reason}"),
+        subject: json!({ "path": path }),
+        payload: json!({ "path": path, "reason": reason, "outcome": "refused" }),
+        ..Default::default()
+    })
+    .await?;
+    Ok(())
+}
+
 /// Events after which the database holds something the files do not.
 fn touches_library(kind: &str) -> bool {
     matches!(
@@ -742,6 +820,7 @@ fn touches_library(kind: &str) -> bool {
             | vault::kinds::AGENT_DELETED
             | vault::kinds::CREW_SAVED
             | vault::kinds::CREW_DELETED
+            | crate::audit::kinds::SETTINGS_SAVED
     )
 }
 
@@ -775,6 +854,8 @@ pub fn start(core: &Core) -> tokio::task::JoinHandle<()> {
         }
     })
 }
+
+pub mod models;
 
 #[cfg(test)]
 mod tests;

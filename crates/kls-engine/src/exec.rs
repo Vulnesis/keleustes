@@ -3142,10 +3142,11 @@ impl Engine {
             node.title
         ));
         let (mut provider, mut model, mut route_source) = self.step_model(run, node).await;
-        // The router's model when the step pins none: it chose it against
-        // quota, credit and budgets.
+        // The router's model when the step pins none (no model, no tier): it
+        // chose it against quota, credit and budgets.
         if let Some((p, m, _)) = &routed
             && node.str("model").is_empty()
+            && route_source != format!("tier:{}", node.str("tier"))
             && !m.is_empty()
         {
             provider = p.clone();

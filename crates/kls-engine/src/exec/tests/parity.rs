@@ -1048,3 +1048,34 @@ async fn a_follow_up_continues_the_comments_card_once_and_only_when_trusted() {
     assert_eq!(d.len(), 2);
     assert!(d.iter().all(|x| x.1.card_id == card.id));
 }
+
+#[tokio::test]
+async fn a_step_that_names_a_tier_runs_on_that_tiers_model() {
+    let t = setup().await;
+    t.core
+        .store()
+        .set_setting("models.fast", "acme/quick-1")
+        .await
+        .unwrap();
+    let wf = published(
+        &t.core,
+        simple(json!({"id":"b","type":"crew","title":"Sum up","config":{"dispatch":"worker","agent":"belai:builder","brief":"Summarise","tier":"fast"}})),
+    )
+    .await;
+    start(&t, &wf).await;
+    let d = t.gw.dispatched.lock().unwrap().clone();
+    assert_eq!(d.len(), 1);
+    assert_eq!(
+        (d[0].1.provider.as_str(), d[0].1.model.as_str()),
+        ("acme", "quick-1")
+    );
+    // A tier that does not exist does not publish.
+    let bad = simple(
+        json!({"id":"b","type":"crew","title":"X","config":{"dispatch":"worker","agent":"belai:builder","brief":"x","tier":"huge"}}),
+    );
+    assert!(
+        crate::validate::validate(&bad, crate::validate::Mode::Publish)
+            .iter()
+            .any(|i| i.code == "invalid_enum")
+    );
+}

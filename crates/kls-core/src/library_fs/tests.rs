@@ -137,7 +137,11 @@ async fn the_folder_and_the_database_stay_in_step() {
 
     // The first pass writes the library out.
     let r = reconcile(&core).await.unwrap();
-    assert_eq!(r.written.len(), 2, "{r:?}");
+    assert_eq!(
+        r.written,
+        ["agents/ana.md", "prompt/review.md", "models.yaml"],
+        "{r:?}"
+    );
     assert_eq!(
         read(&root, "prompt/review.md"),
         "---\nkind: prompt\nname: review\ndescription: Reviews\n---\nReview the diff."
@@ -307,4 +311,65 @@ async fn each_pass_that_changes_something_is_one_commit() {
         ],
         "{subjects}"
     );
+}
+
+#[tokio::test]
+async fn models_yaml_holds_the_tiers_in_the_settings() {
+    let (core, _d) = core().await;
+    let root = root(&core).await;
+    reconcile(&core).await.unwrap();
+    let text = read(&root, "models.yaml");
+    assert!(
+        text.contains("smart:") && text.contains("fast:") && text.contains("decide:"),
+        "{text}"
+    );
+
+    // An edit on disk is a settings change, audited there.
+    let edited = text.replacen(
+        "smart:\n    model: ''",
+        "smart:\n    model: anthropic/claude-opus-5-5",
+        1,
+    );
+    assert_ne!(edited, text, "{text}");
+    std::fs::write(root.join("models.yaml"), &edited).unwrap();
+    let r = reconcile(&core).await.unwrap();
+    assert_eq!(r.read, ["models.yaml"], "{r:?}");
+    let doc = core.settings_doc().await.unwrap();
+    assert_eq!(
+        doc.values["models.default"],
+        json!("anthropic/claude-opus-5-5")
+    );
+
+    // A tier that does not exist is refused and left on disk.
+    std::fs::write(
+        root.join("models.yaml"),
+        "tiers:\n  huge:\n    model: a/b\n",
+    )
+    .unwrap();
+    let r = reconcile(&core).await.unwrap();
+    assert_eq!(r.refused.len(), 1, "{r:?}");
+    assert!(read(&root, "models.yaml").contains("huge"));
+    assert!(reconcile(&core).await.unwrap().refused.is_empty());
+
+    // A model the settings refuse is refused too.
+    std::fs::write(
+        root.join("models.yaml"),
+        "tiers:\n  fast:\n    model: no slash\n",
+    )
+    .unwrap();
+    assert_eq!(reconcile(&core).await.unwrap().refused.len(), 1);
+
+    // Fixed on disk, then changed in Settings: the file follows.
+    std::fs::write(root.join("models.yaml"), &edited).unwrap();
+    reconcile(&core).await.unwrap();
+    let doc = core.settings_doc().await.unwrap();
+    let mut ch = std::collections::BTreeMap::new();
+    ch.insert(
+        "models.fast".to_string(),
+        json!("anthropic/claude-haiku-5-5"),
+    );
+    core.settings_save(doc.revision, ch).await.unwrap();
+    let r = reconcile(&core).await.unwrap();
+    assert_eq!(r.written, ["models.yaml"], "{r:?}");
+    assert!(read(&root, "models.yaml").contains("model: anthropic/claude-haiku-5-5"));
 }

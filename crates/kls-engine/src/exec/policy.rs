@@ -59,12 +59,22 @@ fn own_model(node: &Node) -> (String, String) {
 
 impl Engine {
     /// The provider and model a step uses, and where they came from:
-    /// `step` (its own), else `kls_core::vault::route_for` (routing rules,
+    /// `step` (its own), else the model of the tier it names (`tier`,
+    /// models.yaml), else `kls_core::vault::route_for` (routing rules,
     /// the per-agent model map `models.agents`, the profile, the default).
     pub(super) async fn step_model(&self, run: &Run, node: &Node) -> (String, String, String) {
         let (p, m) = own_model(node);
         if !m.is_empty() {
             return (p, m, "step".into());
+        }
+        // A tier the step names (models.yaml): the model that tier holds.
+        let tier = node.str("tier");
+        if let Some(key) = kls_core::library_fs::models::tier_setting(tier)
+            && let Ok(Some(v)) = self.core().store().setting(key).await
+            && let Some((tp, tm)) = v.trim().split_once('/')
+            && !tm.is_empty()
+        {
+            return (tp.to_string(), tm.to_string(), format!("tier:{tier}"));
         }
         let q = kls_core::vault::RouteQuery {
             repo: run.repo.clone(),

@@ -25,6 +25,7 @@ app, and every 3 seconds.
 | Crew | `crews/<name>.yaml` |
 | Skill | `skills/<name>/SKILL.md` |
 | Any other kind (`prompt`, `command`, `process`, `hook`, `mcp`, `repo`, `budget`, `provider`, `rewrite`) | `<kind>/<name>.md` |
+| Model tiers | `models.yaml` (see [Model tiers](#model-tiers-modelsyaml)) |
 
 A `:` in a name is written as `+` in the file name, so `belai:security` is
 `agents/belai+security.md`. The name inside the file is the one that counts.
@@ -76,6 +77,49 @@ A skill is its `SKILL.md` exactly as written; the folder name is the skill's
 name. Other items have a small front matter (`kind`, `name`,
 `description`) and then the body as the app stores it (JSON for `hook`,
 `mcp`, `repo`, `budget`, `provider` and `rewrite`).
+
+## Model tiers: models.yaml
+
+`models.yaml` at the top of the folder names the model for each tier. A
+workflow step picks a tier with `tier` (in the step's settings, "Model
+tier"); the tier picks the model.
+
+```yaml
+tiers:
+  smart:
+    model: anthropic/claude-opus-5-5
+    use: Code changes and planning.
+  fast:
+    model: anthropic/claude-haiku-5-5
+    use: Filtering tool output, summaries, and runs a budget downgrades.
+  decide:
+    model: anthropic/claude-sonnet-5-5
+    fallback: openai/gpt-x
+    use: Closed questions answered with a confidence (decision steps).
+agents:
+  belai:security: anthropic/claude-opus-5-5
+```
+
+| Tier | Used for | Setting it fills |
+|---|---|---|
+| `smart` | Steps that name it, and the default when no routing rule, agent or step names a model | `models.default` |
+| `fast` | Steps that name it, and every run a budget downgrades | `models.fast` |
+| `decide` | Decision steps | `systemone.model` (and `systemone.fallback`) |
+
+`agents` is the model per agent (`models.agents`), which beats the
+agent's own model.
+
+- A model is `provider/model`; empty leaves the choice to each host.
+- `use` is a note for people; it is kept as you write it.
+- An edit is saved as a settings change, checked and audited like one
+  made in Settings. A tier that does not exist, an unknown key, or a model
+  that is not `provider/model` is refused and left on disk.
+- A change in Settings rewrites the file.
+- Deleting the file writes it again from the settings.
+
+A step that names a tier runs on the tier's model even when the routing
+queue would pick another, the same as a step that names a model. A model
+named on the step beats its tier.
 
 ## How the two stay in step
 
