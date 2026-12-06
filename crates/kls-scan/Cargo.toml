@@ -7,6 +7,7 @@ description = "Keleustes readiness scanner: git repositories, CI tools, forge CL
 
 [dependencies]
 serde_json.workspace = true
+serde.workspace = true
 tonic.workspace = true
 kls-proto.workspace = true
 anyhow.workspace = true

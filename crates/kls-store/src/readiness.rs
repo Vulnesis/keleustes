@@ -24,6 +24,8 @@ pub struct ReadinessHost {
     pub notes_json: String,
     pub first_seen_at: i64,
     pub updated_at: i64,
+    /// Firewall and cloud wiring (`MachineContext`).
+    pub machine_json: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -74,6 +76,8 @@ pub struct ReadinessRepoRow {
     pub last_seen_at: i64,
     pub last_seen_generation: i64,
     pub removed_at: i64,
+    /// What the repository is built with (`RepoContext`).
+    pub context_json: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -153,13 +157,13 @@ pub struct ReadinessApply {
 }
 
 const HOST_COLS: &str = "machine_key, hostname, os, arch, owner_reporter, state, last_report_at, last_digest, \
-     roots_json, git_global_json, keys_json, forge_clis_json, notes_json, first_seen_at, updated_at";
+     roots_json, git_global_json, keys_json, forge_clis_json, notes_json, first_seen_at, updated_at, machine_json";
 const REPORTER_COLS: &str =
     "machine_key, reporter_id, kind, priority, generation, version, last_report_at";
 const RUN_COLS: &str = "id, machine_key, reporter_id, trigger_kind, complete, started_at, finished_at, repos, \
      new_actions, reopened, resolved, error";
 const REPO_COLS: &str = "machine_key, path, worktree, head, branch, detached, dirty, branches_json, remotes_json, \
-     git_json, commits_json, ci_json, first_seen_at, last_seen_at, last_seen_generation, removed_at";
+     git_json, commits_json, ci_json, first_seen_at, last_seen_at, last_seen_generation, removed_at, context_json";
 const TOOL_COLS: &str = "machine_key, name, path, version, last_seen_at";
 const ACTION_COLS: &str = "id, fingerprint, rule_id, machine_key, repo_path, subject, severity, title, details_json, \
      remedies_json, state, first_seen_at, last_seen_at, last_checked_at, check_result_json, done_at, done_by, reopened";
@@ -187,6 +191,7 @@ fn host_row(r: &AnyRow) -> Result<ReadinessHost> {
         notes_json: r.try_get("notes_json")?,
         first_seen_at: r.try_get("first_seen_at")?,
         updated_at: r.try_get("updated_at")?,
+        machine_json: r.try_get("machine_json")?,
     })
 }
 
@@ -237,6 +242,7 @@ fn repo_row(r: &AnyRow) -> Result<ReadinessRepoRow> {
         last_seen_at: r.try_get("last_seen_at")?,
         last_seen_generation: r.try_get("last_seen_generation")?,
         removed_at: r.try_get("removed_at")?,
+        context_json: r.try_get("context_json")?,
     })
 }
 
@@ -500,13 +506,14 @@ impl Store {
 
     async fn put_host(&self, tx: &mut Tx, h: &ReadinessHost) -> Result<()> {
         let q = format!(
-            "INSERT INTO readiness_hosts ({HOST_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+            "INSERT INTO readiness_hosts ({HOST_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT (machine_key) DO UPDATE SET hostname = excluded.hostname, os = excluded.os, \
              arch = excluded.arch, owner_reporter = excluded.owner_reporter, state = excluded.state, \
              last_report_at = excluded.last_report_at, last_digest = excluded.last_digest, \
              roots_json = excluded.roots_json, git_global_json = excluded.git_global_json, \
              keys_json = excluded.keys_json, forge_clis_json = excluded.forge_clis_json, \
-             notes_json = excluded.notes_json, updated_at = excluded.updated_at"
+             notes_json = excluded.notes_json, updated_at = excluded.updated_at, \
+             machine_json = excluded.machine_json"
         );
         sqlx::query(self.sql(&q))
             .bind(&h.machine_key)
@@ -524,6 +531,7 @@ impl Store {
             .bind(&h.notes_json)
             .bind(h.first_seen_at)
             .bind(h.updated_at)
+            .bind(&h.machine_json)
             .execute(&mut **tx)
             .await?;
         Ok(())
@@ -551,11 +559,12 @@ impl Store {
 
     async fn put_repo(&self, tx: &mut Tx, r: &ReadinessRepoRow) -> Result<()> {
         let q = format!(
-            "INSERT INTO readiness_repos ({REPO_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+            "INSERT INTO readiness_repos ({REPO_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT (machine_key, path) DO UPDATE SET worktree = excluded.worktree, head = excluded.head, \
              branch = excluded.branch, detached = excluded.detached, dirty = excluded.dirty, \
              branches_json = excluded.branches_json, remotes_json = excluded.remotes_json, \
              git_json = excluded.git_json, commits_json = excluded.commits_json, ci_json = excluded.ci_json, \
+             context_json = excluded.context_json, \
              last_seen_at = excluded.last_seen_at, last_seen_generation = excluded.last_seen_generation, \
              removed_at = 0"
         );
@@ -576,6 +585,7 @@ impl Store {
             .bind(r.last_seen_at)
             .bind(r.last_seen_generation)
             .bind(r.removed_at)
+            .bind(&r.context_json)
             .execute(&mut **tx)
             .await?;
         Ok(())

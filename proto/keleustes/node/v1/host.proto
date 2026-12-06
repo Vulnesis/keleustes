@@ -340,6 +340,8 @@ message ReadinessReport {
   repeated ReadinessKey keys = 6;
   // Global git config (repo values override it in ReadinessRepo.git).
   ReadinessGitConfig git_global = 7;
+  // Package and AI firewall wiring and cloud config on this machine.
+  ReadinessMachineContext machine_context = 8;
 }
 
 message ReadinessMachine {
@@ -396,6 +398,8 @@ message ReadinessRepo {
   ReadinessGitConfig git = 9;
   repeated ReadinessCommit commits = 10;
   repeated ReadinessCiFile ci = 11;
+  // What the repository is built with: names and markers only.
+  ReadinessRepoContext context = 12;
 }
 
 message ReadinessBranch {
@@ -453,6 +457,111 @@ message ReadinessCiFile {
   // `uses:` references ("actions/checkout@v4"), images and the first word
   // of each script line, de-duplicated.
   repeated string tokens = 3;
+}
+
+// What a repository is built with. Detected from file names and a short
+// allow-list of config files (hook configs, Terraform provider blocks,
+// package manager registry config, package.json script names); no other
+// file content is read, and none is kept.
+message ReadinessRepoContext {
+  // Most-used languages first, by file count.
+  repeated ReadinessLanguage languages = 1;
+  repeated ReadinessManifest manifests = 2;
+  repeated ReadinessIacFile iac = 3;
+  repeated ReadinessTestSuite test_suites = 4;
+  repeated ReadinessLinter linters = 5;
+  // Security scanner config checked in.
+  repeated ReadinessScannerConfig scanners = 6;
+  ReadinessGitHooks hooks = 7;
+  // "aws", "gcp", "azure", "cloudflare", "kubernetes", ...
+  repeated string clouds = 8;
+  // Ecosystems whose repo-level config routes installs through the
+  // Package Firewall.
+  repeated string package_firewall = 9;
+  // A .vulnetix/ directory is present.
+  bool vulnesis_config = 10;
+  // Files looked at, and whether the walk stopped at its cap.
+  uint32 files = 11;
+  bool truncated = 12;
+}
+
+message ReadinessLanguage {
+  // "rust", "go", "typescript", ...
+  string name = 1;
+  uint32 files = 2;
+}
+
+message ReadinessManifest {
+  // Repo-relative.
+  string path = 1;
+  // The Vulnesis CLI's manifest type ("package.json", "*.csproj").
+  string type = 2;
+  // "npm", "pypi", "golang", "cargo", "docker", "helm", "terraform", ...
+  string ecosystem = 3;
+  bool lock = 4;
+}
+
+message ReadinessIacFile {
+  // "terraform", "dockerfile", "compose", "helm", "kubernetes", "cdk",
+  // "pulumi", "serverless", "kustomize", "bicep", "cloudformation",
+  // "ansible", "wrangler".
+  string kind = 1;
+  string path = 2;
+}
+
+message ReadinessTestSuite {
+  // "go", "cargo", "pytest", "node", "just-check", ...
+  string name = 1;
+  string ecosystem = 2;
+  string framework = 3;
+  repeated string command = 4;
+}
+
+message ReadinessLinter {
+  string name = 1;
+  string tool = 2;
+  string ecosystem = 3;
+  // The config file that made the match.
+  string marker = 4;
+  repeated string command = 5;
+}
+
+message ReadinessScannerConfig {
+  // "semgrep", "gitleaks", "trivy", "codeql", "dependabot", "renovate", ...
+  string tool = 1;
+  string path = 2;
+}
+
+message ReadinessGitHooks {
+  // core.hooksPath when set.
+  string hooks_path = 1;
+  // Hook managers configured: "lefthook", "pre-commit", "husky",
+  // "simple-git-hooks".
+  repeated string managers = 2;
+  repeated ReadinessHook hooks = 3;
+}
+
+message ReadinessHook {
+  // "pre-commit", "commit-msg", "pre-push", "post-merge", ...
+  string event = 1;
+  // "git" (an active script in the hooks directory) or the manager name.
+  string source = 2;
+  // The programs the hook runs ("vulnesis", "npm", "eslint"): the first
+  // word of each command, de-duplicated.
+  repeated string tokens = 3;
+}
+
+// Machine-wide wiring outside any repository.
+message ReadinessMachineContext {
+  // Ecosystems the user-level package manager config routes through the
+  // Package Firewall ("npm", "pypi", "cargo", ...).
+  repeated string package_firewall = 1;
+  // AI clients whose config carries the AI Firewall block ("claude",
+  // "codex", "env", ...).
+  repeated string ai_firewall = 2;
+  // Clouds with CLI config on this machine ("aws", "gcp", "azure",
+  // "kubernetes", "cloudflare"): names only, never profiles or accounts.
+  repeated string clouds = 3;
 }
 
 message ReadinessTool {
