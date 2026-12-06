@@ -6,6 +6,8 @@ license.workspace = true
 description = "Keleustes recommendations: contextual git hooks and webhook workflows from what each repository is built with"
 
 [dependencies]
+kls-core.workspace = true
+async-trait.workspace = true
 kls-readiness.workspace = true
 kls-scan.workspace = true
 anyhow.workspace = true
@@ -17,3 +19,4 @@ base64.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio.workspace = true

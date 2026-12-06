@@ -93,7 +93,7 @@ pub trait FileKind: Send + Sync {
 type Fixed = Arc<dyn Fn() -> Vec<(String, String)> + Send + Sync>;
 
 static EXTRAS: std::sync::RwLock<Vec<Arc<dyn FileKind>>> = std::sync::RwLock::new(Vec::new());
-static FIXED: std::sync::RwLock<Option<Fixed>> = std::sync::RwLock::new(None);
+static FIXED: std::sync::RwLock<Vec<(&'static str, Fixed)>> = std::sync::RwLock::new(Vec::new());
 
 /// Adds a kind (once per kind; a second registration replaces the first).
 pub fn register(k: Arc<dyn FileKind>) {
@@ -103,10 +103,14 @@ pub fn register(k: Arc<dyn FileKind>) {
 }
 
 /// Read-only files written under `builtin/` on every pass (the builtin
-/// agents and crews): `(path under builtin/, text)`. Copying one into the
-/// library makes it yours.
-pub fn register_builtins(f: Fixed) {
-    *FIXED.write().unwrap_or_else(|e| e.into_inner()) = Some(f);
+/// agents and crews, the recommendation rules): `(path under builtin/,
+/// text)`. Copying one into the library makes it yours. `owner` names the
+/// crate that adds them (once per owner; a second registration replaces
+/// the first).
+pub fn register_builtins(owner: &'static str, f: Fixed) {
+    let mut v = FIXED.write().unwrap_or_else(|e| e.into_inner());
+    v.retain(|(o, _)| *o != owner);
+    v.push((owner, f));
 }
 
 fn extras() -> Vec<Arc<dyn FileKind>> {
@@ -488,6 +492,17 @@ async fn apply(
     }
 }
 
+/// Whether this process keeps files of `kind`. An index entry of a kind
+/// another crate adds is left alone until that crate registers it (a
+/// `keleustes library sync` before the engine has): its file is not read
+/// here, so it must not look deleted.
+fn known_kind(kind: &str) -> bool {
+    kind != models::KIND
+        && (matches!(kind, AGENT_KIND | CREW_KIND)
+            || LIBRARY_KINDS.contains(&kind)
+            || extra(kind).is_some())
+}
+
 async fn remove_item(core: &Core, kind: &str, id: &str) -> Result<bool> {
     match kind {
         k if extra(k).is_some() => extra(k).expect("checked").remove(core, id).await,
@@ -762,7 +777,7 @@ async fn pass(core: &Core, db: bool) -> Result<Report> {
     if !first {
         let gone: Vec<LibraryFsEntry> = index
             .values()
-            .filter(|e| e.kind != models::KIND && !disk.contains_key(&e.path))
+            .filter(|e| known_kind(&e.kind) && !disk.contains_key(&e.path))
             .cloned()
             .collect();
         for e in gone {
@@ -838,7 +853,7 @@ async fn pass(core: &Core, db: bool) -> Result<Report> {
     let orphans: Vec<LibraryFsEntry> = index
         .values()
         .filter(|e| {
-            e.kind != models::KIND
+            known_kind(&e.kind)
                 && !e.item_id.is_empty()
                 && !live.contains(&(e.kind.clone(), e.item_id.clone()))
         })
@@ -849,11 +864,16 @@ async fn pass(core: &Core, db: bool) -> Result<Report> {
         s.delete_library_fs(&e.path).await?;
         rep.removed.push(e.path);
     }
-    // builtin/: read-only copies of the builtin agents and crews.
-    let fixed = FIXED.read().ok().and_then(|f| f.clone());
-    if let Some(f) = fixed {
-        let want: BTreeMap<String, String> = f()
-            .into_iter()
+    // builtin/: read-only copies of what Keleustes ships (agents, crews,
+    // recommendation rules).
+    let fixed: Vec<Fixed> = FIXED
+        .read()
+        .map(|v| v.iter().map(|(_, f)| f.clone()).collect())
+        .unwrap_or_default();
+    if !fixed.is_empty() {
+        let want: BTreeMap<String, String> = fixed
+            .iter()
+            .flat_map(|f| f())
             .map(|(p, t)| (format!("{BUILTIN_DIR}/{p}"), t))
             .collect();
         for (p, t) in &want {

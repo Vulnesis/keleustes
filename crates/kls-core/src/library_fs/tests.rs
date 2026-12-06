@@ -438,3 +438,35 @@ async fn the_screen_saves_files_and_shows_why_one_was_refused() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn a_kind_this_process_does_not_know_is_left_alone() {
+    let (core, _d) = core().await;
+    reconcile(&core).await.unwrap();
+    // An engine workflow, indexed by an app run, with this process not
+    // knowing the kind (a CLI sync before the engine registered it).
+    let root = root(&core).await;
+    std::fs::create_dir_all(root.join("gadgets")).unwrap();
+    std::fs::write(root.join("gadgets/x.yaml"), "x: 1\n").unwrap();
+    let e = LibraryFsEntry {
+        path: "gadgets/x.yaml".into(),
+        kind: "gadget".into(),
+        item_id: "g1".into(),
+        sha256: sha("x: 1\n"),
+        ..Default::default()
+    };
+    core.store().put_library_fs(&e).await.unwrap();
+    let rep = reconcile(&core).await.unwrap();
+    assert!(rep.deleted.is_empty() && rep.removed.is_empty(), "{rep:?}");
+    assert!(root.join("gadgets/x.yaml").exists());
+    assert_eq!(
+        core.store()
+            .library_fs_entries()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|x| x.kind == "gadget")
+            .count(),
+        1
+    );
+}

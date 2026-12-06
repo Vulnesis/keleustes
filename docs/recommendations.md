@@ -111,15 +111,22 @@ work, for example after a failed pre-push check.
 ## Your own rules
 
 Rules are YAML. The built-in catalogue is
-`crates/kls-recommend/src/builtin.yaml`. Files in
-`<data>/library/recommendations/*.yaml` are applied over it in name order:
+`crates/kls-recommend/src/builtin.yaml`; the library folder keeps a
+read-only copy at `builtin/recommendations.yaml` to copy from. Files in
+`recommendations/*.yaml` in the library folder (docs/library.md; on Linux
+`~/.local/share/keleustes/library`, or `library.dir`) are applied over it
+in name order:
 
 - A rule with a built-in's `id` replaces it.
 - `disabled: true` turns a rule off.
 - A new `id` adds a rule.
 
-Files are read again at every scan. A file that does not parse is skipped,
-and a warning names it.
+Files are read again at every scan. A file that does not parse is skipped
+at the scan. The library sync also checks each file when it changes: a
+broken one is shown as refused, with the reason, in Library, Files (and
+by `keleustes library sync`), and every change is a commit in the
+library folder. Name files `.yaml`: a `.yml` file is read at scans but
+not checked or listed.
 
 ```yaml
 rules:

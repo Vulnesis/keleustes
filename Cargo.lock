@@ -3479,13 +3479,16 @@ name = "kls-recommend"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "base64 0.22.1",
+ "kls-core",
  "kls-readiness",
  "kls-scan",
  "serde",
  "serde_json",
  "serde_norway",
  "tempfile",
+ "tokio",
  "tracing",
 ]
 
