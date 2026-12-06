@@ -14,6 +14,35 @@ use crate::facts::Facts;
 use crate::lookups::Lookups;
 use crate::model::{Out, Outcome};
 
+/// Rules another crate adds (the recommender, `kls-recommend`): they see the
+/// same facts and lookups and their findings go through the same
+/// reconcile, so they open, refresh and close like any other action.
+/// Every process that ingests reports must register the same set, or
+/// reconcile would close the missing rules' actions.
+pub type ExtraRules = Box<dyn Fn(&Facts, &Lookups, &RuleOpts) -> Vec<Outcome> + Send + Sync>;
+
+static EXTRA: std::sync::RwLock<Vec<(&'static str, ExtraRules)>> =
+    std::sync::RwLock::new(Vec::new());
+
+/// Adds (or, under the same name, replaces) a set of extra rules.
+pub fn register(name: &'static str, rules: ExtraRules) {
+    let mut v = EXTRA.write().unwrap_or_else(|e| e.into_inner());
+    v.retain(|(n, _)| *n != name);
+    v.push((name, rules));
+}
+
+/// Whether this process evaluates `rule`: a built-in rule, or one in a
+/// registered extra set (named by its prefix: "recommend" covers
+/// "recommend.*").
+pub fn evaluated(rule: &str) -> bool {
+    RULES.iter().any(|(id, _)| *id == rule)
+        || EXTRA
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|(n, _)| rule.strip_prefix(n).is_some_and(|r| r.starts_with('.')))
+}
+
 /// Rule ids, for docs and filters.
 pub const RULES: &[(&str, &str)] = &[
     (
@@ -79,6 +108,9 @@ pub fn evaluate(f: &Facts, l: &Lookups, o: &RuleOpts) -> Vec<Outcome> {
     signing::eval(f, l, &mut out);
     history::eval(f, &mut out);
     slsa::eval(f, l, o, &mut out);
+    for (_, rules) in EXTRA.read().unwrap_or_else(|e| e.into_inner()).iter() {
+        out.0.extend(rules(f, l, o));
+    }
     out.0
 }
 

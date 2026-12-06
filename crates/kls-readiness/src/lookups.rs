@@ -62,7 +62,7 @@ impl Lookups {
 }
 
 /// The connection for a forge host, if main has one.
-async fn connection(core: &Core, forge: &str, host: &str) -> Result<Connection> {
+pub async fn connection(core: &Core, forge: &str, host: &str) -> Result<Connection> {
     if host == "github.com" {
         return Ok(kls_forge::service(core)
             .connection(kls_store::github::GITHUB_COM)

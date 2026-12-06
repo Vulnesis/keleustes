@@ -134,6 +134,8 @@ pub struct Repo {
     pub git: GitConfig,
     pub commits: Vec<Commit>,
     pub ci: Vec<CiFile>,
+    /// What the repository is built with.
+    pub context: crate::context::RepoContext,
 }
 
 impl Repo {
@@ -190,6 +192,8 @@ pub struct Facts {
     pub forge_clis: Vec<ForgeCli>,
     pub keys: Vec<Key>,
     pub git_global: GitConfig,
+    /// Firewall and cloud wiring outside any repository.
+    pub machine: crate::context::MachineContext,
 }
 
 impl Facts {
@@ -280,6 +284,11 @@ impl From<&pb::ReadinessRepo> for Repo {
                     tokens: f.tokens.clone(),
                 })
                 .collect(),
+            context: r
+                .context
+                .as_ref()
+                .map(crate::context::RepoContext::from)
+                .unwrap_or_default(),
         }
     }
 }
@@ -330,6 +339,11 @@ pub fn from_report(r: &pb::ReadinessReport, local: bool) -> Facts {
             .git_global
             .as_ref()
             .map(GitConfig::from)
+            .unwrap_or_default(),
+        machine: r
+            .machine_context
+            .as_ref()
+            .map(crate::context::MachineContext::from)
             .unwrap_or_default(),
     }
 }

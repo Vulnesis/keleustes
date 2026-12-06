@@ -3,8 +3,10 @@
 //!
 //! It walks the scan roots for git repositories and reads each with `git`
 //! (HEAD, branches, remotes, identity and signing config, recent commit
-//! signatures, CI tokens), lists signing keys, probes the catalogue of CI
-//! tools and asks the forge CLIs whether they are signed in. It decides
+//! signatures, CI tokens, and what it is built with: see [`context`]),
+//! lists signing keys, probes the catalogue of CI tools, reads the
+//! machine's firewall and cloud wiring and asks the forge CLIs whether
+//! they are signed in. It decides
 //! nothing: the readiness rules in Keleustes turn reports into actions.
 //!
 //! Every Keleustes-family process links this crate (the app, a headless or
@@ -13,9 +15,11 @@
 
 pub mod catalog;
 pub mod ci;
+pub mod context;
 pub mod exec;
 pub mod fix;
 pub mod git;
+pub mod hookfix;
 pub mod keys;
 pub mod machine;
 pub mod probe;
@@ -183,6 +187,7 @@ pub async fn scan(o: &Options) -> pb::ReadinessReport {
         forge_clis,
         keys,
         git_global,
+        machine_context: machine::home().map(|h| context::machine::read(&h)),
     };
     report.scope = Some(pb::ReadinessScope {
         roots: roots.iter().map(|r| machine::home_rel(r)).collect(),

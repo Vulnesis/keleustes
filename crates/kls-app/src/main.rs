@@ -14,6 +14,7 @@ mod cli;
 mod control;
 mod desktop;
 mod forge_cmd;
+mod hook_cmd;
 mod host_cmd;
 mod llm_cmd;
 mod menu_entry;
@@ -101,6 +102,12 @@ enum Cmd {
     Readiness {
         #[command(subcommand)]
         cmd: readiness_cmd::ReadinessCmd,
+    },
+    /// What the git hooks Keleustes generates call: `hook emit <event>`
+    /// records a hook run as a `githook.<event>` factory event.
+    Hook {
+        #[command(subcommand)]
+        cmd: hook_cmd::HookCmd,
     },
     /// Local model brokers and providers (kls-broker).
     Llm {
@@ -333,6 +340,7 @@ fn kind_of(cmd: &Cmd) -> (String, bool) {
         Cmd::Forge { .. } => (sub("forge"), false),
         Cmd::Host { .. } => (sub("host"), false),
         Cmd::Readiness { cmd } => (sub("readiness"), cmd.mutating()),
+        Cmd::Hook { cmd } => (cmd.kind().into(), true),
         Cmd::Llm { .. } => (sub("llm"), false),
         Cmd::Vault { .. } => (sub("vault"), false),
         Cmd::Contract { .. } => ("contract".into(), false),
@@ -346,6 +354,7 @@ async fn run_verb(cmd: &Cmd, core: &Core, hub: &kls_node::Hub, ctx: &ax::Ctx) ->
     use serde_json::json;
     match cmd {
         Cmd::Readiness { cmd } => readiness_cmd::run(core, cmd, ctx).await,
+        Cmd::Hook { cmd } => hook_cmd::run(core, cmd, ctx).await,
         Cmd::Join { token, replace } => satellite::join(core, token.clone(), *replace, ctx).await,
         Cmd::Token {
             cmd:
@@ -578,6 +587,9 @@ fn main() -> Result<()> {
         }
         (Err(e), _) => return Err(e),
     };
+    // Recommendations are readiness rules too: register them before
+    // anything ingests a report, or reconcile would close their actions.
+    kls_recommend::register(&data);
     // Single instance (M6): a window for this data directory takes the link.
     let open_url = match &cli.cmd {
         Some(Cmd::Open { url }) => Some(url.clone().unwrap_or_default()),

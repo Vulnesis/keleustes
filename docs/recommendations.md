@@ -1,0 +1,157 @@
+# Recommendations
+
+Keleustes recommends git hooks for each repository, based on what the
+repository is built with (see [Repository context](readiness.md#repository-context))
+and what is installed on the machine. Recommendations are readiness actions
+under the rule family `recommend.*`. They appear in the same list, and you
+run, dismiss and mark them done the same way.
+
+## What it recommends
+
+| Rule | Hook | Applies when | Runs |
+|---|---|---|---|
+| `recommend.sca-on-manifest` | pre-commit | The repository has a package manifest | Vulnesis SCA; otherwise each ecosystem's own audit (`npm audit`, `pip-audit`, `cargo audit`, `govulncheck`, `bundle-audit`); otherwise `osv-scanner` |
+| `recommend.sca-post-merge` | post-merge | The repository has a package manifest | Vulnesis SCA, otherwise `osv-scanner` |
+| `recommend.iac-on-change` | pre-commit | The repository has Terraform, container, Helm, CDK or Kubernetes files | Vulnesis IaC, otherwise `checkov`, otherwise `trivy config` |
+| `recommend.secrets-pre-commit` | pre-commit | Always | Vulnesis secrets, otherwise `gitleaks protect --staged` |
+| `recommend.sast-pre-push` | pre-push | The repository uses a language static analysis covers | Vulnesis SAST, otherwise `semgrep` |
+| `recommend.tests-pre-push` | pre-push | A test suite was detected | The detected test suite commands |
+
+The hooks for `sca-*` and `iac-on-change` only do work when a matching file
+changed. The match uses the manifest and IaC file names this repository
+actually has (and `*.tf`, `Dockerfile*` and `Containerfile*` for Terraform
+and containers).
+
+## Missing or enhance
+
+- **Missing**: no hook runs on that event.
+- **Enhance**: a hook runs on that event (yours, lefthook, pre-commit,
+  husky or simple-git-hooks), but it does not run this check.
+
+A rule raises nothing when a hook for its event already runs one of the
+rule's `satisfied_by` programs (for example `gitleaks` for secrets), the
+detected test suite (for `tests-pre-push`), or the Keleustes hook itself.
+Once the hook is in place, the next scan closes the action.
+
+Linked worktrees share their main clone's hooks, so only the main clone
+gets recommendations. A machine whose reporter sends no repository context
+gets none.
+
+## Choosing the command
+
+Commands are tried in the rule's order:
+
+1. An `exclusive` choice that is installed runs alone. Vulnesis is first
+   in every built-in rule: `vulnesis` or `vulnetix`, whichever is on PATH.
+2. Otherwise every installed choice for an ecosystem the repository has.
+3. Otherwise the first installed `fallback` choice.
+4. When nothing is installed, the action offers to install the rule's
+   `install` tool (Vulnesis). The hook is still offered: until a tool is
+   installed it prints a note and lets the commit through.
+
+`runsHere` in the action's details lists what the hook would run on this
+machine.
+
+## The hook script
+
+Each recommendation carries its script (`details.script`), so you can
+inspect it before installing it. The script:
+
+- Is POSIX `sh` and needs nothing but the tools it names. Teammates who get
+  it through a pull request do not need Keleustes.
+- Checks for each program with `command -v` before running it, in the
+  order above.
+- Exits non-zero when a check fails, which stops the commit or push.
+- Is named `keleustes-<rule>` and starts with a `# keleustes:` header line.
+  The scanner uses that name to tell the hook is installed.
+- Runs `keleustes hook emit <event> --repo . --rule <rule> --status <n>`
+  at the end, when `keleustes` is on PATH (see [Hook events](#hook-events)).
+
+## Remedies
+
+| Remedy | When it is offered | What it does |
+|---|---|---|
+| Install the hook in this clone (`install_hook`) | No pre-commit, husky or simple-git-hooks hook owns the event, and `core.hooksPath` (if set) is inside `.git` | Changes no tracked files. With lefthook, the script goes to `.git/keleustes/hooks/` and a command for it goes in `lefthook-local.yml`, which is added to `.git/info/exclude`. Otherwise the event's hook becomes a dispatcher that runs every executable in `.git/hooks/<event>.d/` in order. An existing hook moves to `<event>.d/00-original` and keeps running first. |
+| Propose it in a pull request (`propose_pr`) | The repository has a forge remote you can push to, and its hook setup takes the hook without editing an existing config: no hook manager (adds `lefthook.yml`), or husky without a hook for the event (adds `.husky/<event>`) | Opens one pull request on the branch `keleustes/hook-<rule>` that adds `.keleustes/hooks/keleustes-<rule>.sh` and the wiring. Keleustes main opens it whatever machine the clone is on. The action stays open until the pull request merges and a scan sees the hook. |
+| Review the open pull request | A pull request with the recommendation's title is already open | Links to it. No second pull request is proposed. |
+| Install the tool | Nothing the rule runs is installed | The catalogue's install commands and guide. |
+
+When the pull request cannot wire the hook in alone (pre-commit, an
+existing lefthook config, or husky already running the event),
+`details.snippet` shows what to add to that config.
+
+Both fixes are audited and respect the kill switch, like every readiness
+fix. A local install on another machine is queued for that machine's
+reporter.
+
+## Paired workflows
+
+Each rule can name the forge event and the workflow template that do the
+same check for pushes and pull requests that did not run the hook
+(`details.webhook`). For example, `sca-on-manifest` pairs with the `push`
+event and the `dependency-hygiene` template.
+
+## Hook events
+
+```
+keleustes hook emit <event> [--repo DIR] [--rule ID] [--status N]
+```
+
+This emits the factory event `githook.<event>` (for example
+`githook.pre-push`). Its data carries:
+
+- `repo`: the forge slug, `owner/repo` on github.com and `host/owner/repo`
+  elsewhere, the same key forge events use.
+- `path`, `branch` and `head`.
+- `rule`, `status` and `passed`.
+
+A workflow with an `event` trigger on `githook.pre-push` can then start
+work, for example after a failed pre-push check.
+
+## Your own rules
+
+Rules are YAML. The built-in catalogue is
+`crates/kls-recommend/src/builtin.yaml`. Files in
+`<data>/library/recommendations/*.yaml` are applied over it in name order:
+
+- A rule with a built-in's `id` replaces it.
+- `disabled: true` turns a rule off.
+- A new `id` adds a rule.
+
+Files are read again at every scan. A file that does not parse is skipped,
+and a warning names it.
+
+```yaml
+rules:
+  - id: secrets-pre-commit
+    disabled: true
+  - id: lint-pre-commit
+    title: Lint before committing
+    event: pre-commit
+    files: any                 # any | manifests | iac
+    when:
+      languages: [typescript]  # every condition given must hold
+    satisfied_by: [eslint, npx eslint]
+    choose:
+      - run: npx eslint .
+    severity: info             # info | low | medium | high
+```
+
+| Field | Meaning |
+|---|---|
+| `id` | 1 to 50 characters from `a-z`, `0-9` and `-`. The action's rule is `recommend.<id>` and the hook is `keleustes-<id>`. |
+| `title`, `description` | Shown on the action and in the pull request. |
+| `event` | A client-side git hook event. |
+| `files` | Run only when a manifest (`manifests`) or IaC file (`iac`) changed, or always (`any`). |
+| `when.ecosystems`, `when.iac`, `when.languages` | The repository has one of these. An empty list means any. |
+| `when.test_suites` | The repository has a detected test suite. |
+| `satisfied_by` | Programs that mean an existing hook already covers the rule. `cargo audit` also matches `cargo audit --deny warnings`. |
+| `choose[].run` | The command. `{tests}` stands for the detected test suites. |
+| `choose[].tool` | The catalogue tool that must be installed for this choice to run here. |
+| `choose[].ecosystem` | Only for repositories with this package ecosystem. |
+| `choose[].exclusive`, `choose[].fallback` | See [Choosing the command](#choosing-the-command). |
+| `install` | The catalogue tool offered when nothing can run. |
+| `webhook.event`, `webhook.workflow` | The paired forge event and workflow template. |
+| `severity` | Defaults to `info`. |
+
+Unknown fields are rejected, so a typo does not silently change a rule.

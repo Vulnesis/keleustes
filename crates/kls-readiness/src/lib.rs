@@ -13,6 +13,7 @@
 //! notice only when it found something new.
 
 pub mod capabilities;
+pub mod context;
 pub mod facts;
 pub mod fix;
 pub mod ingest;

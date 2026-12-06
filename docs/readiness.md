@@ -14,14 +14,70 @@ records:
 - the author identity and signing configuration;
 - the last 20 commits (author, and whether each is signed);
 - the tools the CI files name (GitHub Actions, Gitea and Forgejo workflows,
-  GitLab CI, Bitbucket Pipelines).
+  GitLab CI, Bitbucket Pipelines);
+- what the repository is built with (see [Repository context](#repository-context)).
 
 It also records the machine's installed tools, the forge CLIs (`gh`, `glab`,
-`tea`) and whether each is signed in, and the SSH and GPG keys it has.
+`tea`) and whether each is signed in, the SSH and GPG keys it has, and its
+[firewall and cloud wiring](#machine-context).
 
-It never reads file contents beyond CI YAML and git configuration, and it
-never stores tokens or tool output. Paths are kept relative to the home
-folder.
+It never stores tokens, tool output or file contents, and it opens only the
+files listed under [What is read](#what-is-read). Paths are kept relative to
+the home folder.
+
+## Repository context
+
+For each repository, from file names alone unless listed under
+[What is read](#what-is-read):
+
+| Fact | Detected from |
+|---|---|
+| Languages | File extensions, top 12 by file count. |
+| Manifests and lockfiles | belai's manifest table (`internal/depwatch`, the same table the Vulnesis CLI parses), vendored as `crates/kls-scan/src/context/belai_detectors.json`. Each has a path, the CLI's manifest type, an ecosystem, and whether it is a lockfile. |
+| IaC | Terraform, Dockerfile/Containerfile, Compose, Helm, Kubernetes manifests, CDK (`cdk.json`), Pulumi, Serverless, Kustomize, Bicep, CloudFormation (including `samconfig.toml`), Ansible, Wrangler. |
+| Test suites | belai's marker rules: justfile `check`/`test` recipes, Makefile, `go.mod`, `Cargo.toml`, `pyproject.toml`, a `package.json` `test` script (jest, vitest or mocha from their configs), rspec or rake, Gradle and Maven wrappers, .NET projects. Root of the repository only. |
+| Linters | Checked-in rule files: golangci-lint, ruff, rustfmt, clippy, rubocop, and ESLint when a `lint` script runs it. |
+| Security scanners | Checked-in config for Semgrep, gitleaks, Trivy, CodeQL, Dependabot, Renovate, Snyk, Checkov, hadolint, Grype, OSV-Scanner, cargo-deny, cargo-audit, Bandit, TFLint, KICS, tfsec, TruffleHog, and `.vulnetix/` for the Vulnesis CLI. |
+| Git hooks | `core.hooksPath`, active (executable, not `.sample`) scripts in the hooks directory, and the hook managers configured: lefthook, pre-commit, husky, simple-git-hooks. Each hook is an event, its source, and the programs it runs. |
+| Clouds | Terraform providers, IaC kinds (CDK and CloudFormation mean AWS, Wrangler means Cloudflare, Kubernetes and Helm mean Kubernetes) and deploy files (`fly.toml`, `vercel.json`, `app.yaml`, ...). |
+| Package Firewall | Repo-level registry config (`.npmrc`, `.yarnrc.yml`, `pip.conf`, `uv.toml`, `.cargo/config.toml`, `nuget.config`, `.bundle/config`) that names the firewall. |
+
+A repository's walk stops at 2,000 files or 5 seconds, breadth first, so the
+top of the tree is always seen. It skips build output, dependency folders
+and nested repositories (those get their own entry). A cut walk is marked
+`truncated`.
+
+The context also yields the repository profile the workflow engine's
+trigger conditions match (`signals`, `packageManagers`, `languages`), so a
+local clone matches without the forge's file listing.
+
+A reporter that does not send a context yet (an older belai) keeps the last
+one stored for that repository.
+
+## Machine context
+
+| Fact | Detected from |
+|---|---|
+| Package Firewall | User-level registry config the CLI's `package-firewall` command writes (`~/.npmrc`, `~/.config/pip/pip.conf`, `~/.config/uv/uv.toml`, `~/.cargo/config.toml`, `~/.m2/settings.xml`, NuGet, Composer, ...) that names the firewall. Kept as ecosystem names. |
+| AI Firewall | AI client config the CLI's `ai-firewall` command writes (Claude Code, Codex, Continue, Aider, shell rc files) that names the gateway. Kept as client names. |
+| Clouds | CLI config present: `~/.aws/config`, gcloud configurations, Azure profile, `~/.kube/config`, Wrangler, doctl, fly, hcloud, OCI, Pulumi, Terraform Cloud. Kept as cloud names; never profiles, accounts or keys. |
+
+## What is read
+
+Besides git configuration and CI YAML, these files are opened, and only the
+named markers are kept:
+
+- hook scripts and hook manager configs (`lefthook.yml`,
+  `.pre-commit-config.yaml`, `.husky/*`): the programs each command runs;
+- `package.json`: script names (`test`, `lint`) and the `simple-git-hooks`
+  commands;
+- justfiles: recipe names;
+- Terraform files up to 256 KiB: provider names;
+- the first 4 KiB of YAML files up to 64 KiB: whether top-level
+  `apiVersion` and `kind`, `services:` or `AWSTemplateFormatVersion` appear;
+- the registry and AI client config files listed above: whether they name
+  the Package Firewall (`packages.vulnetix.com`) or the AI Firewall
+  (`guardrails.vulnetix.com`).
 
 ## Rules
 
@@ -36,6 +92,11 @@ folder.
 | `signing.off` / `signing.no_key` / `signing.not_on_forge` / `signing.allowed_signers` | Commit signing is off, has no key, the key is not registered on the forge as a signing key, or local verification has no allowed signers file. |
 | `history.signatures` | Recent commits carry bad signatures, or your latest commit is unsigned. |
 | `slsa.level` | A project you can push to is below the SLSA build level set in **Settings → Readiness** (L2 by default), has an unprotected default branch, or has few signed commits. One action per project, however many clones you have. |
+
+Recommendations are rules too: `recommend.*` actions suggest git hooks
+(dependency, IaC, secrets and static analysis checks, and the test suite)
+chosen from each repository's context and the tools installed. See
+[Recommendations](recommendations.md).
 
 ## Actions
 
@@ -65,6 +126,7 @@ keleustes readiness done ID             # check, then close (exits non-zero if s
 keleustes readiness dismiss ID [--undo]
 keleustes readiness repos [--machine KEY]
 keleustes readiness hosts
+keleustes hook emit EVENT [--repo DIR]  # what generated git hooks call (recommendations.md)
 ```
 
 ## Settings

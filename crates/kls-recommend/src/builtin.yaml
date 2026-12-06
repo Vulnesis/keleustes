@@ -1,0 +1,148 @@
+# Built-in recommendations. Copy one into
+# <data>/library/recommendations/<anything>.yaml and edit it to change it
+# (same id replaces this one; `disabled: true` turns it off). See
+# docs/recommendations.md for every field.
+rules:
+  - id: sca-on-manifest
+    title: Check dependencies when a manifest changes
+    description: >-
+      A staged dependency manifest or lockfile is checked for known
+      vulnerabilities and malware before the commit lands.
+    event: pre-commit
+    files: manifests
+    when:
+      ecosystems: []
+    satisfied_by: [vulnesis, vulnetix, pip-audit, cargo-audit, cargo audit, govulncheck, bundle-audit, bundler-audit, osv-scanner, npm audit, pnpm audit, yarn audit]
+    choose:
+      - tool: vulnesis
+        run: vulnesis sca --path . --fail-on high,malware --quiet
+        exclusive: true
+      - ecosystem: npm
+        tool: node
+        run: npm audit --audit-level=high
+      - ecosystem: pypi
+        tool: pip-audit
+        run: pip-audit
+      - ecosystem: cargo
+        tool: cargo-audit
+        run: cargo audit
+      - ecosystem: golang
+        tool: govulncheck
+        run: govulncheck ./...
+      - ecosystem: rubygems
+        tool: bundler-audit
+        run: bundle-audit check --update
+      - tool: osv-scanner
+        run: osv-scanner scan source -r .
+        fallback: true
+    install: vulnesis
+    webhook:
+      event: push
+      workflow: dependency-hygiene
+    severity: low
+
+  - id: sca-post-merge
+    title: Check dependencies after a pull brings in manifest changes
+    description: >-
+      After a merge or pull changes a manifest or lockfile, the new
+      dependencies are checked before anything installs them.
+    event: post-merge
+    files: manifests
+    when:
+      ecosystems: []
+    satisfied_by: [vulnesis, vulnetix, osv-scanner]
+    choose:
+      - tool: vulnesis
+        run: vulnesis sca --path . --fail-on high,malware --quiet
+        exclusive: true
+      - tool: osv-scanner
+        run: osv-scanner scan source -r .
+        fallback: true
+    install: vulnesis
+    severity: info
+
+  - id: iac-on-change
+    title: Scan infrastructure code when it changes
+    description: >-
+      Staged Terraform, container, Helm, CDK or Kubernetes files are checked
+      for misconfigurations before the commit lands.
+    event: pre-commit
+    files: iac
+    when:
+      iac: []
+    satisfied_by: [vulnesis, vulnetix, checkov, trivy, tfsec, kics, hadolint, tflint]
+    choose:
+      - tool: vulnesis
+        run: vulnesis iac --path . --fail-on high --quiet
+        exclusive: true
+      - tool: checkov
+        run: checkov -d . --quiet --compact
+        fallback: true
+      - tool: trivy
+        run: trivy config --exit-code 1 --severity HIGH,CRITICAL .
+        fallback: true
+    install: vulnesis
+    webhook:
+      event: pull_request
+      workflow: actions-workflow-hardening
+    severity: low
+
+  - id: secrets-pre-commit
+    title: Stop secrets before they are committed
+    description: >-
+      Staged changes are scanned for credentials so a leaked key never
+      reaches history.
+    event: pre-commit
+    files: any
+    satisfied_by: [vulnesis, vulnetix, gitleaks, trufflehog, detect-secrets, ggshield, detect-private-key]
+    choose:
+      - tool: vulnesis
+        run: vulnesis secrets --path . --fail-on high --quiet
+        exclusive: true
+      - tool: gitleaks
+        run: gitleaks protect --staged --redact
+        fallback: true
+    install: vulnesis
+    webhook:
+      event: push
+      workflow: secret-leak-response
+    severity: low
+
+  - id: sast-pre-push
+    title: Run static analysis before pushing
+    description: >-
+      The code is checked for security flaws in the languages the
+      repository uses before it leaves the machine.
+    event: pre-push
+    files: any
+    when:
+      languages: [go, python, javascript, typescript, java, kotlin, ruby, php, csharp, c, cpp, rust, scala, swift]
+    satisfied_by: [vulnesis, vulnetix, semgrep, codeql, gosec, bandit]
+    choose:
+      - tool: vulnesis
+        run: vulnesis sast --path . --fail-on high --quiet
+        exclusive: true
+      - tool: semgrep
+        run: semgrep scan --config auto --error --quiet
+        fallback: true
+    install: vulnesis
+    webhook:
+      event: pull_request
+      workflow: code-scanning-triage
+    severity: info
+
+  - id: tests-pre-push
+    title: Run the test suite before pushing
+    description: >-
+      The repository's detected test suite runs before a push, so a broken
+      branch is caught here rather than in CI.
+    event: pre-push
+    files: any
+    when:
+      test_suites: true
+    choose:
+      - run: "{tests}"
+    webhook:
+      event: pull_request
+      workflow: ci-failure-fixer
+    severity: info
