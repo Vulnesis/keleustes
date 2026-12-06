@@ -160,3 +160,22 @@ pub async fn notify_on(core: &Core) -> bool {
         Some("off" | "false" | "0")
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kls_core::audit::config;
+
+    /// The unset park TTL reads as unset rather than recursing forever
+    /// (it overflowed the stack when the window loaded the settings).
+    #[test]
+    fn an_unset_park_ttl_decodes() {
+        register();
+        let f = config::field(keys::PARK_TTL_HOURS).expect("registered");
+        assert_eq!(config::decode(f, ""), serde_json::Value::Null);
+        assert_eq!(config::decode(f, "12"), serde_json::json!(12.0));
+        for f in config::fields() {
+            let _ = config::decode(f, "not a value");
+        }
+    }
+}
