@@ -364,6 +364,16 @@ pub fn meter(ui: &mut Ui, frac: f32, color: Color32) {
     ui.painter().rect_filled(fill, 0.0, color);
 }
 
+/// A meter followed by a short label on one row. The label is placed
+/// first so the meter takes only the width left, never pushing the row (and
+/// the panel around it) past the right edge.
+pub fn meter_with(ui: &mut Ui, frac: f32, color: Color32, label: impl Into<egui::WidgetText>) {
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        ui.label(label);
+        meter(ui, frac, color);
+    });
+}
+
 // ---- chips, tabs and form labels ---------------------------------------------
 
 /// A clickable filter chip: filled gold when `on`, outlined in `color`
