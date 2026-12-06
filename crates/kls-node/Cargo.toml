@@ -8,6 +8,7 @@ license.workspace = true
 kls-proto.workspace = true
 kls-store.workspace = true
 kls-core.workspace = true
+kls-readiness.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util"] }

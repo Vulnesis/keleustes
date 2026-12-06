@@ -17,6 +17,8 @@ mod forge_cmd;
 mod host_cmd;
 mod llm_cmd;
 mod menu_entry;
+mod readiness_cmd;
+mod satellite;
 mod tray;
 mod vault_cmd;
 
@@ -32,6 +34,10 @@ struct Cli {
     /// Serve nodes without opening a window.
     #[arg(long)]
     headless: bool,
+    /// With --headless: report this machine's readiness to the main Keleustes
+    /// joined with `keleustes join`, instead of keeping it in this database.
+    #[arg(long, requires = "headless")]
+    satellite: bool,
     /// Print the contract: one JSON envelope as the last stdout line
     /// (see `keleustes contract`).
     #[arg(long, global = true)]
@@ -48,6 +54,15 @@ enum Cmd {
     Token {
         #[command(subcommand)]
         cmd: TokenCmd,
+    },
+    /// Join this Keleustes to a main one as a satellite (a token from
+    /// `keleustes token new --satellite` on main; read from standard input
+    /// when not given). Then run `keleustes --headless --satellite`.
+    Join {
+        token: Option<String>,
+        /// Move an existing enrollment to another main Keleustes.
+        #[arg(long)]
+        replace: bool,
     },
     /// Joined nodes.
     Nodes {
@@ -79,6 +94,13 @@ enum Cmd {
     Host {
         #[command(subcommand)]
         cmd: host_cmd::HostCmd,
+    },
+    /// Readiness: what this machine (and every reporting machine) needs
+    /// before the factory can work there: forge sign-in, CI tools, author
+    /// identity, commit signing, SLSA. Scan, list, check, fix.
+    Readiness {
+        #[command(subcommand)]
+        cmd: readiness_cmd::ReadinessCmd,
     },
     /// Local model brokers and providers (kls-broker).
     Llm {
@@ -159,6 +181,9 @@ enum TokenCmd {
         /// A token for a local model broker (kls-broker join) instead of a belai host.
         #[arg(long)]
         broker: bool,
+        /// A token for a satellite Keleustes on another machine (keleustes join).
+        #[arg(long, conflicts_with = "broker")]
+        satellite: bool,
     },
 }
 
@@ -291,6 +316,7 @@ fn kind_of(cmd: &Cmd) -> (String, bool) {
     };
     match cmd {
         Cmd::Token { .. } => ("token.new".into(), true),
+        Cmd::Join { .. } => ("join".into(), true),
         Cmd::Nodes {
             cmd: NodesCmd::List,
         } => ("nodes.list".into(), false),
@@ -306,6 +332,7 @@ fn kind_of(cmd: &Cmd) -> (String, bool) {
         Cmd::Github { .. } => ("github.login".into(), true),
         Cmd::Forge { .. } => (sub("forge"), false),
         Cmd::Host { .. } => (sub("host"), false),
+        Cmd::Readiness { cmd } => (sub("readiness"), cmd.mutating()),
         Cmd::Llm { .. } => (sub("llm"), false),
         Cmd::Vault { .. } => (sub("vault"), false),
         Cmd::Contract { .. } => ("contract".into(), false),
@@ -318,12 +345,15 @@ fn kind_of(cmd: &Cmd) -> (String, bool) {
 async fn run_verb(cmd: &Cmd, core: &Core, hub: &kls_node::Hub, ctx: &ax::Ctx) -> Result<ax::Done> {
     use serde_json::json;
     match cmd {
+        Cmd::Readiness { cmd } => readiness_cmd::run(core, cmd, ctx).await,
+        Cmd::Join { token, replace } => satellite::join(core, token.clone(), *replace, ctx).await,
         Cmd::Token {
             cmd:
                 TokenCmd::New {
                     label,
                     ttl_minutes,
                     broker,
+                    satellite,
                 },
         } => {
             let ttl_minutes = match ttl_minutes {
@@ -335,7 +365,13 @@ async fn run_verb(cmd: &Cmd, core: &Core, hub: &kls_node::Hub, ctx: &ax::Ctx) ->
                     .and_then(|v| v.trim().parse().ok())
                     .unwrap_or(15),
             };
-            let kind = if *broker { "broker" } else { "node" };
+            let kind = if *broker {
+                "broker"
+            } else if *satellite {
+                "keleustes"
+            } else {
+                "node"
+            };
             let t = hub
                 .mint_token_kind(label, ttl_minutes * 60_000, "owner", kind)
                 .await?;
@@ -345,6 +381,11 @@ async fn run_verb(cmd: &Cmd, core: &Core, hub: &kls_node::Hub, ctx: &ax::Ctx) ->
                     "Single use, expires in {ttl_minutes} min. On the GPU host run: kls-broker join (paste the token on stdin), then kls-broker run"
                 );
                 "kls-broker join".to_string()
+            } else if *satellite {
+                eprintln!(
+                    "Single use, expires in {ttl_minutes} min. On the other machine run: keleustes join (paste the token on stdin), then keleustes --headless --satellite"
+                );
+                "keleustes join".to_string()
             } else {
                 eprintln!(
                     "Single use, expires in {ttl_minutes} min. On the host run: /connect <token> in belai, or belai connect <token>"
@@ -607,6 +648,24 @@ fn main() -> Result<()> {
     }
     // GitHub plane: route detection and the ETag poller (M4).
     rt.block_on(async { kls_forge::start(&core) });
+    // Readiness: scan this machine at start and on an interval, take
+    // rescan requests, and raise actions for what it lacks (kls-readiness).
+    // Headless too: a server or a headless Keleustes on a shared database
+    // reports its own machine.
+    // A satellite reports to main instead (its database is not the record).
+    {
+        let _g = rt.enter();
+        let opts = kls_readiness::StartOpts {
+            headless: cli.headless,
+            version: env!("CARGO_PKG_VERSION").into(),
+        };
+        if cli.satellite {
+            kls_readiness::init(opts);
+            satellite::start(&data)?;
+        } else {
+            kls_readiness::start(&core, opts);
+        }
+    }
 
     // Serve the node port in the background for the life of the process.
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();

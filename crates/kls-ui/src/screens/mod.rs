@@ -21,6 +21,7 @@ pub mod memory;
 pub mod models;
 pub mod native_sessions;
 pub(crate) mod project_overrides;
+pub mod readiness;
 pub mod repos;
 pub mod runs;
 pub mod sessions;

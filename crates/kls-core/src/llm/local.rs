@@ -24,10 +24,7 @@ pub fn find() -> Option<PathBuf> {
     if let Some(p) = beside.filter(|p| p.is_file()) {
         return Some(p);
     }
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|d| d.join(BIN))
-        .find(|p| p.is_file())
+    kls_scan::which(BIN)
 }
 
 /// Joins the broker at `exe` with `token` and starts it as a service.

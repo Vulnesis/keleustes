@@ -223,6 +223,29 @@ impl Node {
         self.config.get(key).and_then(Value::as_str).unwrap_or("")
     }
 
+    /// The tools a step needs on the host that runs it (`needs`: an array,
+    /// or a comma-separated string): catalogue tool ids ("semgrep") or a
+    /// signed-in forge CLI ("gh@github.com"). Routing sends the step to a
+    /// node whose machine has them ready (kls-readiness).
+    pub fn needs(&self) -> Vec<String> {
+        let raw: Vec<String> = match self.config.get("needs") {
+            Some(Value::Array(a)) => a
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
+            Some(Value::String(s)) => s.split(',').map(str::to_string).collect(),
+            _ => Vec::new(),
+        };
+        let mut out: Vec<String> = raw
+            .into_iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        out.dedup();
+        out
+    }
+
     pub fn int(&self, key: &str) -> Option<i64> {
         self.config.get(key).and_then(Value::as_i64)
     }

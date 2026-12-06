@@ -28,6 +28,8 @@ pub struct Screen {
     cards: Loader<Vec<Card>>,
     control: Loader<FactoryControl>,
     needs: Loader<Arc<Vec<Checkpoint>>>,
+    /// Open readiness actions and the machines they are on.
+    readiness: Loader<(usize, usize)>,
     counts: Loader<Counts>,
     live: Loader<Vec<kls_store::sessions::Session>>,
     confirm: Option<(Switch, String)>,
@@ -105,6 +107,20 @@ impl Screen {
             cards: Loader::new(model, &["card."], |core| async move { core.cards().await }),
             control: Loader::new(model, &["factory."], |core| async move {
                 core.factory_control().await
+            }),
+            readiness: Loader::new(model, &["readiness."], |core| async move {
+                let open = core
+                    .store()
+                    .readiness_actions(&kls_store::readiness::ReadinessActionQuery {
+                        states: vec!["open".into()],
+                        limit: 100_000,
+                        ..Default::default()
+                    })
+                    .await?;
+                let mut hosts: Vec<&str> = open.iter().map(|a| a.machine_key.as_str()).collect();
+                hosts.sort();
+                hosts.dedup();
+                Ok((open.len(), hosts.len()))
             }),
             needs: Loader::new(model, &needs::RELOAD_ON, |core| async move {
                 Ok(Arc::new(core.needs_you().await?))
@@ -248,6 +264,7 @@ impl Screen {
             _ => Arc::new(Vec::new()),
         };
         let counts = self.counts.get().and_then(Result::ok);
+        let readiness = self.readiness.get().and_then(Result::ok);
         let live = match self.live.get() {
             Some(Ok(v)) => v,
             _ => Vec::new(),
@@ -423,6 +440,20 @@ impl Screen {
                 "pending".into(),
                 None,
                 crate::Screen::Checkpoints,
+            ),
+            (
+                icons::LIST_CHECKS,
+                "Readiness",
+                num(readiness.map(|r| r.0)),
+                match readiness {
+                    Some((0, _)) => "every machine ready".into(),
+                    Some((_, h)) => {
+                        format!("to do on {h} machine{}", if h == 1 { "" } else { "s" })
+                    }
+                    None => String::new(),
+                },
+                Some(p.amber),
+                crate::Screen::Readiness,
             ),
             (
                 crate::screens::board::status_icon("review"),

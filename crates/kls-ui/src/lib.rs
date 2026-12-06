@@ -36,12 +36,13 @@ pub enum Screen {
     Delivery,
     Library,
     Models,
+    Readiness,
     Fleet,
     Settings,
 }
 
 impl Screen {
-    pub const ALL: [Screen; 21] = [
+    pub const ALL: [Screen; 22] = [
         Screen::Cockpit,
         Screen::Events,
         Screen::Board,
@@ -61,6 +62,7 @@ impl Screen {
         Screen::Delivery,
         Screen::Library,
         Screen::Models,
+        Screen::Readiness,
         Screen::Fleet,
         Screen::Settings,
     ];
@@ -100,6 +102,7 @@ impl Screen {
             &[
                 Screen::Library,
                 Screen::Models,
+                Screen::Readiness,
                 Screen::Fleet,
                 Screen::Settings,
             ],
@@ -127,6 +130,7 @@ impl Screen {
             Screen::Memory => icons::BRAIN,
             Screen::Library => icons::BOOKS,
             Screen::Models => icons::CPU,
+            Screen::Readiness => icons::LIST_CHECKS,
             Screen::Fleet => icons::HARD_DRIVES,
             Screen::Settings => icons::GEAR_SIX,
         }
@@ -153,6 +157,7 @@ impl Screen {
             Screen::Delivery => "Delivery",
             Screen::Library => "Library",
             Screen::Models => "Local models",
+            Screen::Readiness => "Readiness",
             Screen::Fleet => "Fleet",
             Screen::Settings => "Settings",
         }
@@ -181,6 +186,7 @@ impl Screen {
             Screen::Delivery => delivery::READY,
             Screen::Library => library::READY,
             Screen::Models => models::READY,
+            Screen::Readiness => readiness::READY,
             Screen::Settings => settings::READY,
         }
     }
@@ -235,6 +241,7 @@ struct Screens {
     delivery: screens::delivery::Screen,
     library: screens::library::Screen,
     models: screens::models::Screen,
+    readiness: screens::readiness::Screen,
     settings: screens::settings::Screen,
 }
 
@@ -313,6 +320,10 @@ macro_rules! each_screen {
                 let $s = &mut $self.models;
                 $body
             }
+            Screen::Readiness => {
+                let $s = &mut $self.readiness;
+                $body
+            }
             Screen::Settings => {
                 let $s = &mut $self.settings;
                 $body
@@ -344,6 +355,7 @@ impl Screens {
             delivery: delivery::Screen::new(m),
             library: library::Screen::new(m),
             models: models::Screen::new(m),
+            readiness: readiness::Screen::new(m),
             settings: settings::Screen::new(m),
         }
     }

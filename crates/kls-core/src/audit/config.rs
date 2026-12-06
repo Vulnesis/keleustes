@@ -104,11 +104,11 @@ const fn f(key: &'static str, label: &'static str, kind: Kind, default: &'static
 }
 
 impl Field {
-    const fn opts(mut self, o: &'static [(&'static str, &'static str)]) -> Self {
+    pub const fn opts(mut self, o: &'static [(&'static str, &'static str)]) -> Self {
         self.options = o;
         self
     }
-    const fn range(mut self, min: f64, max: f64) -> Self {
+    pub const fn range(mut self, min: f64, max: f64) -> Self {
         self.min = min;
         self.max = max;
         self

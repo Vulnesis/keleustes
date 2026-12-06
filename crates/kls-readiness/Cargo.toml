@@ -1,0 +1,25 @@
+[package]
+name = "kls-readiness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Keleustes readiness: turns machine reports into user actions (forge sign-in, CI tools, identity, signing, SLSA)"
+
+[dependencies]
+kls-core.workspace = true
+kls-store.workspace = true
+kls-forge.workspace = true
+kls-scan.workspace = true
+kls-proto.workspace = true
+anyhow.workspace = true
+tokio = { workspace = true, features = ["process", "io-util"] }
+futures.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+sha2.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

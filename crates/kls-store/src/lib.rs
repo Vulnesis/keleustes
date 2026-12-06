@@ -518,7 +518,8 @@ impl Store {
             .await
     }
 
-    /// A join token whose node gets `kind` ("node" or "broker").
+    /// A join token whose node gets `kind`: "node" (belai), "broker", or
+    /// "keleustes" (a satellite Keleustes).
     pub async fn insert_join_token_kind(
         &self,
         id: &str,
@@ -527,7 +528,7 @@ impl Store {
         expires_at: i64,
         kind: &str,
     ) -> Result<()> {
-        if !matches!(kind, "node" | "broker") {
+        if !matches!(kind, "node" | "broker" | "keleustes") {
             bail!("unknown node kind {kind:?}");
         }
         sqlx::query(self.sql(
@@ -622,7 +623,7 @@ impl Store {
         token_id: &str,
         kind: &str,
     ) -> Result<()> {
-        if !matches!(kind, "node" | "broker") {
+        if !matches!(kind, "node" | "broker" | "keleustes") {
             bail!("unknown node kind {kind:?}");
         }
         sqlx::query(self.sql(
@@ -880,6 +881,7 @@ pub mod host;
 pub mod libsearch;
 pub mod llm;
 pub mod native;
+pub mod readiness;
 pub mod sessions;
 pub mod vault;
 

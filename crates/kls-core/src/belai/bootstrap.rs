@@ -1310,18 +1310,7 @@ fn run_blocking(argv: &[String], timeout: Duration, log: &Path) -> Result<Ran> {
 }
 
 fn executable(p: &Path) -> bool {
-    let Ok(m) = std::fs::metadata(p) else {
-        return false;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        m.is_file() && m.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        m.is_file()
-    }
+    kls_scan::which::executable(p)
 }
 
 fn dir_writable(d: &Path) -> bool {
@@ -1364,21 +1353,7 @@ impl Sys for RealSys {
     }
 
     fn which(&self, bin: &str) -> Option<PathBuf> {
-        let path = std::env::var_os("PATH")?;
-        let exts: Vec<String> = if cfg!(windows) {
-            std::env::var("PATHEXT")
-                .unwrap_or_else(|_| ".EXE;.CMD;.BAT".into())
-                .split(';')
-                .filter(|e| !e.is_empty())
-                .map(str::to_ascii_lowercase)
-                .collect()
-        } else {
-            vec![String::new()]
-        };
-        std::env::split_paths(&path)
-            .filter(|d| d.is_absolute())
-            .flat_map(|d| exts.iter().map(move |e| d.join(format!("{bin}{e}"))))
-            .find(|p| executable(p))
+        kls_scan::which(bin)
     }
 
     fn is_file(&self, p: &Path) -> bool {

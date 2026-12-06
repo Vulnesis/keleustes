@@ -256,6 +256,18 @@ pub fn check_rejoin(dir: &Path, p: &Payload, replace: bool) -> Result<()> {
 }
 
 pub async fn join(dir: &Path, token: &str, caps: pb::BrokerCaps, replace: bool) -> Result<Node> {
+    join_kind(dir, token, "broker", advert(caps), replace).await
+}
+
+/// Joins as a node of `kind` (the token must be minted for it): "broker", or
+/// "keleustes" for a satellite Keleustes. Writes the identity under `dir`.
+pub async fn join_kind(
+    dir: &Path,
+    token: &str,
+    kind: &str,
+    host: pb::HostAdvert,
+    replace: bool,
+) -> Result<Node> {
     let p = Payload::decode(token)?;
     check_rejoin(dir, &p, replace)?;
     if p.e > 0 && p.e < crate::nonce::now_ms() {
@@ -283,8 +295,8 @@ pub async fn join(dir: &Path, token: &str, caps: pb::BrokerCaps, replace: bool) 
             token_id: p.t.clone(),
             secret: secret.clone(),
             csr_der: csr.der().to_vec(),
-            host: Some(advert(caps.clone())),
-            kind: "broker".into(),
+            host: Some(host.clone()),
+            kind: kind.into(),
         };
         match client.join(req).await {
             Ok(r) => {
@@ -328,7 +340,9 @@ impl Joined {
     pub fn load(dir: &Path) -> Result<Self> {
         let f = Files::new(dir);
         if !f.joined() {
-            bail!("not joined: run `kls-broker join` with a broker token from Keleustes");
+            bail!(
+                "not joined: run `kls-broker join` (or `keleustes join` for a satellite) with a token from Keleustes"
+            );
         }
         let node: Node = serde_json::from_slice(&std::fs::read(&f.node)?)?;
         let identity = Identity::from_pem(std::fs::read(&f.cert)?, std::fs::read(&f.key)?);
