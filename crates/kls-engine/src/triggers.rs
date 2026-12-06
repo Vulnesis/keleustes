@@ -438,6 +438,23 @@ pub fn own_branch(prefix: &str, head: &str) -> bool {
     !p.is_empty() && !head.is_empty() && head.starts_with(p)
 }
 
+/// The webhook names a person's words arrive as: what a follow-up answers.
+pub const FOLLOW_UP_EVENTS: [&str; 2] = ["issue_comment.created", "pull_request_review.submitted"];
+
+/// Whether a comment or review on one of the factory's own branches may
+/// still start this trigger (`onFactoryBranches`): a person answering the
+/// factory's pull request is not the factory retriggering itself. What the
+/// factory wrote never passes.
+pub fn follow_up_on_own_branch(config: &Value, names: &[String], f: &Facts) -> bool {
+    config
+        .get("onFactoryBranches")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        && names.iter().any(|n| FOLLOW_UP_EVENTS.contains(&n.as_str()))
+        && !f.from_factory
+        && !f.factory_marker
+}
+
 /// Whether the factory itself authored the event (P0 #7): the forge said
 /// so (`fromFactory`), the body carries the factory's marker, or the author
 /// is one of its identities (`identities`, plus [`FACTORY_LOGINS`]).
@@ -665,6 +682,23 @@ mod tests {
             "origin",
             "unknown origin fails closed"
         );
+    }
+
+    #[test]
+    fn a_persons_comment_may_follow_up_on_a_factory_branch() {
+        let on = json!({ "onFactoryBranches": true });
+        let comment = vec!["issue_comment.created".to_string()];
+        let push = vec!["push".to_string()];
+        let mut f = facts();
+        f.head = "belai/K-7f21ab/a1".into();
+        assert!(follow_up_on_own_branch(&on, &comment, &f));
+        assert!(!follow_up_on_own_branch(&json!({}), &comment, &f));
+        assert!(!follow_up_on_own_branch(&on, &push, &f));
+        f.from_factory = true;
+        assert!(!follow_up_on_own_branch(&on, &comment, &f));
+        f.from_factory = false;
+        f.factory_marker = true;
+        assert!(!follow_up_on_own_branch(&on, &comment, &f));
     }
 
     #[test]

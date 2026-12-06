@@ -1799,3 +1799,111 @@ async fn issue_candidates_lists_the_runs_pull_requests_once() {
     let states: Vec<&str> = rows.iter().map(|r| r.state.as_str()).collect();
     assert_eq!(states, vec!["merged", "closed"]);
 }
+
+#[tokio::test]
+async fn follow_up_finds_the_card_a_comment_is_about() {
+    let t = setup().await;
+    let f = forge_of(&t);
+    let card = t
+        .core
+        .create_card(
+            CardDraft {
+                title: "Upgrade".into(),
+                repo: "acme/api".into(),
+                ..Default::default()
+            },
+            "t",
+        )
+        .await
+        .unwrap();
+    let s = t.core.store();
+    for (n, head) in [
+        (21, format!("belai/{}/a1", card.key)),
+        (22, "person/branch".to_string()),
+    ] {
+        s.gh_upsert_pull(&kls_store::github::GhPull {
+            repo: "acme/api".into(),
+            number: n,
+            state: "open".into(),
+            head_ref: head,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    }
+    s.put_issue_candidate(&kls_store::candidates::IssueCandidate {
+        repo: "acme/api".into(),
+        issue: 7,
+        pull: 21,
+        state: "open".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let node = json!({"id":"b","type":"github","title":"Find","config":{"action":"follow_up"}});
+    let ask = |number: i64, is_pull: bool, assoc: &str, body: &str| {
+        json!({ "id": 1, "kind": "github.issue.comment", "subject": format!("acme/api#{number}"),
+                "data": { "repo": "acme/api", "number": number, "isPull": is_pull, "body": body,
+                          "author": "ana", "authorAssociation": assoc,
+                          "url": format!("https://github.com/acme/api/issues/{number}#c1") } })
+    };
+    let mut ctx = ctx_after(&t, node, &[]).await;
+
+    // On the issue: its only open candidate, and that pull's card.
+    ctx.context["event"] = ask(7, false, "MEMBER", "keep the old API");
+    let v = f.action(&ctx, "follow_up").await.unwrap();
+    assert_eq!(
+        (
+            v["matched"].as_bool(),
+            v["pull"].as_i64(),
+            v["cardId"].as_str(),
+            v["trusted"].as_bool()
+        ),
+        (Some(true), Some(21), Some(card.id.as_str()), Some(true)),
+        "{v}"
+    );
+    assert_eq!(v["branch"], json!(format!("belai/{}/a1", card.key)));
+
+    // On the pull request itself, from an outsider: matched, not trusted.
+    ctx.context["event"] = ask(21, true, "NONE", "rename it");
+    let v = f.action(&ctx, "follow_up").await.unwrap();
+    assert_eq!(
+        (v["matched"].as_bool(), v["trusted"].as_bool()),
+        (Some(true), Some(false))
+    );
+
+    // A person's own pull request has no card.
+    ctx.context["event"] = ask(22, true, "OWNER", "fix this too");
+    let v = f.action(&ctx, "follow_up").await.unwrap();
+    assert_eq!(
+        (v["matched"].as_bool(), v["reason"].as_str()),
+        (Some(false), Some("foreign_branch"))
+    );
+
+    // An issue with nothing to continue.
+    ctx.context["event"] = ask(8, false, "OWNER", "any news?");
+    let v = f.action(&ctx, "follow_up").await.unwrap();
+    assert_eq!(v["reason"], "no_related_work");
+    assert!(t.gh.calls().is_empty(), "follow_up writes nothing");
+}
+
+#[tokio::test]
+async fn create_issue_uses_the_issue_that_started_the_run() {
+    let t = setup().await;
+    let f = forge_of(&t);
+    let node = json!({"id":"b","type":"github","title":"Issue","config":{"action":"create_issue"}});
+    let mut ctx = ctx_after(&t, node.clone(), &[]).await;
+    ctx.context["event"] = json!({ "kind": "github.issue.updated", "data": {
+        "repo": "acme/api", "number": 12, "url": "https://github.com/acme/api/issues/12" } });
+    let v = f.action(&ctx, "create_issue").await.unwrap();
+    assert_eq!(
+        (
+            v["number"].as_i64(),
+            v["adopted"].as_bool(),
+            v["created"].as_bool()
+        ),
+        (Some(12), Some(true), Some(false))
+    );
+    assert_eq!(v["url"], "https://github.com/acme/api/issues/12");
+    assert!(posted(&t.gh, "POST", "/repos/acme/api/issues").is_empty());
+}

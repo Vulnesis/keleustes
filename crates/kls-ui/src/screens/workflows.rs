@@ -3056,6 +3056,12 @@ fn node_ui(ui: &mut egui::Ui, ed: &mut Editor, id: &str) {
                 "webhook" => {
                     text(ui, cfg, "event", "GitHub event");
                     conditions_ui(ui, cfg, &salt);
+                    flag(
+                        ui,
+                        cfg,
+                        "onFactoryBranches",
+                        "Comments on the factory's own pull requests start it too",
+                    );
                     safeguards_ui(ui, cfg);
                     needs_github(ui);
                 }
@@ -3135,6 +3141,18 @@ fn node_ui(ui: &mut egui::Ui, ed: &mut Editor, id: &str) {
             combo(ui, cfg, "await", "Wait for", &g::AWAIT, &salt);
             int(ui, cfg, "maxAttempts", "Attempts", 1, 10);
             int(ui, cfg, "timeoutMinutes", "Time limit (min)", 1, 10_080);
+            text(
+                ui,
+                cfg,
+                "continue",
+                "Continue the work of follow-up step (id)",
+            );
+            flag(
+                ui,
+                cfg,
+                "ownCard",
+                "Own card and branch, even in a run tied to a card",
+            );
             let kind = cfg
                 .get("dispatch")
                 .and_then(Value::as_str)
@@ -3306,6 +3324,20 @@ fn node_ui(ui: &mut egui::Ui, ed: &mut Editor, id: &str) {
                     text(ui, cfg, "title", "Title (default: from the findings)");
                     multiline(ui, cfg, "body", "Body", g::MAX_MESSAGE);
                     text(ui, cfg, "label", "Labels (comma separated)");
+                    let mut new = cfg.get("adopt").and_then(Value::as_bool) == Some(false);
+                    if ui
+                        .checkbox(
+                            &mut new,
+                            "Open a new issue even when an issue started the run",
+                        )
+                        .changed()
+                    {
+                        if new {
+                            cfg.insert("adopt".into(), json!(false));
+                        } else {
+                            cfg.remove("adopt");
+                        }
+                    }
                 }
                 "issue_candidates" => {
                     text(ui, cfg, "issue", "Issue step (id)");

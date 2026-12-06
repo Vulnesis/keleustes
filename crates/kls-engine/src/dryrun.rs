@@ -76,6 +76,8 @@ pub fn node_calls(n: &Node) -> Range {
             "conflict_cards" => r(0, 0),
             // Kept on the step; no forge call.
             "vex" => r(0, 0),
+            // Reads the mirror and the board only.
+            "follow_up" => r(0, 0),
             _ => r(1, 2),
         },
         "gate" if n.str("check") == "forge" => r(1, 3),

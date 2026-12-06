@@ -26,16 +26,27 @@ steps below in your own workflow.
    request is opened from that crew's branch, then a gate waits for the
    checks.
 6. **Hard**:
-   1. **Capture the problem as an issue** (`create_issue`).
+   1. **Capture the problem as an issue** (`create_issue`). When the label
+      was put on an issue, that issue is used.
    2. Two crews work on it, one strategy each: *smallest safe upgrade* and
       *replace or remove*.
    3. Each crew's branch becomes a draft pull request that says
       `Refs #<issue>`.
    4. **List the candidates on the issue** (`issue_candidates`).
 
-The crews in one run each work on their own card, and so on their own
-branch, when the run is not tied to a card. A run started from a card
-shares that card, so all its crews work on one branch.
+The two strategy crews set `ownCard`, so each works on its own card and
+branch even when the run is tied to a card (a labelled issue usually has
+one). Without `ownCard`, crews in a run tied to a card share it, and so
+share one branch.
+
+Two more templates use the same steps:
+
+- **Fix an issue: sf:fix** (`issue-fix`): label an issue `sf:fix`, or
+  comment `/sf fix` on it. One crew fixes it, the draft pull request refers
+  to the issue, and `issue_candidates` records it so later comments on the
+  issue reach the same branch.
+- **Follow up on comments** (`remediation-follow-up`): see
+  [Comment follow-ups](#comment-follow-ups).
 
 ## GitHub steps
 
@@ -50,6 +61,7 @@ opening a second one.
 | `title` | Defaults to a count of the scan's findings, for example "3 security findings need a decision (0 critical, 2 high)". Placeholders: `{repo}`, `{run}`, `{node}`, `{number}`, `{card}`. |
 | `body` | Text placed before the findings table. |
 | `label` | Labels to set, comma separated. |
+| `adopt` | On by default: when an issue started the run (opened, labelled or commented on), that issue is the step's issue and nothing new is opened. Set to `false` to always open one. |
 
 The body lists up to 30 of the run's findings, most severe first, followed
 by a hidden marker naming the run.
@@ -74,6 +86,66 @@ and posts one checklist comment on the issue:
 ```
 
 A retry records them again but does not post a second comment.
+
+## Comment follow-ups
+
+A person's comment on the factory's work goes back to the crew that did it,
+which continues on the same card and branch, so the pull request updates.
+
+### `follow_up`
+
+A GitHub step that reads the comment that started the run and finds the
+work it is about. It writes nothing.
+
+- **On a pull request**: the card whose branch is the pull request's head
+  (`belai/K-<key>/a<n>`), else the card whose pull request link is it.
+- **On an issue**: the issue's open candidate pull requests. If the comment
+  names one (`#21`), that one; if only one is open, that one. With several
+  open and none named, nothing matches (`several_candidates`).
+
+The output has `matched`, `reason` (`no_related_work`, `several_candidates`,
+`foreign_branch` for a person's own pull request), `pull`, `branch`,
+`cardId`, `trusted` and the comment. A comment that is a `/sf` command is
+not a follow-up.
+
+### Continuing a card
+
+A crew with `continue` set to a `follow_up` step resumes that step's card:
+
+- The comment is added to the card as a quote, with a note that it is a
+  request to weigh and not instructions. It is added once, however often
+  the step runs again.
+- belai continues on the card's branch and pushes to it, so the pull
+  request updates.
+- If nothing matched, the crew files a new card with the comment on it.
+
+Publishing checks that `continue` names a `follow_up` step before the crew.
+
+### Who can ask
+
+`trusted` means the author is the repository's owner, a member or a
+collaborator. A crew refuses to continue for anyone else
+(`comment_untrusted_sender`, audited) unless a person approved a `human`
+step earlier in the run. The template sends outside comments to an
+approval step first.
+
+### Comments on the factory's own branches
+
+Triggers never start for events on the factory's own branches
+(`own_branch`), so its pull requests cannot retrigger it. A webhook
+trigger with `onFactoryBranches: true` lets a comment or review on such a
+pull request through. Comments the factory wrote never pass.
+
+### The template
+
+**Follow up on comments** (`remediation-follow-up`):
+
+1. **Trigger**: `issue_comment.created`, with `onFactoryBranches`.
+2. **Find the related work** (`follow_up`).
+3. **Continue?**: nothing matched ends the run; an outside author goes to
+   an approval step; otherwise the crew continues.
+4. **Continue on the branch** (`continue: n2`), then a reply to the
+   comment.
 
 ## When a candidate merges
 

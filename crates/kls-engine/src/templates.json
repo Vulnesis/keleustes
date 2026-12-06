@@ -4302,7 +4302,7 @@
     "id": "remediation-candidates",
     "category": "Security",
     "name": "Remediate: fix now or offer candidates",
-    "description": "Label an issue or pull request sf:remediate. The repository is scanned and the run records VEX. Easy findings are fixed in one session and proposed as a draft pull request that carries the VEX document. Hard ones (any critical, or more than three high) become an issue; two crews each try a different strategy, open a draft pull request that refers to it, and the issue lists both so a person merges one. Keleustes closes the others when one merges.",
+    "description": "Label an issue or pull request sf:remediate. The repository is scanned and the run records VEX. Easy findings are fixed in one session and proposed as a draft pull request that carries the VEX document. Hard ones (any critical, or more than three high) become an issue, or use the issue that was labelled; two crews each try a different strategy on their own branch, open a draft pull request that refers to it, and the issue lists both so a person merges one. Keleustes closes the others when one merges.",
     "flow": [
       "label sf:remediate",
       "scan",
@@ -4469,7 +4469,8 @@
             "mode": "goal",
             "await": "session",
             "maxAttempts": 1,
-            "brief": "Fix the findings by upgrading each affected dependency to the nearest version that is not vulnerable, keeping every other version as it is. Run the tests and push the branch."
+            "brief": "Fix the findings by upgrading each affected dependency to the nearest version that is not vulnerable, keeping every other version as it is. Run the tests and push the branch.",
+            "ownCard": true
           },
           "position": {
             "x": 1140,
@@ -4486,7 +4487,8 @@
             "mode": "goal",
             "await": "session",
             "maxAttempts": 1,
-            "brief": "Fix the findings by replacing or removing the affected dependencies (a maintained alternative, or code that no longer needs them), not by upgrading them. Run the tests and push the branch."
+            "brief": "Fix the findings by replacing or removing the affected dependencies (a maintained alternative, or code that no longer needs them), not by upgrading them. Run the tests and push the branch.",
+            "ownCard": true
           },
           "position": {
             "x": 1140,
@@ -4595,6 +4597,323 @@
         {
           "from": "n12",
           "to": "n13"
+        }
+      ]
+    }
+  },
+  {
+    "id": "remediation-follow-up",
+    "category": "Delivery",
+    "name": "Follow up on comments",
+    "description": "A comment on a pull request the factory opened, or on an issue with candidate pull requests, goes back to the crew that did the work. The crew continues on the same card and branch, so the pull request updates. The comment is quoted to the crew as data. A comment from someone outside the repository's owners, members and collaborators waits for a person to approve it. Comments about other work start nothing.",
+    "flow": [
+      "comment",
+      "find the related work",
+      "trusted or approved",
+      "continue on the branch",
+      "reply"
+    ],
+    "trigger": {
+      "kind": "webhook",
+      "label": "comment or review"
+    },
+    "output": "Updated pull request",
+    "badges": [
+      "needs GitHub"
+    ],
+    "requires": {
+      "crews": [
+        "belai:bug"
+      ],
+      "integrations": [
+        "github"
+      ]
+    },
+    "graph": {
+      "nodes": [
+        {
+          "id": "n1",
+          "type": "trigger",
+          "title": "Comment on an issue or pull request",
+          "config": {
+            "kind": "webhook",
+            "event": "issue_comment.created",
+            "onFactoryBranches": true,
+            "overlap": "queue",
+            "maxRunsPerHour": 20
+          },
+          "position": {
+            "x": 40,
+            "y": 200
+          }
+        },
+        {
+          "id": "n2",
+          "type": "github",
+          "title": "Find the related work",
+          "config": {
+            "action": "follow_up"
+          },
+          "position": {
+            "x": 260,
+            "y": 200
+          }
+        },
+        {
+          "id": "n3",
+          "type": "condition",
+          "title": "Continue?",
+          "config": {
+            "rules": [
+              {
+                "path": "steps.n2.matched",
+                "op": "ne",
+                "value": true,
+                "outcome": "none"
+              },
+              {
+                "path": "steps.n2.trusted",
+                "op": "ne",
+                "value": true,
+                "outcome": "untrusted"
+              }
+            ],
+            "default": "continue",
+            "outcomes": [
+              {
+                "value": "continue"
+              },
+              {
+                "value": "untrusted"
+              },
+              {
+                "value": "none",
+                "end": true
+              }
+            ]
+          },
+          "position": {
+            "x": 480,
+            "y": 200
+          }
+        },
+        {
+          "id": "n4",
+          "type": "crew",
+          "title": "Continue on the branch",
+          "config": {
+            "dispatch": "crew",
+            "crew": "belai:bug",
+            "mode": "goal",
+            "await": "session",
+            "maxAttempts": 2,
+            "brief": "A comment on this work asks for more. Read the follow-up quoted on the card, decide what it needs, make the change on the same branch, run the tests and push.",
+            "continue": "n2"
+          },
+          "position": {
+            "x": 700,
+            "y": 120
+          }
+        },
+        {
+          "id": "n5",
+          "type": "human",
+          "title": "Approve an outside comment",
+          "config": {
+            "approvers": [
+              "owner"
+            ],
+            "slaHours": 48,
+            "onTimeout": "park_and_renotify"
+          },
+          "position": {
+            "x": 700,
+            "y": 300
+          }
+        },
+        {
+          "id": "n6",
+          "type": "crew",
+          "title": "Continue on the branch (approved)",
+          "config": {
+            "dispatch": "crew",
+            "crew": "belai:bug",
+            "mode": "goal",
+            "await": "session",
+            "maxAttempts": 2,
+            "brief": "A comment on this work asks for more, and a person approved acting on it. Read the follow-up quoted on the card, make the change on the same branch, run the tests and push.",
+            "continue": "n2"
+          },
+          "position": {
+            "x": 920,
+            "y": 300
+          }
+        },
+        {
+          "id": "n7",
+          "type": "github",
+          "title": "Reply to the comment",
+          "config": {
+            "action": "issue_comment",
+            "body": "Pushed a follow-up to this branch for the comment above."
+          },
+          "position": {
+            "x": 920,
+            "y": 120
+          }
+        }
+      ],
+      "edges": [
+        {
+          "from": "n1",
+          "to": "n2"
+        },
+        {
+          "from": "n2",
+          "to": "n3"
+        },
+        {
+          "from": "n3",
+          "to": "n4",
+          "outcome": "continue"
+        },
+        {
+          "from": "n4",
+          "to": "n7"
+        },
+        {
+          "from": "n3",
+          "to": "n5",
+          "outcome": "untrusted"
+        },
+        {
+          "from": "n5",
+          "to": "n6"
+        }
+      ]
+    }
+  },
+  {
+    "id": "issue-fix",
+    "category": "Delivery",
+    "name": "Fix an issue: sf:fix",
+    "description": "Label an issue sf:fix, or comment /sf fix on it. A crew fixes it on its own branch and opens a draft pull request that refers to the issue. The pull request is recorded as the issue's candidate, so later comments on the issue continue on the same branch (Follow up on comments).",
+    "flow": [
+      "label sf:fix",
+      "the issue",
+      "crew",
+      "draft PR refs the issue",
+      "listed on the issue"
+    ],
+    "trigger": {
+      "kind": "label",
+      "label": "label sf:fix"
+    },
+    "output": "Draft PR that refers to the issue",
+    "badges": [
+      "needs GitHub"
+    ],
+    "requires": {
+      "crews": [
+        "belai:bug"
+      ],
+      "integrations": [
+        "github"
+      ]
+    },
+    "graph": {
+      "nodes": [
+        {
+          "id": "n1",
+          "type": "trigger",
+          "title": "Label sf:fix",
+          "config": {
+            "kind": "label",
+            "label": "sf:fix",
+            "overlap": "skip_if_running",
+            "maxRunsPerHour": 6
+          },
+          "position": {
+            "x": 40,
+            "y": 120
+          }
+        },
+        {
+          "id": "n2",
+          "type": "github",
+          "title": "The issue",
+          "config": {
+            "action": "create_issue"
+          },
+          "position": {
+            "x": 260,
+            "y": 120
+          }
+        },
+        {
+          "id": "n3",
+          "type": "crew",
+          "title": "Fix the issue",
+          "config": {
+            "dispatch": "crew",
+            "crew": "belai:bug",
+            "mode": "goal",
+            "await": "session",
+            "maxAttempts": 2,
+            "brief": "Read the issue, reproduce the problem, fix it with the smallest change that solves it, add a test, and push the branch.",
+            "ownCard": true
+          },
+          "position": {
+            "x": 480,
+            "y": 120
+          }
+        },
+        {
+          "id": "n4",
+          "type": "github",
+          "title": "Draft PR",
+          "config": {
+            "action": "draft_pr",
+            "prState": "draft",
+            "from": "n3",
+            "refs": "n2",
+            "ifNoBranch": "skip"
+          },
+          "position": {
+            "x": 700,
+            "y": 120
+          }
+        },
+        {
+          "id": "n5",
+          "type": "github",
+          "title": "List it on the issue",
+          "config": {
+            "action": "issue_candidates",
+            "issue": "n2"
+          },
+          "position": {
+            "x": 920,
+            "y": 120
+          }
+        }
+      ],
+      "edges": [
+        {
+          "from": "n1",
+          "to": "n2"
+        },
+        {
+          "from": "n2",
+          "to": "n3"
+        },
+        {
+          "from": "n3",
+          "to": "n4"
+        },
+        {
+          "from": "n4",
+          "to": "n5"
         }
       ]
     }
