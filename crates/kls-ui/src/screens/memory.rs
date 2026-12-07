@@ -5,11 +5,13 @@
 use crate::fmt;
 use crate::icons;
 use crate::kit;
+use crate::kit::dialog::{self, Act, Dialog, Foot};
+use crate::kit::field::{Field, Limit, Sep};
 use crate::loader::Loader;
 use crate::model::{Model, Notice};
 use crate::theme::{palette, primary_button};
 use egui::{Align, Layout, Margin, RichText, Stroke, Ui};
-use kls_core::board::{NOTE_TAGS_MAX, NOTE_TEXT_MAX, OWNER};
+use kls_core::board::{NOTE_TAGS_MAX, NOTE_TEXT_MAX, OWNER, SCOPE_MAX, TAG_MAX};
 use kls_store::board::{MemoryNote, MemoryScope};
 
 pub const READY: bool = true;
@@ -31,7 +33,74 @@ struct NoteForm {
     id: Option<String>,
     scope: String,
     text: String,
-    tags: String,
+    tags: Vec<String>,
+}
+
+impl NoteForm {
+    fn of(n: &MemoryNote) -> Self {
+        Self {
+            id: Some(n.id.clone()),
+            scope: n.scope.clone(),
+            text: n.text.clone(),
+            tags: n.tags.clone(),
+        }
+    }
+
+    /// What stops a save, or "".
+    fn missing(&self) -> String {
+        let chars = self.text.chars().count();
+        if self.text.trim().is_empty() {
+            "Write the note.".into()
+        } else if chars > NOTE_TEXT_MAX {
+            format!("Shorten the note to {NOTE_TEXT_MAX} characters.")
+        } else if self.scope.trim().is_empty() {
+            "Choose a scope.".into()
+        } else if !self.tags_issue().is_empty() {
+            self.tags_issue()
+        } else {
+            String::new()
+        }
+    }
+
+    fn tags_issue(&self) -> String {
+        if self.tags.len() > NOTE_TAGS_MAX {
+            format!("Use at most {NOTE_TAGS_MAX} tags.")
+        } else if self.tags.iter().any(|t| t.chars().count() > TAG_MAX) {
+            format!("A tag is at most {TAG_MAX} characters.")
+        } else {
+            String::new()
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui, scopes: &[String], first: bool) {
+        Field::new("Note")
+            .hint("What should agents remember?")
+            .limit(Limit::Chars(NOTE_TEXT_MAX))
+            .focus(first)
+            .area(ui, &mut self.text, 6);
+        Field::new("Scope")
+            .mono()
+            .hint("org/repo or global")
+            .help("A repository (github.com/org/repo) or global.")
+            .max_chars(SCOPE_MAX)
+            .disabled_if(self.id.is_some(), "A note stays in its scope.")
+            .suggest(ui, &mut self.scope, scopes);
+        Field::new("Tags")
+            .optional()
+            .help(format!("Up to {NOTE_TAGS_MAX}."))
+            .error(self.tags_issue())
+            .tags(ui, &mut self.tags, Sep::Comma);
+    }
+
+    async fn save(self, core: &kls_core::Core) -> anyhow::Result<MemoryNote> {
+        match self.id {
+            Some(id) => core.edit_note(&id, Some(&self.text), Some(self.tags)).await,
+            None => {
+                core.add_note(self.scope.trim(), &self.text, self.tags, OWNER)
+                    .await
+            }
+        }
+    }
 }
 
 /// Notes per page.
@@ -45,8 +114,6 @@ pub struct Screen {
     query: Query,
     loaded: Query,
     form: Option<NoteForm>,
-    /// The new-note panel's text.
-    compose: NoteForm,
     confirm_delete: Option<MemoryNote>,
     confirm_clear: Option<String>,
     /// Notes shown (50 more per "More").
@@ -65,13 +132,6 @@ fn notes_loader(model: &Model, q: &Query) -> Loader<Vec<MemoryNote>> {
     })
 }
 
-fn split_tags(s: &str) -> Vec<String> {
-    s.split(',')
-        .map(|x| x.trim().to_string())
-        .filter(|x| !x.is_empty())
-        .collect()
-}
-
 impl Screen {
     pub fn new(model: &Model) -> Self {
         let query = Query::default();
@@ -83,7 +143,6 @@ impl Screen {
             loaded: query.clone(),
             query,
             form: None,
-            compose: NoteForm::default(),
             confirm_delete: None,
             confirm_clear: None,
             shown: PAGE,
@@ -123,6 +182,12 @@ impl Screen {
             self.loaded = self.query.clone();
         }
         kit::page_header(ui, icons::BRAIN, "Memory", |ui| {
+            if primary_button(ui, &icons::label(icons::PLUS, "Add note")).clicked() {
+                self.form = Some(NoteForm {
+                    scope: self.query.scope.clone().unwrap_or_default(),
+                    ..Default::default()
+                });
+            }
             if kit::ghost_button(ui, &icons::label(icons::BOOKS, "Knowledge"))
                 .on_hover_text("Search every host's index")
                 .clicked()
@@ -134,17 +199,17 @@ impl Screen {
             {
                 self.confirm_clear = Some(scope);
             }
-            ui.checkbox(
-                &mut self.query.deleted,
-                icons::label(icons::TRASH, "Deleted"),
-            );
-            ui.add(
-                egui::TextEdit::singleline(&mut self.query.q)
-                    .hint_text(icons::label(icons::MAGNIFYING_GLASS, "Search"))
-                    .desired_width(220.0),
-            )
-            .on_hover_text("Text or tags");
         });
+        kit::field::bar(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 16.0;
+            Field::search("Search text or tags")
+                .width(280.0)
+                .text(ui, &mut self.query.q);
+            kit::field::level(ui, egui::vec2(150.0, 20.0), |ui| {
+                Field::new("Show deleted").switch(ui, &mut self.query.deleted)
+            });
+        });
+        ui.add_space(12.0);
         let w = ui.available_width();
         if w >= 240.0 + GAP + 520.0 {
             let left = (w * 0.24).clamp(240.0, 300.0);
@@ -171,7 +236,7 @@ impl Screen {
                         egui::ScrollArea::vertical()
                             .id_salt("memory_notes")
                             .auto_shrink([false, false])
-                            .show(ui, |ui| self.notes_ui(ui, model));
+                            .show(ui, |ui| self.notes_ui(ui));
                     },
                 );
             });
@@ -182,7 +247,7 @@ impl Screen {
                 .show(ui, |ui| {
                     self.scopes_ui(ui);
                     ui.add_space(GAP);
-                    self.notes_ui(ui, model);
+                    self.notes_ui(ui);
                 });
         }
         self.form_dialog(ui.ctx(), model);
@@ -263,9 +328,7 @@ impl Screen {
         });
     }
 
-    fn notes_ui(&mut self, ui: &mut egui::Ui, model: &Model) {
-        self.composer_ui(ui, model);
-        ui.add_space(12.0);
+    fn notes_ui(&mut self, ui: &mut egui::Ui) {
         let notes = match self.notes.get() {
             None => {
                 ui.spinner();
@@ -350,12 +413,7 @@ impl Screen {
                                 )
                                 .clicked()
                                 {
-                                    self.form = Some(NoteForm {
-                                        id: Some(n.id.clone()),
-                                        scope: n.scope.clone(),
-                                        text: n.text.clone(),
-                                        tags: n.tags.join(", "),
-                                    });
+                                    self.form = Some(NoteForm::of(n));
                                 }
                             }
                             ui.label(
@@ -398,182 +456,39 @@ impl Screen {
         }
     }
 
-    /// The new-note panel above the notes (gold edge).
-    fn composer_ui(&mut self, ui: &mut egui::Ui, model: &Model) {
-        let p = palette(ui.ctx());
-        let scope = self.query.scope.clone();
-        if let Some(s) = &scope
-            && self.compose.scope != *s
-        {
-            self.compose.scope = s.clone();
-        }
-        kit::card(ui)
-            .stroke(Stroke::new(1.0, p.gold_edge))
-            .inner_margin(Margin::symmetric(16, 14))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let f = &mut self.compose;
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(icons::label(icons::PLUS, "New note"))
-                            .size(12.0)
-                            .color(p.muted),
-                    );
-                    if scope.is_some() {
-                        ui.label(
-                            RichText::new(format!("· {}", f.scope))
-                                .monospace()
-                                .size(12.0)
-                                .color(p.gold_text),
-                        );
-                    }
-                });
-                if scope.is_none() {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut f.scope)
-                            .hint_text("Scope: org/repo or global")
-                            .desired_width(f32::INFINITY),
-                    )
-                    .on_hover_text("github.com/org/repo or global");
-                }
-                ui.add(
-                    egui::TextEdit::multiline(&mut f.text)
-                        .hint_text("Note")
-                        .desired_rows(3)
-                        .desired_width(f32::INFINITY),
-                );
-                ui.add_space(4.0);
-                let chars = f.text.chars().count();
-                let tags = split_tags(&f.tags);
-                let ok = !f.text.trim().is_empty()
-                    && !f.scope.trim().is_empty()
-                    && chars <= NOTE_TEXT_MAX
-                    && tags.len() <= NOTE_TAGS_MAX;
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(icons::TAG).color(p.muted));
-                    let tw = (ui.available_width() - 260.0).max(140.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut f.tags)
-                            .hint_text("Tags: a, b, c")
-                            .desired_width(tw),
-                    );
-                    ui.label(
-                        RichText::new(format!(
-                            "{chars}/{NOTE_TEXT_MAX} · {}/{NOTE_TAGS_MAX}",
-                            tags.len()
-                        ))
-                        .monospace()
-                        .size(11.0)
-                        .color(if ok || f.text.is_empty() {
-                            p.muted
-                        } else {
-                            p.red
-                        }),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add_enabled_ui(ok, |ui| {
-                                primary_button(ui, &icons::label(icons::PLUS, "Add note"))
-                            })
-                            .inner
-                            .clicked()
-                        {
-                            let f2 = f.clone();
-                            model.act(move |m| async move {
-                                m.core()
-                                    .add_note(
-                                        f2.scope.trim(),
-                                        &f2.text,
-                                        split_tags(&f2.tags),
-                                        OWNER,
-                                    )
-                                    .await?;
-                                Ok(Some(Notice::Info("Note saved".into())))
-                            });
-                            f.text.clear();
-                            f.tags.clear();
-                        }
-                    });
-                });
-            });
-    }
-
     fn form_dialog(&mut self, ctx: &egui::Context, model: &Model) {
-        let Some(mut f) = self.form.take() else {
+        let Some(f) = &mut self.form else {
             return;
         };
-        let mut open = true;
-        let mut done = false;
-        let title = if f.id.is_some() {
-            icons::label(icons::PENCIL_SIMPLE, "Edit note")
-        } else {
-            icons::label(icons::PLUS, "Add note")
+        let scopes: Vec<String> = match self.scopes.get() {
+            Some(Ok(s)) => s.iter().map(|s| s.scope.clone()).collect(),
+            _ => Vec::new(),
         };
-        egui::Window::new(title)
-            .collapsible(false)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                egui::Grid::new("note-form").num_columns(2).show(ui, |ui| {
-                    ui.label("Scope");
-                    ui.add_enabled(
-                        f.id.is_none(),
-                        egui::TextEdit::singleline(&mut f.scope).hint_text("org/repo or global"),
-                    )
-                    .on_hover_text("github.com/org/repo or global");
-                    ui.end_row();
-                    ui.label("Tags");
-                    ui.add(egui::TextEdit::singleline(&mut f.tags).hint_text("a, b, c"));
-                    ui.end_row();
-                });
-                ui.add(
-                    egui::TextEdit::multiline(&mut f.text)
-                        .desired_rows(8)
-                        .desired_width(420.0),
-                );
-                let chars = f.text.chars().count();
-                let tags = split_tags(&f.tags);
-                ui.weak(format!(
-                    "{}  {chars}/{NOTE_TEXT_MAX}   {}  {}/{NOTE_TAGS_MAX}",
-                    icons::FILE_TEXT,
-                    icons::TAG,
-                    tags.len()
-                ));
-                let ok = !f.text.trim().is_empty()
-                    && !f.scope.trim().is_empty()
-                    && chars <= NOTE_TEXT_MAX
-                    && tags.len() <= NOTE_TAGS_MAX;
-                if ui
-                    .add_enabled_ui(ok, |ui| {
-                        primary_button(ui, &icons::label(icons::FLOPPY_DISK, "Save"))
-                    })
-                    .inner
-                    .clicked()
-                {
-                    let f2 = f.clone();
-                    model.act(move |m| async move {
-                        let core = m.core();
-                        match f2.id {
-                            Some(id) => {
-                                core.edit_note(&id, Some(&f2.text), Some(split_tags(&f2.tags)))
-                                    .await?;
-                            }
-                            None => {
-                                core.add_note(
-                                    f2.scope.trim(),
-                                    &f2.text,
-                                    split_tags(&f2.tags),
-                                    OWNER,
-                                )
-                                .await?;
-                            }
-                        }
-                        Ok(Some(Notice::Info("Note saved".into())))
-                    });
-                    done = true;
-                }
+        let title = if f.id.is_some() {
+            "Edit note"
+        } else {
+            "Add note"
+        };
+        let act = Dialog::new("note", icons::BRAIN, title).show(ctx, |d| {
+            let first = d.opened;
+            d.body(|ui| f.ui(ui, &scopes, first));
+            let missing = f.missing();
+            d.foot(
+                Foot::new("Save note")
+                    .icon(icons::FLOPPY_DISK)
+                    .ready(missing.is_empty())
+                    .say(missing),
+            )
+        });
+        if act == Act::Go {
+            let f = f.clone();
+            model.act(move |m| async move {
+                f.save(m.core()).await?;
+                Ok(Some(Notice::Info("Note saved".into())))
             });
-        if open && !done {
-            self.form = Some(f);
+        }
+        if act != Act::None {
+            self.form = None;
         }
     }
 
@@ -581,59 +496,69 @@ impl Screen {
         let Some(n) = self.confirm_delete.clone() else {
             return;
         };
-        egui::Window::new(icons::label(icons::TRASH, "Delete note"))
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.label(icons::label(
-                    icons::WARNING,
-                    &format!("Delete from {}?", n.scope),
-                ))
-                .on_hover_text("Nodes drop it at their next pull");
-                ui.horizontal(|ui| {
-                    if kit::danger_button(ui, &icons::label(icons::TRASH, "Delete")).clicked() {
-                        let id = n.id.clone();
-                        model.act(move |m| async move {
-                            m.core().delete_note(&id).await?;
-                            Ok(Some(Notice::Info("Note deleted".into())))
-                        });
-                        self.confirm_delete = None;
-                    }
-                    if kit::ghost_button(ui, &icons::label(icons::X, "Cancel")).clicked() {
-                        self.confirm_delete = None;
-                    }
-                });
+        let title = "Delete this note?";
+        let act = dialog::confirm(
+            ctx,
+            "note_delete",
+            icons::TRASH,
+            title,
+            "Delete note",
+            |ui| {
+                let p = palette(ui.ctx());
+                // Plain text only: notes are untrusted.
+                ui.add(egui::Label::new(kit::field::weight(excerpt(&n.text), 600.0)).wrap());
+                ui.label(kit::mono(&n.scope, 12.0, p.muted));
+                ui.label("Nodes drop it at their next pull.");
+            },
+        );
+        if act == Act::Go {
+            let id = n.id;
+            model.act(move |m| async move {
+                m.core().delete_note(&id).await?;
+                Ok(Some(Notice::Info("Note deleted".into())))
             });
+        }
+        if act != Act::None {
+            self.confirm_delete = None;
+        }
     }
 
     fn clear_dialog(&mut self, ctx: &egui::Context, model: &Model) {
         let Some(scope) = self.confirm_clear.clone() else {
             return;
         };
-        egui::Window::new(icons::label(icons::TRASH, "Clear scope"))
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.label(icons::label(
-                    icons::WARNING,
-                    &format!("Delete all notes in {scope}?"),
-                ))
-                .on_hover_text("Nodes drop these notes at their next sync");
-                ui.horizontal(|ui| {
-                    if kit::danger_button(ui, &icons::label(icons::TRASH, "Clear")).clicked() {
-                        let s = scope.clone();
-                        model.act(move |m| async move {
-                            let n = m.core().clear_memory_scope(&s).await?;
-                            Ok(Some(Notice::Info(format!("Cleared {n} notes"))))
-                        });
-                        self.confirm_clear = None;
-                    }
-                    if kit::ghost_button(ui, &icons::label(icons::X, "Cancel")).clicked() {
-                        self.confirm_clear = None;
-                    }
-                });
+        let title = "Clear this scope?";
+        let act = dialog::confirm(
+            ctx,
+            "scope_clear",
+            icons::TRASH,
+            title,
+            "Clear scope",
+            |ui| {
+                let p = palette(ui.ctx());
+                ui.add(egui::Label::new(kit::mono(&scope, 13.0, p.text)).wrap());
+                ui.label("Every note in it is deleted. Nodes drop them at their next sync.");
+            },
+        );
+        if act == Act::Go {
+            model.act(move |m| async move {
+                let n = m.core().clear_memory_scope(&scope).await?;
+                Ok(Some(Notice::Info(format!("Cleared {n} notes"))))
             });
+        }
+        if act != Act::None {
+            self.confirm_clear = None;
+        }
     }
+}
+
+/// The start of a note, for naming it in a confirmation.
+fn excerpt(text: &str) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= 120 {
+        return line;
+    }
+    line.chars().take(120).collect::<String>() + "…"
 }
 
 /// One scope row: gold left edge and tint when selected, a count on the
@@ -699,8 +624,56 @@ fn delete_link(ui: &mut Ui) -> egui::Response {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn saving_an_unedited_note_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = kls_core::Core::open(dir.path(), None).await.unwrap();
+        // A host can write a tag that holds a comma.
+        let tags = vec!["ci, flaky".to_string(), "build".to_string()];
+        let n = core
+            .add_note("acme/api", " Use just.\n", tags, "belai:builder")
+            .await
+            .unwrap();
+        let f = NoteForm::of(&n);
+        assert_eq!(f.missing(), "");
+        let after = f.save(&core).await.unwrap();
+        assert_eq!(
+            (after.id, after.scope, after.text, after.tags, after.author),
+            (n.id, n.scope, n.text, n.tags, n.author)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_note_is_the_owners() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = kls_core::Core::open(dir.path(), None).await.unwrap();
+        let f = NoteForm {
+            scope: " global ".into(),
+            text: "x".into(),
+            tags: vec!["a".into()],
+            ..Default::default()
+        };
+        let n = f.save(&core).await.unwrap();
+        assert_eq!((n.scope.as_str(), n.author.as_str()), ("global", OWNER));
+        assert_eq!(n.tags, ["a"]);
+    }
+
     #[test]
-    fn tags_split() {
-        assert_eq!(super::split_tags("a, b,,c "), vec!["a", "b", "c"]);
+    fn the_footer_says_what_is_missing() {
+        let mut f = NoteForm::default();
+        assert_eq!(f.missing(), "Write the note.");
+        f.text = "é".repeat(NOTE_TEXT_MAX);
+        assert_eq!(f.missing(), "Choose a scope.");
+        f.scope = "global".into();
+        assert_eq!(f.missing(), "");
+        f.text.push('x');
+        assert_eq!(f.missing(), "Shorten the note to 4000 characters.");
+        f.text = "x".into();
+        f.tags = (0..21).map(|i| i.to_string()).collect();
+        assert_eq!(f.missing(), "Use at most 20 tags.");
+        f.tags = vec!["t".repeat(TAG_MAX + 1)];
+        assert_eq!(f.missing(), "A tag is at most 64 characters.");
     }
 }

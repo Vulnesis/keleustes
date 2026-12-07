@@ -6,6 +6,8 @@
 use crate::fmt;
 use crate::icons;
 use crate::kit;
+use crate::kit::dialog::{self, Act, Dialog, Foot};
+use crate::kit::field::Field;
 use crate::loader::Loader;
 use crate::model::{Model, Notice};
 use crate::theme::{self, Palette};
@@ -253,35 +255,31 @@ impl Screen {
         let Some(path) = &mut self.export_path else {
             return;
         };
-        let mut open = true;
-        let mut go = false;
-        egui::Window::new(icons::label(icons::EXPORT, "Export signed"))
-            .collapsible(false)
-            .resizable(false)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.add(egui::TextEdit::singleline(path).desired_width(420.0))
-                    .on_hover_text("File to write");
-                ui.horizontal(|ui| {
-                    for (d, l) in [(30, "30 d"), (90, "90 d"), (400, "400 d"), (0, "All")] {
-                        if kit::pill(ui, l, self.export_days == d).clicked() {
-                            self.export_days = d;
-                        }
-                    }
+        let days = &mut self.export_days;
+        let act = Dialog::new("audit_export", icons::EXPORT, "Export signed audit")
+            .width(480.0)
+            .show(ctx, |d| {
+                d.body(|ui| {
+                    Field::new("Range").segments(
+                        ui,
+                        days,
+                        &[(30, "30 d"), (90, "90 d"), (400, "400 d"), (0, "All")],
+                    );
+                    Field::new("Save to")
+                        .mono()
+                        .help("The filters on the Audit screen apply.")
+                        .text(ui, path);
                 });
-                ui.weak(icons::label(icons::FUNNEL, "Current filters apply"));
-                if theme::primary_button(ui, &icons::label(icons::SEAL_CHECK, "Sign and save"))
-                    .clicked()
-                {
-                    go = true;
-                }
+                let ready = !path.trim().is_empty();
+                d.foot(
+                    Foot::new("Sign and save")
+                        .icon(icons::SEAL_CHECK)
+                        .say(if ready { "" } else { "Say where to save it." })
+                        .ready(ready),
+                )
             });
-        if go {
-            let mut q = self.query.lock().unwrap().clone();
-            q.limit = 0;
-            if self.export_days > 0 {
-                q.from_at = Some(kls_store::now_ms() - self.export_days * 86_400_000);
-            }
+        if act == Act::Go {
+            let q = export_query(&self.query.lock().unwrap(), self.export_days, now_ms());
             let p = std::path::PathBuf::from(path.trim());
             model.act(move |m| async move {
                 let n = m.core().audit_export_to(&q, &p).await?;
@@ -292,9 +290,8 @@ impl Screen {
                     &key[..16]
                 ))))
             });
-            open = false;
         }
-        if !open {
+        if act != Act::None {
             self.export_path = None;
         }
     }
@@ -1232,48 +1229,49 @@ impl Screen {
         let Some((id, title)) = self.confirm_delete.clone() else {
             return;
         };
-        let mut open = true;
-        let mut done = false;
-        egui::Window::new(icons::label(icons::TRASH, "Delete session"))
-            .collapsible(false)
-            .resizable(false)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.label(format!("Delete \u{201c}{title}\u{201d}?"));
-                ui.weak("Ledger keeps a tombstone")
-                    .on_hover_text("Transcript, inbox and raw host lines are removed; audit entries stay. A host still running it may report it again.");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.delete_reason)
-                        .hint_text("Reason (optional)")
-                        .desired_width(320.0),
-                );
-                ui.horizontal(|ui| {
-                    if kit::danger_button(ui, &icons::label(icons::TRASH, "Delete")).clicked() {
-                        let reason = self.delete_reason.clone();
-                        let ids: Vec<String> = if id == MULTI {
-                            self.picked.iter().cloned().collect()
-                        } else {
-                            vec![id.clone()]
-                        };
-                        self.picked.clear();
-                        model.act(move |m| async move {
-                            let mut last = 0;
-                            for id in &ids {
-                                last = m.core().delete_session(id, &reason).await?.seq;
-                            }
-                            Ok(Some(Notice::Info(format!(
-                                "{} deleted; tombstone at seq {last}",
-                                ids.len()
-                            ))))
-                        });
-                        done = true;
-                    }
-                    if kit::ghost_button(ui, "Cancel").clicked() {
-                        done = true;
-                    }
-                });
+        let n = if id == MULTI { self.picked.len() } else { 1 };
+        let (head, verb, again) = if n == 1 {
+            (
+                "Delete this session?".to_string(),
+                "Delete session",
+                "A host still running it may report it again.",
+            )
+        } else {
+            (
+                format!("Delete {n} sessions?"),
+                "Delete sessions",
+                "A host still running one may report it again.",
+            )
+        };
+        let act = dialog::confirm(ctx, "audit_delete", icons::TRASH, &head, verb, |ui| {
+            if id != MULTI {
+                ui.add(egui::Label::new(kit::field::weight(&title, 600.0)).wrap());
+            }
+            ui.label(if n == 1 {
+                "The transcript, inbox and raw host lines are removed. Audit entries stay, with a tombstone."
+            } else {
+                "Their transcripts, inboxes and raw host lines are removed. Audit entries stay, with a tombstone each."
             });
-        if done || !open {
+            ui.label(again);
+            Field::new("Reason")
+                .optional()
+                .text(ui, &mut self.delete_reason);
+        });
+        if act == Act::Go {
+            let reason = self.delete_reason.clone();
+            let ids = take_deleted(&id, &mut self.picked);
+            model.act(move |m| async move {
+                let mut last = 0;
+                for id in &ids {
+                    last = m.core().delete_session(id, &reason).await?.seq;
+                }
+                Ok(Some(Notice::Info(format!(
+                    "{} deleted; tombstone at seq {last}",
+                    ids.len()
+                ))))
+            });
+        }
+        if act != Act::None {
             self.confirm_delete = None;
         }
     }
@@ -1678,9 +1676,58 @@ fn size(n: i64) -> String {
     }
 }
 
+/// The filters on screen over every entry of the last `days` (0: all).
+fn export_query(shown: &LedgerQuery, days: i64, now: i64) -> LedgerQuery {
+    let mut q = shown.clone();
+    q.limit = 0;
+    if days > 0 {
+        q.from_at = Some(now - days * 86_400_000);
+    }
+    q
+}
+
+/// The sessions a confirmed delete removes, which are then no longer ticked.
+fn take_deleted(id: &str, picked: &mut std::collections::BTreeSet<String>) -> Vec<String> {
+    if id == MULTI {
+        return std::mem::take(picked).into_iter().collect();
+    }
+    picked.remove(id);
+    vec![id.to_string()]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_keeps_the_filters_and_sets_the_range() {
+        let shown = LedgerQuery {
+            kinds: vec!["card".into()],
+            text: Some("x".into()),
+            session_id: Some("s1".into()),
+            from_at: Some(5),
+            limit: 5000,
+            ..Default::default()
+        };
+        let q = export_query(&shown, 90, 100 * 86_400_000);
+        assert_eq!(q.from_at, Some(10 * 86_400_000));
+        assert_eq!(
+            (q.limit, q.kinds, q.text),
+            (0, shown.kinds.clone(), shown.text.clone())
+        );
+        assert_eq!(q.session_id, shown.session_id);
+        assert_eq!(export_query(&shown, 0, 9).from_at, Some(5));
+    }
+
+    #[test]
+    fn deleting_one_session_keeps_the_other_ticks() {
+        let mut picked = ["a", "b"].map(String::from).into_iter().collect();
+        assert_eq!(take_deleted("a", &mut picked), ["a"]);
+        assert_eq!(take_deleted("c", &mut picked), ["c"]);
+        assert_eq!(picked.len(), 1);
+        assert_eq!(take_deleted(MULTI, &mut picked), ["b"]);
+        assert!(picked.is_empty());
+    }
 
     #[test]
     fn entry_links_point_at_what_the_entry_names() {

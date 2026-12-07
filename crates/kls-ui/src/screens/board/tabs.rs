@@ -41,13 +41,13 @@ impl DrawerTab {
         DrawerTab::Run,
         DrawerTab::Activity,
     ];
-    pub fn face(self) -> (&'static str, &'static str) {
+    pub fn title(self) -> &'static str {
         match self {
-            DrawerTab::Card => (icons::KANBAN, "Card"),
-            DrawerTab::GitHub => (icons::GITHUB_LOGO, "GitHub"),
-            DrawerTab::Sessions => (icons::TERMINAL_WINDOW, "Sessions"),
-            DrawerTab::Run => (icons::PLAY_CIRCLE, "Run"),
-            DrawerTab::Activity => (icons::PULSE, "Activity"),
+            DrawerTab::Card => "Card",
+            DrawerTab::GitHub => "GitHub",
+            DrawerTab::Sessions => "Sessions",
+            DrawerTab::Run => "Run",
+            DrawerTab::Activity => "Activity",
         }
     }
 }
@@ -322,7 +322,7 @@ pub fn sync_tab(ui: &mut egui::Ui, model: &Model, rows: &[kls_core::board::SyncR
                         };
                         ui.label(kit::caps(&f.field, p.muted));
                         ui.label(
-                            RichText::new(base.clone().unwrap_or_else(|| "—".into()))
+                            RichText::new(base.clone().unwrap_or_else(|| "-".into()))
                                 .color(p.muted),
                         )
                         .on_hover_text("Last value both sides agreed on");

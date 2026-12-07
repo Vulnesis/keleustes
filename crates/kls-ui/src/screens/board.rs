@@ -6,17 +6,21 @@ use crate::events::clock;
 use crate::fmt;
 use crate::icons;
 use crate::kit;
+use crate::kit::dialog::{Act, Dialog, Foot};
+use crate::kit::field::{Field, HEIGHT, weight};
 use crate::loader::Loader;
 use crate::model::{Model, Notice};
 use crate::theme::{self, palette};
 use egui::RichText;
 use egui_extras::{Column, TableBuilder};
+use form::{Draft, Edit, Facets};
 use kls_core::DispatchSpec;
-use kls_core::board::{self as domain, CardDraft, CardPatch, OWNER, STATUSES};
+use kls_core::board::{self as domain, CardPatch, OWNER, STATUSES};
 use kls_store::board::{Card, CardActivity};
 
 mod bulk;
 mod claims;
+mod form;
 mod github;
 mod tabs;
 
@@ -145,13 +149,6 @@ pub fn sort_cards(cards: &mut [&Card], key: SortKey, desc: bool) {
     });
 }
 
-fn split_labels(s: &str) -> Vec<String> {
-    s.split(',')
-        .map(|x| x.trim().to_string())
-        .filter(|x| !x.is_empty())
-        .collect()
-}
-
 /// Drag payload.
 #[derive(Clone)]
 struct Dragged {
@@ -160,38 +157,9 @@ struct Dragged {
     status: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Default)]
-struct Edit {
-    title: String,
-    body: String,
-    status: String,
-    priority: i32,
-    labels: String,
-    assignee: String,
-    repo: String,
-    branch: String,
-}
-
-impl Edit {
-    fn of(c: &Card) -> Self {
-        Self {
-            title: c.title.clone(),
-            body: c.body.clone(),
-            status: c.status.clone(),
-            priority: c.priority,
-            labels: c.labels.join(", "),
-            assignee: c.assignee.clone(),
-            repo: c.repo.clone(),
-            branch: c.branch.clone(),
-        }
-    }
-}
-
 struct Drawer {
     id: String,
-    base_version: i64,
-    loaded: Edit,
-    buf: Edit,
+    draft: Draft,
     activity: Loader<Vec<CardActivity>>,
     node: Option<String>,
     confirm_delete: bool,
@@ -222,6 +190,8 @@ pub struct Screen {
     select_mode: bool,
     selected: std::collections::HashSet<String>,
     send_wf: String,
+    /// Deleting the selected cards waits for a yes.
+    bulk_delete: bool,
     lane_salt: String,
 }
 
@@ -259,6 +229,7 @@ impl Screen {
             select_mode: false,
             selected: Default::default(),
             send_wf: String::new(),
+            bulk_delete: false,
             lane_salt: String::new(),
         }
     }
@@ -281,9 +252,7 @@ impl Screen {
         });
         self.drawer = Some(Drawer {
             id: c.id.clone(),
-            base_version: c.version,
-            loaded: Edit::of(c),
-            buf: Edit::of(c),
+            draft: Draft::open(c),
             activity,
             node: None,
             confirm_delete: false,
@@ -320,7 +289,9 @@ impl Screen {
         }
 
         self.header(ui, model, &cards);
-        self.filter_bar(ui, &cards);
+        let facets = Facets::of(&cards);
+        self.filter_bar(ui, &facets);
+        ui.add_space(10.0);
         bulk::toolbar(
             ui,
             &mut self.lens,
@@ -334,7 +305,14 @@ impl Screen {
                 .get()
                 .and_then(|r| r.ok())
                 .unwrap_or_default();
-            bulk::bulk_bar(ui, model, &mut self.selected, &wfs, &mut self.send_wf);
+            bulk::bulk_bar(
+                ui,
+                model,
+                &mut self.selected,
+                &wfs,
+                &mut self.send_wf,
+                &mut self.bulk_delete,
+            );
         }
         ui.add_space(14.0);
 
@@ -358,19 +336,19 @@ impl Screen {
             if ui.available_width() >= 820.0 {
                 egui::Panel::right("board-drawer")
                     .resizable(true)
-                    .default_size(360.0)
-                    .min_size(300.0)
+                    .default_size((ui.available_width() * 0.45).min(560.0))
+                    .min_size(340.0)
                     .frame(kit::glow(ui).outer_margin(egui::Margin {
                         left: 14,
                         ..Default::default()
                     }))
-                    .show(ui, |ui| self.drawer_ui(ui, model, &cards));
+                    .show(ui, |ui| self.drawer_ui(ui, model, &cards, &facets));
             } else {
                 let h = (ui.available_height() * 0.5).max(280.0);
                 ui.allocate_ui(egui::vec2(ui.available_width(), h), |ui| {
                     kit::glow(ui).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        self.drawer_ui(ui, model, &cards)
+                        self.drawer_ui(ui, model, &cards, &facets)
                     });
                 });
                 ui.add_space(14.0);
@@ -448,14 +426,11 @@ impl Screen {
                     }
                 }
             });
-        self.new_card_dialog(ui.ctx(), model);
+        self.new_card_dialog(ui.ctx(), model, &facets);
     }
 
     fn new_card_draft(&self) -> Edit {
-        Edit {
-            status: self.tab.status().unwrap_or("triage").into(),
-            ..Default::default()
-        }
+        Edit::new(self.tab.status().unwrap_or("triage"))
     }
 
     fn tab_button(&mut self, ui: &mut egui::Ui, t: Tab, cards: &[Card]) {
@@ -527,98 +502,57 @@ impl Screen {
         }
     }
 
-    fn filter_bar(&mut self, ui: &mut egui::Ui, cards: &[Card]) {
-        let mut labels: Vec<String> = cards.iter().flat_map(|c| c.labels.clone()).collect();
-        let mut assignees: Vec<String> = cards
-            .iter()
-            .map(|c| c.assignee.clone())
-            .filter(|a| !a.is_empty())
-            .collect();
-        let mut repos: Vec<String> = cards
-            .iter()
-            .map(|c| c.repo.clone())
-            .filter(|r| !r.is_empty())
-            .collect();
-        for v in [&mut labels, &mut assignees, &mut repos] {
-            v.sort();
-            v.dedup();
-        }
-        kit::card(ui)
-            .inner_margin(egui::Margin::same(12))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    kit::field(ui, "Filter", |ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.filters.text)
-                                .hint_text(icons::label(
-                                    icons::MAGNIFYING_GLASS,
-                                    "title, key or label",
-                                ))
-                                .desired_width(240.0),
-                        );
-                    });
-                    kit::field(ui, "Repository", |ui| {
-                        combo(
-                            ui,
-                            icons::GIT_BRANCH,
-                            "All repositories",
-                            &mut self.filters.repo,
-                            &repos,
-                        )
-                    });
-                    kit::field(ui, "Assignee", |ui| {
-                        combo(
-                            ui,
-                            icons::USER,
-                            "Anyone",
-                            &mut self.filters.assignee,
-                            &assignees,
-                        )
-                    });
-                    kit::field(ui, "Label", |ui| {
-                        combo(
-                            ui,
-                            icons::TAG,
-                            "Any label",
-                            &mut self.filters.label,
-                            &labels,
-                        )
-                    });
-                    kit::field(ui, "Sort", |ui| {
-                        ui.horizontal(|ui| {
-                            egui::ComboBox::from_id_salt("board-sort")
-                                .selected_text(icons::label(icons::FUNNEL, self.sort.title()))
-                                .show_ui(ui, |ui| {
-                                    for k in SortKey::ALL {
-                                        ui.selectable_value(&mut self.sort, k, k.title());
-                                    }
-                                });
-                            if kit::ghost_button(
-                                ui,
-                                if self.desc {
-                                    icons::ARROW_DOWN
-                                } else {
-                                    icons::ARROW_UP
-                                },
-                            )
-                            .on_hover_text(if self.desc { "Descending" } else { "Ascending" })
-                            .clicked()
-                            {
-                                self.desc = !self.desc;
-                            }
-                        });
-                    });
-                    if self.filters != Filters::default() {
-                        kit::field(ui, " ", |ui| {
-                            if kit::ghost_button(ui, &icons::label(icons::X, "Clear")).clicked() {
-                                self.filters = Filters::default();
-                            }
-                        });
-                    }
-                });
-            });
+    fn filter_bar(&mut self, ui: &mut egui::Ui, facets: &Facets) {
+        let p = palette(ui.ctx());
+        let tall = |ui: &mut egui::Ui, text: &str| {
+            kit::field::level(ui, egui::vec2(100.0, HEIGHT), |ui| {
+                ui.add(form::tall_button(&p, text))
+            })
+        };
+        kit::field::bar(ui, |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+            Field::search("Title, key or label")
+                .width(240.0)
+                .text(ui, &mut self.filters.text);
+            for (label, any, value, options) in [
+                ("Repository", "All", &mut self.filters.repo, &facets.repos),
+                (
+                    "Assignee",
+                    "Anyone",
+                    &mut self.filters.assignee,
+                    &facets.assignees,
+                ),
+                ("Label", "Any", &mut self.filters.label, &facets.labels),
+            ] {
+                let options: Vec<(&str, &str)> = std::iter::once(("", any))
+                    .chain(options.iter().map(|o| (o.as_str(), o.as_str())))
+                    .collect();
+                Field::new(label)
+                    .fallback(value.clone())
+                    .filter(ui, value, &"", &options);
+            }
+            // Sorting hides nothing, so it never shows as an active filter.
+            let sort = self.sort;
+            Field::new("Sort").filter(
+                ui,
+                &mut self.sort,
+                &sort,
+                &SortKey::ALL.map(|k| (k, k.title())),
+            );
+            let (icon, word) = if self.desc {
+                (icons::ARROW_DOWN, "Descending")
+            } else {
+                (icons::ARROW_UP, "Ascending")
+            };
+            if tall(ui, &icons::label(icon, word)).clicked() {
+                self.desc = !self.desc;
+            }
+            if self.filters != Filters::default()
+                && tall(ui, &icons::label(icons::X, "Clear")).clicked()
+            {
+                self.filters = Filters::default();
+            }
+        });
     }
 
     fn columns(&mut self, ui: &mut egui::Ui, model: &Model, shown: &[&Card]) {
@@ -862,7 +796,10 @@ impl Screen {
         // Review keys: J/K move the cursor, C confirms, X dismisses.
         let mut cursor = None;
         if review {
-            if let Some(k) = tabs::review_key(ui.ctx()) {
+            // Not while a dialog is over the list.
+            if self.new_card.is_none()
+                && let Some(k) = tabs::review_key(ui.ctx())
+            {
                 self.review_cursor = tabs::step_cursor(self.review_cursor, rows.len(), k);
                 if let Some(c) = self.review_cursor.map(|i| rows[i]) {
                     match k {
@@ -893,12 +830,12 @@ impl Screen {
                         .resizable(true)
                         .column(Column::auto().at_least(80.0))
                         .column(Column::remainder().at_least(200.0).clip(true))
-                        .column(Column::auto().at_least(40.0))
+                        .column(Column::auto().at_least(if backlog { 124.0 } else { 40.0 }))
                         .column(Column::auto().at_least(100.0))
                         .column(Column::auto().at_least(80.0))
                         .column(Column::auto().at_least(100.0))
                         .column(Column::auto().at_least(70.0))
-                        .column(Column::auto())
+                        .column(Column::auto().at_least(if backlog { 112.0 } else { 0.0 }))
                         .header(30.0, |mut h| {
                             for t in [
                                 "Key", "Title", "Pri", "Labels", "Assignee", "Repo", "Updated", "",
@@ -911,14 +848,20 @@ impl Screen {
                         })
                         .body(|mut body| {
                             for (i, c) in rows.iter().enumerate() {
-                                body.row(34.0, |mut row| {
+                                let h = if backlog { HEIGHT + 6.0 } else { 34.0 };
+                                // Level with the taller priority field.
+                                let cell = |ui: &mut egui::Ui| {
+                                    kit::rule(ui);
+                                    ui.add_space(if backlog { 10.0 } else { 0.0 });
+                                };
+                                body.row(h, |mut row| {
                                     row.set_selected(cursor == Some(i));
                                     row.col(|ui| {
-                                        kit::rule(ui);
+                                        cell(ui);
                                         ui.label(kit::mono(&c.key, 12.0, p.muted));
                                     });
                                     row.col(|ui| {
-                                        kit::rule(ui);
+                                        cell(ui);
                                         if bits_link(ui, &c.title).clicked() {
                                             open = Some((*c).clone());
                                         }
@@ -926,36 +869,14 @@ impl Screen {
                                     row.col(|ui| {
                                         kit::rule(ui);
                                         if backlog {
-                                            // Inline priority: drag or type, saved on release.
-                                            let id = egui::Id::unique(("board-prio", &c.id));
-                                            let mut v = ui
-                                                .data(|d| d.get_temp::<i32>(id))
-                                                .unwrap_or(c.priority);
-                                            let r = ui.add(
-                                                egui::DragValue::new(&mut v)
-                                                    .range(
-                                                        domain::PRIORITY_MIN..=domain::PRIORITY_MAX,
-                                                    )
-                                                    .speed(0.05),
-                                            );
-                                            ui.data_mut(|d| d.insert_temp(id, v));
-                                            if (r.drag_stopped() || r.lost_focus())
-                                                && v != c.priority
-                                            {
-                                                ui.data_mut(|d| d.remove::<i32>(id));
-                                                let (cid, ver) = (c.id.clone(), c.version);
-                                                model.act(move |m| async move {
-                                                    let p = CardPatch {
-                                                        priority: Some(v),
-                                                        ..Default::default()
-                                                    };
-                                                    m.core()
-                                                        .update_card(&cid, ver, p, OWNER)
-                                                        .await?;
-                                                    Ok(None)
-                                                });
-                                            } else if !r.dragged() && !r.has_focus() {
-                                                ui.data_mut(|d| d.remove::<i32>(id));
+                                            // Inline priority, saved when picked.
+                                            let mut v = c.priority;
+                                            let out = Field::bare("Priority")
+                                                .salt(&c.id)
+                                                .fallback(c.priority.to_string())
+                                                .select(ui, &mut v, &form::priorities());
+                                            if out.changed() {
+                                                set_priority(model, c, v);
                                             }
                                         } else if c.priority != 0 {
                                             ui.label(
@@ -965,103 +886,95 @@ impl Screen {
                                         }
                                     });
                                     row.col(|ui| {
-                                        kit::rule(ui);
+                                        cell(ui);
                                         for l in &c.labels {
                                             kit::tag(ui, l);
                                         }
                                     });
                                     row.col(|ui| {
-                                        kit::rule(ui);
+                                        cell(ui);
                                         ui.label(&c.assignee);
                                     });
                                     row.col(|ui| {
-                                        kit::rule(ui);
+                                        cell(ui);
                                         ui.label(kit::mono(&c.repo, 12.0, p.muted));
                                     });
                                     row.col(|ui| {
-                                        kit::rule(ui);
+                                        cell(ui);
                                         ui.label(
                                             RichText::new(fmt::ago(now, c.updated_at))
                                                 .color(p.muted),
                                         );
                                     });
                                     row.col(|ui| {
-                                        kit::rule(ui);
-                                        if review {
-                                            if theme::primary_button(
-                                                ui,
-                                                &icons::label(icons::CHECK, "Confirm"),
-                                            )
-                                            .on_hover_text("To the backlog")
-                                            .clicked()
-                                            {
-                                                move_act(model, c, "backlog");
-                                            }
-                                            if kit::ghost_button(
-                                                ui,
-                                                &icons::label(icons::X, "Dismiss"),
-                                            )
-                                            .on_hover_text("Done, not planned")
-                                            .clicked()
-                                            {
-                                                dismiss_act(model, c);
-                                            }
-                                        }
-                                        if backlog {
-                                            for (icon, d) in
-                                                [(icons::ARROW_UP, 1), (icons::ARROW_DOWN, -1)]
-                                            {
-                                                let to = (c.priority + d).clamp(
-                                                    domain::PRIORITY_MIN,
-                                                    domain::PRIORITY_MAX,
-                                                );
-                                                if to != c.priority
-                                                    && ui
-                                                        .small_button(icon)
-                                                        .on_hover_text("Priority")
-                                                        .clicked()
+                                        cell(ui);
+                                        ui.horizontal(|ui| {
+                                            if review {
+                                                if theme::primary_button(
+                                                    ui,
+                                                    &icons::label(icons::CHECK, "Confirm"),
+                                                )
+                                                .on_hover_text("To the backlog")
+                                                .clicked()
                                                 {
-                                                    let (id, v) = (c.id.clone(), c.version);
-                                                    model.act(move |m| async move {
-                                                        let p = CardPatch {
-                                                            priority: Some(to),
-                                                            ..Default::default()
-                                                        };
-                                                        m.core()
-                                                            .update_card(&id, v, p, OWNER)
-                                                            .await?;
-                                                        Ok(None)
-                                                    });
+                                                    move_act(model, c, "backlog");
+                                                }
+                                                if kit::ghost_button(
+                                                    ui,
+                                                    &icons::label(icons::X, "Dismiss"),
+                                                )
+                                                .on_hover_text("Done, not planned")
+                                                .clicked()
+                                                {
+                                                    dismiss_act(model, c);
                                                 }
                                             }
-                                        }
-                                        if done
-                                            && kit::ghost_button(
-                                                ui,
-                                                &icons::label(icons::ARROW_U_UP_LEFT, "Reopen"),
-                                            )
-                                            .on_hover_text("Back to review")
-                                            .clicked()
-                                        {
-                                            move_act(model, c, "review");
-                                        }
-                                        ui.menu_button(icons::ARROW_RIGHT, |ui| {
-                                            for s in STATUSES {
-                                                if s != c.status
-                                                    && ui
-                                                        .button(icons::label(
-                                                            status_icon(s),
-                                                            &title_case(s),
-                                                        ))
-                                                        .clicked()
+                                            if backlog {
+                                                for (icon, d) in
+                                                    [(icons::ARROW_UP, 1), (icons::ARROW_DOWN, -1)]
                                                 {
-                                                    move_act(model, c, s);
-                                                    ui.close();
+                                                    let to = (c.priority + d).clamp(
+                                                        domain::PRIORITY_MIN,
+                                                        domain::PRIORITY_MAX,
+                                                    );
+                                                    if to != c.priority
+                                                        && ui
+                                                            .small_button(icon)
+                                                            .on_hover_text("Priority")
+                                                            .clicked()
+                                                    {
+                                                        set_priority(model, c, to);
+                                                    }
                                                 }
                                             }
-                                        })
-                                        .response
-                                        .on_hover_text("Move to");
+                                            if done
+                                                && kit::ghost_button(
+                                                    ui,
+                                                    &icons::label(icons::ARROW_U_UP_LEFT, "Reopen"),
+                                                )
+                                                .on_hover_text("Back to review")
+                                                .clicked()
+                                            {
+                                                move_act(model, c, "review");
+                                            }
+                                            ui.menu_button(icons::ARROW_RIGHT, |ui| {
+                                                for s in STATUSES {
+                                                    if s != c.status
+                                                        && ui
+                                                            .button(icons::label(
+                                                                status_icon(s),
+                                                                &title_case(s),
+                                                            ))
+                                                            .clicked()
+                                                    {
+                                                        move_act(model, c, s);
+                                                        ui.close();
+                                                    }
+                                                }
+                                            })
+                                            .response
+                                            .on_hover_text("Move to");
+                                        });
                                     });
                                     if row.response().clicked() {
                                         open = Some((*c).clone());
@@ -1076,7 +989,7 @@ impl Screen {
         }
     }
 
-    fn drawer_ui(&mut self, ui: &mut egui::Ui, model: &Model, cards: &[Card]) {
+    fn drawer_ui(&mut self, ui: &mut egui::Ui, model: &Model, cards: &[Card], facets: &Facets) {
         let p = palette(ui.ctx());
         let workflows = self
             .workflows
@@ -1097,330 +1010,284 @@ impl Screen {
                 });
             return;
         };
-        let dirty = d.buf != d.loaded;
-        if card.version != d.base_version && !dirty {
-            d.base_version = card.version;
-            d.loaded = Edit::of(&card);
-            d.buf = d.loaded.clone();
-        }
-        let mut close = false;
-        egui::Frame::new()
-            .inner_margin(egui::Margin::symmetric(16, 10))
+        d.draft.follow(&card);
+        let mut close = drawer_head(ui, model, &card);
+        // Before the body, which scrolls in what is left.
+        egui::Panel::bottom("board-drawer-foot")
+            .resizable(false)
+            .show_separator_line(true)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.panel2)
+                    .inner_margin(egui::Margin::symmetric(18, 12)),
+            )
+            .show(ui, |ui| close |= drawer_foot(ui, model, d, &card));
+        egui::ScrollArea::vertical()
+            .id_salt("board-drawer-body")
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(kit::mono(
-                        &format!("{} · {}", card.key, title_case(&card.status)),
-                        12.0,
-                        p.gold_text,
-                    ));
-                    ui.label(kit::mono(&format!("v{}", card.version), 11.0, p.muted));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if kit::ghost_button(ui, icons::X)
-                            .on_hover_text("Close")
-                            .clicked()
-                        {
-                            close = true;
-                        }
-                        if kit::ghost_button(ui, icons::LINK)
-                            .on_hover_text("Copy a link to this card")
-                            .clicked()
-                        {
-                            ui.ctx()
-                                .copy_text(format!("keleustes://board/{}", card.key));
-                        }
-                        if kit::ghost_button(ui, icons::PULSE)
-                            .on_hover_text("Events for this card")
-                            .clicked()
-                        {
-                            model.go(crate::Screen::Events, Some(format!("card:{}", card.id)));
-                        }
-                    });
-                });
-            });
-        let r = ui.min_rect();
-        ui.painter()
-            .hline(r.x_range(), r.bottom(), egui::Stroke::new(1.0, p.line));
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            egui::Frame::new()
-                .inner_margin(egui::Margin::same(16))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 10.0;
-                    if card.version != d.base_version {
-                        ui.horizontal_wrapped(|ui| {
-                            kit::chip(
-                                ui,
-                                &icons::label(icons::WARNING, "Changed elsewhere"),
-                                p.amber,
-                            );
-                            if kit::ghost_button(
-                                ui,
-                                &icons::label(icons::ARROWS_CLOCKWISE, "Reload"),
-                            )
-                            .on_hover_text("Discard my edits and reload")
-                            .clicked()
-                            {
-                                d.base_version = card.version;
-                                d.loaded = Edit::of(&card);
-                                d.buf = d.loaded.clone();
-                            }
-                        });
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        for t in tabs::DrawerTab::ALL {
-                            let (icon, label) = t.face();
-                            if kit::tab(ui, &icons::label(icon, label), d.tab == t).clicked() {
-                                d.tab = t;
-                            }
-                        }
-                    });
-                    match d.tab {
-                        tabs::DrawerTab::GitHub => github::tab(ui, model, &d.issue, &card),
-                        tabs::DrawerTab::Sessions => tabs::sessions_tab(ui, model, &d.work),
-                        tabs::DrawerTab::Run => tabs::run_tab(ui, model, &d.work),
-                        _ => {}
-                    }
-                    if d.tab == tabs::DrawerTab::Card {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut d.buf.title)
-                                .font(egui::FontId::proportional(19.0))
-                                .hint_text("Title")
-                                .desired_width(f32::INFINITY),
-                        );
-                        ui.add(
-                            egui::TextEdit::multiline(&mut d.buf.body)
-                                .hint_text("Body")
-                                .desired_rows(5)
-                                .desired_width(f32::INFINITY),
-                        );
-                        tabs::ticket_gaps(
-                            ui,
-                            &domain::rules::ticket_issues(&d.buf.title, &d.buf.body),
-                        );
-                        egui::Grid::new("card-edit")
-                            .num_columns(2)
-                            .spacing([12.0, 8.0])
-                            .show(ui, |ui| {
-                                ui.label(kit::caps("Status", p.muted));
-                                status_combo(ui, "drawer-status", &mut d.buf.status);
-                                ui.end_row();
-                                ui.label(kit::caps("Priority", p.muted));
-                                ui.add(egui::Slider::new(
-                                    &mut d.buf.priority,
-                                    domain::PRIORITY_MIN..=domain::PRIORITY_MAX,
-                                ));
-                                ui.end_row();
-                                ui.label(kit::caps("Labels", p.muted));
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut d.buf.labels).hint_text("a, b"),
-                                );
-                                ui.end_row();
-                                ui.label(kit::caps("Assignee", p.muted));
-                                ui.text_edit_singleline(&mut d.buf.assignee);
-                                ui.end_row();
-                                ui.label(kit::caps("Repo", p.muted));
-                                ui.text_edit_singleline(&mut d.buf.repo);
-                                ui.end_row();
-                                ui.label(kit::caps("Branch", p.muted));
-                                ui.text_edit_singleline(&mut d.buf.branch);
-                                ui.end_row();
-                            });
-                        ui.horizontal_wrapped(|ui| {
-                            let save = ui
-                                .add_enabled_ui(dirty, |ui| {
-                                    theme::primary_button(
-                                        ui,
-                                        &icons::label(icons::FLOPPY_DISK, "Save"),
-                                    )
-                                })
-                                .inner;
-                            if save.clicked() {
-                                let (id, base, b) =
-                                    (card.id.clone(), d.base_version, d.buf.clone());
-                                let patch = CardPatch {
-                                    title: Some(b.title),
-                                    body: Some(b.body),
-                                    status: Some(b.status),
-                                    priority: Some(b.priority),
-                                    labels: Some(split_labels(&b.labels)),
-                                    assignee: Some(b.assignee),
-                                    repo: Some(b.repo),
-                                    branch: Some(b.branch),
-                                    ..Default::default()
-                                };
-                                // Treat the save as loaded so the next version resets the buffer.
-                                d.loaded = d.buf.clone();
-                                model.act(move |m| async move {
-                                    m.core().update_card(&id, base, patch, OWNER).await?;
-                                    Ok(Some(Notice::Info("Card saved".into())))
-                                });
-                            }
-                            let revert = ui
-                                .add_enabled_ui(dirty, |ui| {
-                                    kit::ghost_button(
-                                        ui,
-                                        &icons::label(icons::ARROW_COUNTER_CLOCKWISE, "Revert"),
-                                    )
-                                })
-                                .inner;
-                            if revert.clicked() {
-                                d.buf = d.loaded.clone();
-                            }
-                            if d.confirm_delete {
-                                if kit::danger_button(ui, &icons::label(icons::TRASH, "Confirm"))
-                                    .on_hover_text("Delete this card")
-                                    .clicked()
-                                {
-                                    let (id, v) = (card.id.clone(), card.version);
-                                    model.act(move |m| async move {
-                                        m.core().delete_card(&id, v, OWNER).await?;
-                                        Ok(Some(Notice::Info("Card deleted".into())))
-                                    });
-                                    close = true;
-                                }
-                                if kit::ghost_button(ui, &icons::label(icons::X, "Keep")).clicked()
-                                {
-                                    d.confirm_delete = false;
-                                }
-                            } else if kit::danger_button(ui, &icons::label(icons::TRASH, "Delete"))
-                                .clicked()
-                            {
-                                d.confirm_delete = true;
-                            }
-                            if !card.pr_url.is_empty()
-                                && kit::ghost_button(
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(18, 16))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = kit::field::GAP;
+                        if d.draft.stale(&card) {
+                            ui.horizontal_wrapped(|ui| {
+                                kit::chip(
                                     ui,
-                                    &icons::label(icons::GIT_PULL_REQUEST, "Pull request"),
+                                    &icons::label(icons::WARNING, "Changed elsewhere"),
+                                    p.amber,
+                                );
+                                if kit::ghost_button(
+                                    ui,
+                                    &icons::label(icons::ARROWS_CLOCKWISE, "Reload"),
                                 )
-                                .on_hover_text(&card.pr_url)
                                 .clicked()
-                            {
-                                ui.ctx().open_url(egui::OpenUrl::new_tab(&card.pr_url));
-                            }
-                        });
-
-                        ui.add_space(4.0);
-                        claims::drawer_sections(ui, model, &mut d.claims, &card, &workflows);
-                        ui.horizontal_wrapped(|ui| bulk::assign_menu(ui, model, &card, &[]));
-                        if let Some(Ok(e)) = d.estimate.get() {
-                            estimate_line(ui, &e);
+                                {
+                                    d.draft.reload(&card);
+                                }
+                                ui.label(
+                                    RichText::new("Reloading drops your edits.")
+                                        .size(12.5)
+                                        .color(p.muted),
+                                );
+                            });
                         }
-                        classify_line(ui, model, &card);
-                        ui.add_space(4.0);
-                        send_ui(ui, model, d, &card);
-                    }
-                    if d.tab == tabs::DrawerTab::Activity {
-                        ui.add_space(4.0);
-                        ui.label(kit::caps(&icons::label(icons::PULSE, "Activity"), p.muted));
-                        match d.activity.get() {
-                            None => {
-                                ui.spinner();
-                            }
-                            Some(Err(e)) => {
-                                ui.colored_label(p.red, e);
-                            }
-                            Some(Ok(rows)) => {
-                                let now = kls_store::now_ms();
-                                ui.spacing_mut().item_spacing.y = 6.0;
-                                for a in rows {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(kit::mono(&clock(now, a.at), 12.0, p.muted))
-                                            .on_hover_text(fmt::when(a.at));
-                                        ui.label(RichText::new(&a.kind).size(13.0));
-                                        ui.label(RichText::new(&a.actor).size(13.0).color(p.muted));
-                                        if a.detail_json != "{}" {
+                        Field::bare("Card view").segments(
+                            ui,
+                            &mut d.tab,
+                            &tabs::DrawerTab::ALL.map(|t| (t, t.title())),
+                        );
+                        match d.tab {
+                            tabs::DrawerTab::GitHub => github::tab(ui, model, &d.issue, &card),
+                            tabs::DrawerTab::Sessions => tabs::sessions_tab(ui, model, &d.work),
+                            tabs::DrawerTab::Run => tabs::run_tab(ui, model, &d.work),
+                            _ => {}
+                        }
+                        if d.tab == tabs::DrawerTab::Card {
+                            // Each card has its own cursor and half-typed label.
+                            ui.push_id(&card.id, |ui| {
+                                claims::held(ui, model, &mut d.claims, &card);
+                                let Draft { buf, loaded, .. } = &mut d.draft;
+                                buf.drawer_ui(ui, loaded, facets);
+                                claims::send_to_workflow(
+                                    ui,
+                                    model,
+                                    &mut d.claims,
+                                    &card,
+                                    &workflows,
+                                );
+                                send_ui(ui, model, d, &card);
+                                claims::drawer_sections(ui, model, &mut d.claims, &card);
+                                ui.horizontal_wrapped(|ui| {
+                                    bulk::assign_menu(ui, model, &card, &[])
+                                });
+                                if let Some(Ok(e)) = d.estimate.get() {
+                                    estimate_line(ui, &e);
+                                }
+                                classify_line(ui, model, &card);
+                            });
+                        }
+                        if d.tab == tabs::DrawerTab::Activity {
+                            match d.activity.get() {
+                                None => {
+                                    ui.spinner();
+                                }
+                                Some(Err(e)) => {
+                                    ui.colored_label(p.red, e);
+                                }
+                                Some(Ok(rows)) => {
+                                    let now = kls_store::now_ms();
+                                    ui.spacing_mut().item_spacing.y = 6.0;
+                                    for a in rows {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(kit::mono(&clock(now, a.at), 12.0, p.muted))
+                                                .on_hover_text(fmt::when(a.at));
+                                            ui.label(RichText::new(&a.kind).size(13.0));
                                             ui.label(
-                                                RichText::new(&a.detail_json)
-                                                    .size(12.0)
-                                                    .color(p.muted),
+                                                RichText::new(&a.actor).size(13.0).color(p.muted),
                                             );
-                                        }
-                                    });
+                                            if a.detail_json != "{}" {
+                                                ui.label(
+                                                    RichText::new(&a.detail_json)
+                                                        .size(12.0)
+                                                        .color(p.muted),
+                                                );
+                                            }
+                                        });
+                                    }
                                 }
                             }
                         }
-                    }
-                });
-        });
+                    });
+            });
         if close {
             self.drawer = None;
         }
     }
 
-    fn new_card_dialog(&mut self, ctx: &egui::Context, model: &Model) {
-        let Some(mut e) = self.new_card.take() else {
+    fn new_card_dialog(&mut self, ctx: &egui::Context, model: &Model, facets: &Facets) {
+        let Some(e) = &mut self.new_card else {
             return;
         };
-        let mut open = true;
-        let mut done = false;
-        egui::Window::new(icons::label(icons::PLUS, "New card"))
-            .collapsible(false)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                let p = palette(ui.ctx());
-                egui::Grid::new("new-card")
-                    .num_columns(2)
-                    .spacing([12.0, 8.0])
-                    .show(ui, |ui| {
-                        ui.label(kit::caps("Title", p.muted));
-                        ui.text_edit_singleline(&mut e.title);
-                        ui.end_row();
-                        ui.label(kit::caps("Status", p.muted));
-                        status_combo(ui, "new-status", &mut e.status);
-                        ui.end_row();
-                        ui.label(kit::caps("Priority", p.muted));
-                        ui.add(egui::Slider::new(
-                            &mut e.priority,
-                            domain::PRIORITY_MIN..=domain::PRIORITY_MAX,
-                        ));
-                        ui.end_row();
-                        ui.label(kit::caps("Labels", p.muted));
-                        ui.add(egui::TextEdit::singleline(&mut e.labels).hint_text("a, b"));
-                        ui.end_row();
-                        ui.label(kit::caps("Assignee", p.muted));
-                        ui.text_edit_singleline(&mut e.assignee);
-                        ui.end_row();
-                        ui.label(kit::caps("Repo", p.muted));
-                        ui.add(egui::TextEdit::singleline(&mut e.repo).hint_text("owner/name"));
-                        ui.end_row();
-                    });
-                ui.label(kit::caps("Body", p.muted));
-                ui.add(egui::TextEdit::multiline(&mut e.body).desired_rows(6));
-                tabs::ticket_gaps(ui, &domain::rules::ticket_issues(&e.title, &e.body));
-                let ok = !e.title.trim().is_empty();
-                let create = ui
-                    .add_enabled_ui(ok, |ui| {
-                        theme::primary_button(ui, &icons::label(icons::PLUS, "Create"))
-                    })
-                    .inner;
-                if create.clicked() {
-                    let draft = CardDraft {
-                        title: e.title.clone(),
-                        body: e.body.clone(),
-                        status: e.status.clone(),
-                        priority: e.priority,
-                        labels: split_labels(&e.labels),
-                        assignee: e.assignee.clone(),
-                        repo: e.repo.clone(),
-                        ..Default::default()
-                    };
-                    model.act(move |m| async move {
-                        let c = m.core().create_card(draft, OWNER).await?;
-                        m.go(crate::Screen::Board, Some(c.id.clone()));
-                        Ok(Some(Notice::Info(format!("Created {}", c.key))))
-                    });
-                    done = true;
-                }
+        let act = Dialog::new("new_card", icons::PLUS, "New card")
+            .width(640.0)
+            .show(ctx, |d| {
+                let first = d.opened;
+                d.body(|ui| e.new_card_ui(ui, facets, first));
+                let (say, ready) = form::new_card_foot(e);
+                d.foot(
+                    Foot::new("Create card")
+                        .icon(icons::PLUS)
+                        .say(say)
+                        .ready(ready),
+                )
             });
-        if open && !done {
-            self.new_card = Some(e);
+        if act == Act::Go
+            && let Some(draft) = e.draft()
+        {
+            model.act(move |m| async move {
+                let c = m.core().create_card(draft, OWNER).await?;
+                m.go(crate::Screen::Board, Some(c.id.clone()));
+                Ok(Some(Notice::Info(format!("Created {}", c.key))))
+            });
+        }
+        if act != Act::None {
+            self.new_card = None;
         }
     }
 }
 
-fn send_ui(ui: &mut egui::Ui, model: &Model, d: &mut Drawer, card: &Card) {
+/// The drawer's top line; true when Close was clicked.
+fn drawer_head(ui: &mut egui::Ui, model: &Model, card: &Card) -> bool {
     let p = palette(ui.ctx());
+    let mut close = false;
+    egui::Frame::new()
+        .inner_margin(egui::Margin {
+            left: 18,
+            right: 12,
+            top: 12,
+            bottom: 0,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.set_min_height(28.0);
+                ui.spacing_mut().item_spacing.x = 12.0;
+                ui.label(kit::mono(&card.key, 13.0, p.gold_text));
+                ui.label(
+                    RichText::new(format!("Version {}", card.version))
+                        .size(13.0)
+                        .color(p.muted),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let x = egui::Button::new(RichText::new(icons::X).size(15.0).color(p.muted))
+                        .frame(false)
+                        .min_size(egui::vec2(28.0, 28.0));
+                    close = ui.add(x).on_hover_text("Close").clicked();
+                    if kit::link(ui, "Copy link", p.text).clicked() {
+                        ui.ctx()
+                            .copy_text(format!("keleustes://board/{}", card.key));
+                    }
+                    if kit::link(ui, "Events", p.text).clicked() {
+                        model.go(crate::Screen::Events, Some(format!("card:{}", card.id)));
+                    }
+                    if !card.pr_url.is_empty()
+                        && kit::link(ui, "Pull request", p.text)
+                            .on_hover_text(&card.pr_url)
+                            .clicked()
+                    {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(&card.pr_url));
+                    }
+                });
+            });
+        });
+    close
+}
+
+/// The drawer's bottom line: what is unsaved, Delete and Save. True when
+/// the card was deleted.
+fn drawer_foot(ui: &mut egui::Ui, model: &Model, d: &mut Drawer, card: &Card) -> bool {
+    let p = palette(ui.ctx());
+    let dirty = d.draft.dirty();
+    if dirty && !d.draft.error.is_empty() {
+        ui.add(egui::Label::new(RichText::new(&d.draft.error).size(13.0).color(p.red)).wrap());
+        ui.add_space(8.0);
+    }
+    let (say, ready) = d.draft.foot(card);
+    let mut gone = false;
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.set_height(HEIGHT);
+        ui.spacing_mut().item_spacing.x = 12.0;
+        if d.confirm_delete {
+            let b = form::tall_button(&p, "Keep");
+            if ui.add(b).clicked() {
+                d.confirm_delete = false;
+            }
+            let b = egui::Button::new(weight("Delete card", 600.0).color(p.red))
+                .fill(egui::Color32::TRANSPARENT)
+                .stroke(egui::Stroke::new(1.0, p.red))
+                .min_size(egui::vec2(0.0, HEIGHT));
+            if ui.add(b).clicked() {
+                let (id, v) = (card.id.clone(), card.version);
+                model.act(move |m| async move {
+                    m.core().delete_card(&id, v, OWNER).await?;
+                    Ok(Some(Notice::Info("Card deleted".into())))
+                });
+                gone = true;
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new("Delete this card?").truncate());
+            });
+            return;
+        }
+        let (fill, fg) = if ready {
+            (p.gold, p.on_gold)
+        } else {
+            (p.panel, p.muted)
+        };
+        let b = egui::Button::new(weight("Save", 600.0).color(fg))
+            .fill(fill)
+            .stroke(egui::Stroke::new(1.0, if ready { p.gold } else { p.line }))
+            .min_size(egui::vec2(76.0, HEIGHT));
+        if ui.add_enabled(ready, b).clicked()
+            && let Some((base, patch, slot)) = d.draft.begin()
+        {
+            let id = card.id.clone();
+            model.act(move |m| async move {
+                let r = m.core().update_card(&id, base, patch, OWNER).await;
+                let kept = r.as_ref().map(Clone::clone).map_err(|e| format!("{e:#}"));
+                *slot.lock().unwrap() = Some(kept);
+                r?;
+                Ok(Some(Notice::Info("Card saved".into())))
+            });
+        }
+        if kit::link(ui, "Delete card", p.red).clicked() {
+            d.confirm_delete = true;
+        }
+        if dirty && !d.draft.busy() && kit::link(ui, "Undo all", p.text).clicked() {
+            d.draft.undo_all();
+        }
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.add(egui::Label::new(RichText::new(say).size(13.0).color(p.muted)).wrap());
+        });
+    });
+    gone
+}
+
+/// A session on a node that works on the card as it is saved.
+fn session_spec(card: &Card) -> DispatchSpec {
+    DispatchSpec {
+        kind: "session".into(),
+        repo: card.repo.clone(),
+        branch: card.branch.clone(),
+        prompt: domain::card_prompt(card),
+        card_id: card.id.clone(),
+        mode: "agent".into(),
+        ..Default::default()
+    }
+}
+
+fn send_ui(ui: &mut egui::Ui, model: &Model, d: &mut Drawer, card: &Card) {
     let snap = model.snapshot();
     let rc: Vec<(String, String)> = snap
         .nodes
@@ -1432,71 +1299,52 @@ fn send_ui(ui: &mut egui::Ui, model: &Model, d: &mut Drawer, card: &Card) {
         })
         .map(|n| {
             let c = &n.host.capabilities;
-            let mut caps = vec![n.host.os.clone(), "rc".to_string()];
+            let mut about = vec![n.name.clone(), n.host.os.clone()];
             if c.gh_authenticated {
-                caps.push("gh".into());
+                about.push("GitHub CLI signed in".into());
             }
-            (n.id.clone(), format!("{} — {}", n.name, caps.join(", ")))
+            (n.id.clone(), about.join(" · "))
         })
         .collect();
-    kit::field(ui, "Send to a node", |ui| {
-        if rc.is_empty() {
-            ui.label(
-                RichText::new(icons::label(icons::PLUGS_CONNECTED, "No rc node")).color(p.muted),
-            )
-            .on_hover_text("Start `belai rc` on a joined host");
-            return;
-        }
-        if d.node
-            .as_ref()
-            .is_none_or(|n| !rc.iter().any(|(id, _)| id == n))
-        {
-            d.node = Some(rc[0].0.clone());
-        }
-        ui.horizontal_wrapped(|ui| {
-            let current = d.node.clone().unwrap_or_default();
-            let name = rc
-                .iter()
-                .find(|(id, _)| *id == current)
-                .map(|(_, n)| n.clone())
-                .unwrap_or_default();
-            egui::ComboBox::from_id_salt("send-node")
-                .selected_text(name)
-                .show_ui(ui, |ui| {
-                    for (id, n) in &rc {
-                        ui.selectable_value(&mut d.node, Some(id.clone()), n);
-                    }
-                });
-            if theme::primary_button(ui, &icons::label(icons::PAPER_PLANE_TILT, "Start session"))
-                .clicked()
-            {
-                let node = current;
-                let card = card.clone();
-                model.act(move |m| async move {
-                    let spec = DispatchSpec {
-                        kind: "session".into(),
-                        repo: card.repo.clone(),
-                        branch: card.branch.clone(),
-                        prompt: domain::card_prompt(&card),
-                        card_id: card.id.clone(),
-                        mode: "agent".into(),
-                        ..Default::default()
-                    };
-                    let core = m.core();
-                    let dispatch = core.gateway()?.dispatch(&node, spec).await?;
-                    core.note_card_dispatch(&card, &node, &dispatch).await?;
-                    if matches!(card.status.as_str(), "triage" | "backlog" | "todo") {
-                        // Best effort: a concurrent edit just leaves the column as it is.
-                        let _ = core.move_card(&card.id, card.version, "doing", OWNER).await;
-                    }
-                    Ok(Some(Notice::Info(format!(
-                        "Sent {} to a session",
-                        card.key
-                    ))))
-                });
-            }
-        });
+    let none = rc.is_empty();
+    if d.node
+        .as_ref()
+        .is_none_or(|n| !rc.iter().any(|(id, _)| id == n))
+    {
+        d.node = rc.first().map(|(id, _)| id.clone());
+    }
+    let mut node = d.node.clone().unwrap_or_default();
+    let sent = form::block(ui, "Send to a node", |ui| {
+        let label = icons::label(icons::TERMINAL_WINDOW, "Start session");
+        form::with_button(ui, &label, 136.0, |ui, w| {
+            Field::new("Node")
+                .width(w)
+                .hint("No node")
+                .disabled_if(
+                    none,
+                    "No online node takes remote sessions. Start belai rc on a joined host.",
+                )
+                .select(ui, &mut node, &rc);
+            !none
+        })
     });
+    d.node = Some(node.clone()).filter(|n| !n.is_empty());
+    if sent {
+        let card = card.clone();
+        model.act(move |m| async move {
+            let core = m.core();
+            let dispatch = core.gateway()?.dispatch(&node, session_spec(&card)).await?;
+            core.note_card_dispatch(&card, &node, &dispatch).await?;
+            if matches!(card.status.as_str(), "triage" | "backlog" | "todo") {
+                // Best effort: a concurrent edit just leaves the column as it is.
+                let _ = core.move_card(&card.id, card.version, "doing", OWNER).await;
+            }
+            Ok(Some(Notice::Info(format!(
+                "Sent {} to a session",
+                card.key
+            ))))
+        });
+    }
 }
 
 /// A lane's accent (the line under its header).
@@ -1539,38 +1387,24 @@ fn move_act(model: &Model, c: &Card, to: &'static str) {
     });
 }
 
+fn set_priority(model: &Model, c: &Card, to: i32) {
+    let (id, v) = (c.id.clone(), c.version);
+    model.act(move |m| async move {
+        let p = CardPatch {
+            priority: Some(to),
+            ..Default::default()
+        };
+        m.core().update_card(&id, v, p, OWNER).await?;
+        Ok(None)
+    });
+}
+
 fn dismiss_act(model: &Model, c: &Card) {
     let (id, v) = (c.id.clone(), c.version);
     model.act(move |m| async move {
         m.core().dismiss_card(&id, v, "", OWNER).await?;
         Ok(None)
     });
-}
-
-fn combo(ui: &mut egui::Ui, icon: &str, any: &str, value: &mut String, options: &[String]) {
-    let text = if value.is_empty() {
-        format!("{icon}  {any}")
-    } else {
-        format!("{icon}  {value}")
-    };
-    egui::ComboBox::from_id_salt(("board-filter", any))
-        .selected_text(text)
-        .show_ui(ui, |ui| {
-            ui.selectable_value(value, String::new(), any);
-            for o in options {
-                ui.selectable_value(value, o.clone(), o);
-            }
-        });
-}
-
-fn status_combo(ui: &mut egui::Ui, id: &str, value: &mut String) {
-    egui::ComboBox::from_id_salt(id)
-        .selected_text(title_case(value))
-        .show_ui(ui, |ui| {
-            for s in STATUSES {
-                ui.selectable_value(value, s.to_string(), title_case(s));
-            }
-        });
 }
 
 /// The right rail when no card is open: what waits on you on the board.
@@ -1732,6 +1566,22 @@ mod tests {
     }
 
     #[test]
+    fn a_session_works_on_the_saved_card() {
+        let mut c = card("K-1", "Alpha", 1, 30);
+        c.id = "c1".into();
+        c.branch = "fix/a".into();
+        let s = session_spec(&c);
+        assert_eq!((s.kind.as_str(), s.mode.as_str()), ("session", "agent"));
+        assert_eq!((s.repo.as_str(), s.branch.as_str()), ("acme/api", "fix/a"));
+        assert_eq!(s.card_id, "c1");
+        assert_eq!(
+            s.prompt,
+            "Work on board card K-1: Alpha\n\nLabels: bug".to_string()
+        );
+        assert!(s.cwd.is_empty() && s.model.is_empty());
+    }
+
+    #[test]
     fn filters_and_sort() {
         let a = card("K-1", "Alpha", 1, 30);
         let mut b = card("K-2", "beta login", 3, 10);
@@ -1770,7 +1620,6 @@ mod tests {
         );
         sort_cards(&mut v, SortKey::Title, false);
         assert_eq!(v[0].title, "Alpha");
-        assert_eq!(split_labels(" a, ,b "), vec!["a", "b"]);
         assert_eq!(title_case("review"), "Review");
     }
 }
