@@ -182,7 +182,7 @@ impl Pick {
                         "Continues there; the original stays here.".into()
                     }
                 });
-                d.foot(Foot::new("Teleport").say(say).ready(why.is_none()))
+                d.foot(Foot::new("Teleport").say(super::settings::sentence(&say)).ready(why.is_none()))
             },
         );
         match act {

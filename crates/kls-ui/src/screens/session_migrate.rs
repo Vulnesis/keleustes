@@ -82,7 +82,11 @@ impl Pick {
                 let say = why
                     .clone()
                     .unwrap_or_else(|| "Starts a new session. The original stays as it is.".into());
-                d.foot(Foot::new("Migrate").say(say).ready(why.is_none()))
+                d.foot(
+                    Foot::new("Migrate")
+                        .say(super::settings::sentence(&say))
+                        .ready(why.is_none()),
+                )
             });
         match act {
             Act::Go => Some(Some(self.request())),

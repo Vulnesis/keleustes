@@ -1612,7 +1612,7 @@ fn zones() -> &'static [String] {
 }
 
 /// "must be a number" as "Must be a number."
-fn sentence(text: &str) -> String {
+pub(super) fn sentence(text: &str) -> String {
     let mut c = text.trim().chars();
     let Some(first) = c.next() else {
         return String::new();

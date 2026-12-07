@@ -1006,6 +1006,14 @@ impl Screen {
                     }
                 } else {
                     kit::empty(ui, icons::FUNNEL, "No matches");
+                    // Sessions found by a scan are mostly idle, so Live hides them.
+                    if self.state_filter != StateFilter::All
+                        && ui
+                            .button(icons::label(icons::LIST, "Show every state"))
+                            .clicked()
+                    {
+                        self.state_filter = StateFilter::All;
+                    }
                     if data.more {
                         self.more_ui(ui);
                     }
