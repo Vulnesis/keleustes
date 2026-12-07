@@ -44,13 +44,15 @@ pub const KINDS: [ConnectorKind; 10] = [
         id: "slack",
         label: "Slack",
         fields: &["botToken"],
-        optional: &[],
+        // Socket Mode, to take replies (docs/chat.md).
+        optional: &["appToken"],
     },
     ConnectorKind {
         id: "discord",
         label: "Discord",
-        fields: &["url"],
-        optional: &[],
+        // A webhook address, or a bot to take replies (docs/chat.md).
+        fields: &[],
+        optional: &["url", "botToken"],
     },
     ConnectorKind {
         id: "google_chat",
@@ -62,7 +64,8 @@ pub const KINDS: [ConnectorKind; 10] = [
         id: "teams",
         label: "Microsoft Teams",
         fields: &["url"],
-        optional: &[],
+        // Of the outgoing webhook that sends replies.
+        optional: &["securityToken"],
     },
     ConnectorKind {
         id: "webhook",
@@ -175,6 +178,9 @@ pub fn encode(kind_id: &str, fields: &[(String, SecretString)]) -> Result<Secret
     }
     if let Some(missing) = k.fields.iter().find(|f| !o.contains_key(**f)) {
         return Err(format!("fill in {missing}"));
+    }
+    if o.is_empty() {
+        return Err(format!("fill in {}", k.optional.join(" or ")));
     }
     let s = Value::Object(o).to_string();
     if s.len() > MAX_BYTES {

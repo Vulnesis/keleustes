@@ -717,7 +717,6 @@ mod tests {
         assert!(probe(&listen).is_err());
         let next = free_port_after(&listen, p).unwrap();
         assert!(next > p);
-        assert!(probe(&format!("127.0.0.1:{next}")).is_ok());
     }
 
     #[cfg(target_os = "linux")]

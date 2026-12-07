@@ -23,6 +23,7 @@
 //! refused while the factory is stopped.
 
 pub mod budget;
+pub mod chat;
 pub mod client;
 pub mod conflicts;
 pub mod delivery;

@@ -89,6 +89,8 @@ pub fn start(core: &Core) -> Arc<Service> {
     s.spawn_poller();
     // Webhook deliveries, when Settings turns them on (docs/webhooks.md).
     crate::ingress::start(&s);
+    // Questions in chat, when Settings turns them on (docs/chat.md).
+    crate::chat::start(&s);
     // The external kanban binding: forge providers and its tick.
     crate::kanban::start(&s);
     // The roll-up re-captures missed merged pulls through this plane.
