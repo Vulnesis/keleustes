@@ -1340,7 +1340,7 @@ mod accepted;
 pub mod models;
 
 pub use accepted::{
-    ACCEPTED, accepted_files, activate, apply_text, check, delete, load, restore, working,
+    ACCEPTED, accepted_files, activate, apply_text, check, delete, load, previous, restore, working,
 };
 
 #[cfg(test)]

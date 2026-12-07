@@ -184,11 +184,14 @@ async fn check_known(core: &Core, path: &str, text: &str, known_id: Option<&str>
     Ok(())
 }
 
-/// What a save replaces: the file as it is in the folder (a broken edit
-/// too), or with `library.files` off the version in force.
-async fn current(core: &Core, root: &Path, on: bool, path: &str) -> Result<Option<String>> {
-    if on {
-        return Ok(std::fs::read_to_string(root.join(path)).ok());
+/// What a change replaces: the file as it is in the folder (a broken edit
+/// too), or with `library.files` off the version in force. The folder is
+/// brought up to date first, so a save made in the app a moment ago counts.
+/// The caller holds [`PASS`].
+async fn current(core: &Core, path: &str) -> Result<Option<String>> {
+    if enabled(core).await {
+        pass_locked(core, true).await?;
+        return Ok(std::fs::read_to_string(root(core).await.join(path)).ok());
     }
     working(core, path).await
 }
@@ -216,13 +219,17 @@ pub async fn apply_text(
 ) -> Result<Report> {
     writable(path)?;
     let _one = PASS.lock().await;
-    let root = root(core).await;
-    let on = enabled(core).await;
-    let now = current(core, &root, on, path).await?;
+    let now = current(core, path).await?;
     expect(path, now.as_deref(), expected)?;
+    put(core, path, text, now).await
+}
+
+/// [`apply_text`] over `now`, by a caller holding [`PASS`].
+async fn put(core: &Core, path: &str, text: &str, now: Option<String>) -> Result<Report> {
+    let root = root(core).await;
     let known = known_id(core, path).await?;
     check_known(core, path, text, known.as_deref()).await?;
-    if !on {
+    if !enabled(core).await {
         return apply_off(core, path, text, known).await;
     }
     // A text refused before can be fine now (its agent exists): try it.
@@ -279,16 +286,15 @@ pub(super) fn only_files(path: &str) -> bool {
 pub async fn delete(core: &Core, path: &str, expected: Option<&str>) -> Result<Report> {
     writable(path)?;
     let _one = PASS.lock().await;
-    let root = root(core).await;
-    let on = enabled(core).await;
-    expect(
-        path,
-        current(core, &root, on, path).await?.as_deref(),
-        expected,
-    )?;
-    if on {
-        remove_file(&root, path);
-        return pass_locked(core, true).await;
+    expect(path, current(core, path).await?.as_deref(), expected)?;
+    if enabled(core).await {
+        remove_file(&root(core).await, path);
+        let rep = pass_locked(core, true).await?;
+        // Not deletable now (a workflow with active runs): it is back.
+        if let Some((_, why)) = rep.refused.iter().find(|(p, _)| p == path) {
+            bail!("{why}");
+        }
+        return Ok(rep);
     }
     let mut rep = Report::default();
     if let Some(h) = held(core).await?.into_iter().find(|h| h.path == path)
@@ -303,21 +309,24 @@ pub async fn delete(core: &Core, path: &str, expected: Option<&str>) -> Result<R
     Ok(rep)
 }
 
-/// Goes back one version: from an edit that is not in force to the version
-/// that is, otherwise to the version before it.
+/// The text [`restore`] puts back at `path`, which holds `now`: from an edit
+/// that is not in force to the version that is, otherwise the version
+/// before it.
+pub async fn previous(core: &Core, path: &str, now: Option<&str>) -> Result<String> {
+    let none = || anyhow!("{path} has no earlier version");
+    let a = core.store().accepted(path).await?.ok_or_else(none)?;
+    if now.is_some_and(|t| sha(t) != a.sha256) {
+        return Ok(a.text);
+    }
+    a.prev_text.ok_or_else(none)
+}
+
+/// Goes back one version ([`previous`]). `expected` as in [`apply_text`].
 pub async fn restore(core: &Core, path: &str, expected: Option<&str>) -> Result<Report> {
-    let a = core
-        .store()
-        .accepted(path)
-        .await?
-        .ok_or_else(|| anyhow!("{path} has no earlier version"))?;
-    let on = enabled(core).await;
-    let now = current(core, &root(core).await, on, path).await?;
-    let text = if now.is_some_and(|t| sha(&t) != a.sha256) {
-        a.text
-    } else {
-        a.prev_text
-            .ok_or_else(|| anyhow!("{path} has no earlier version"))?
-    };
-    apply_text(core, path, &text, expected).await
+    writable(path)?;
+    let _one = PASS.lock().await;
+    let now = current(core, path).await?;
+    expect(path, now.as_deref(), expected)?;
+    let text = previous(core, path, now.as_deref()).await?;
+    put(core, path, &text, now).await
 }

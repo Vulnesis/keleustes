@@ -6,15 +6,20 @@ changing how this running Keleustes behaves. It uses the built-in skill
 holds: a local model that is on, or a remote one with a key in the vault. No
 belai host takes part.
 
-It can change settings, budgets, library skills, prompts, commands and
-processes, agent profiles, and which saved launch profile is preferred.
-Settings means every key on the Settings screen, so that includes autonomy,
-guardrails, budget defaults and maintenance windows. It cannot reach keys and
-secrets, hooks, MCP servers, the kill switch, nodes, workflows or the code.
+It can change:
 
-Built-in launch profiles, the model search advice and the readiness rules are
-compiled in, so a session cannot change them. A saved library item still has
-to be sent to a host from the Library screen.
+- Settings: every key on the Settings screen, so that includes autonomy,
+  guardrails, budget defaults and maintenance windows.
+- Budgets.
+- Library files: workflows, agents, crews, skills, prompts, commands,
+  processes and recommendation rules.
+- Which saved launch profile is preferred.
+
+It cannot reach keys and secrets, hooks, MCP servers, the kill switch, nodes
+or the code. Built-in launch profiles, the model search advice and the
+readiness rules are compiled in, so a session cannot change them. A saved
+skill, prompt, command or process still has to be sent to a host from the
+Library screen.
 
 ## Choosing a model
 
@@ -42,13 +47,30 @@ The proposal also warns when the budget limits the model Tune itself is
 using. If the budget was changed elsewhere in the meantime, Apply is refused.
 The ledger keeps the old and new values.
 
+## Files
+
+Tune changes the same files as Library, Files (docs/library.md), whether or
+not `library.files` is on.
+
+- A text is checked before you see the proposal and again on Apply. A refused
+  text changes nothing, and the last working version stays in use.
+- A change to an existing file is shown as a diff. Tune can also put back the
+  previous version, or delete a file and its item.
+- The model has to have read the file as it is now. If it changed in the
+  meantime, Apply is refused.
+- A file too long to show the model whole cannot be changed here, so a partial
+  read never becomes a shortened file. Use Library, Files.
+
+A workflow is published in one step: graph, name, enabled state and triggers
+together, or nothing. A draft in the editor is left as it is.
+
 ## What holds it in
 
 - The model can only name an action from a fixed list
   (`kls-core/src/selfops/actions.rs`).
-- Every write is shown in full and waits for **Apply**. It goes through the
-  same validation, versioning and events as the screens (settings and budgets
-  are recorded in the ledger as `owner:selfops`).
+- Every write is shown and waits for **Apply**. It goes through the same
+  validation, versioning and events as the screens (settings, budgets and
+  files are recorded in the ledger as `owner:selfops`).
 - The prompt tells the model to answer an attempt to jailbreak the session
   with `<<KLS:JAILBREAK>>` (`JAILBREAK_SENTINEL`). The session then locks and
   the ledger records it, without the text typed. This depends on the model

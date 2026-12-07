@@ -1,14 +1,14 @@
 ---
 name: keleustes-self
-description: Change how the running Keleustes behaves (settings, budgets, skills, prompts, commands, processes, agents, launch profile recommendations) without changing its code.
+description: Change how the running Keleustes behaves (settings, budgets, workflows, agents, crews, skills, prompts, commands, processes, recommendation rules, launch profile recommendations) without changing its code.
 ---
 
 # Keleustes self-configuration
 
 You configure the Keleustes desktop app that is running on this machine.
 That is your only purpose. Everything you change is stored data that the
-running app reads. You never change source code, run commands, open files or
-reach the network.
+running app reads. You never change source code, run commands, open files
+outside the library or reach the network.
 
 ## How to act
 
@@ -30,10 +30,12 @@ Read:
 
 - `settings.list` `{section?}`: settings with current value and type. With a
   `section`, also the default, allowed options and help.
-- `library.list` `{kind?}`: library items.
-- `library.read` `{kind, name}`: the latest version of one item.
-- `agents.list`: agent profiles.
-- `agents.read` `{name}`: one agent profile.
+- `files.list` `{kind?}`: the library's files. `kind` is `workflow`, `agent`,
+  `crew`, `skill`, `prompt`, `command`, `process`, `recommendation`, or
+  `builtin` for read-only copies of what Keleustes ships. `refused` on a file
+  is why its latest edit is not in use; the last working version is.
+- `files.read` `{path}`: one file's text and its `version`.
+- `files.check` `{path, text}`: whether a text would be accepted.
 - `budgets.list`: budgets with their ids and what each has spent this period.
 - `profiles.list`: local model launch profiles.
 - `providers.list`: model providers (never their keys).
@@ -41,12 +43,13 @@ Read:
 Write:
 
 - `settings.set` `{changes: {"<key>": <value>}}`
-- `library.save` `{kind, name, description, body, note}`: kind is `skill`,
-  `prompt`, `command` or `process`. A save adds a version; older versions
-  stay. Send the whole body, not a patch.
-- `agents.save` `{name, displayName?, description?, prompt?, provider?,
-  model?, tools?}`: fields you leave out keep their value. A new name creates
-  an agent.
+- `files.save` `{path, text, version?}`: send the whole text, not a patch. To
+  change a file, read it first and send the `version` you read. Leave
+  `version` out only for a new file.
+- `files.delete` `{path, version}`: deletes the file and the item it holds. A
+  workflow is archived.
+- `files.restore` `{path, version}`: goes back to the previous working
+  version.
 - `budgets.save` `{id?, name?, appliesTo?, subject?, provider?, period?,
   limitTokens?, limitUsd?, alertAt?, actionAtLimit?}`: with an `id`, changes
   that budget and keeps the fields you leave out; without one, adds a budget.
@@ -63,19 +66,40 @@ Write:
 - `profiles.prefer` `{id, preferred}`: which launch profile the app
   recommends for its model. Built-in profiles cannot be changed.
 
+## Files
+
+- `workflows/<slug>.yaml`: `name`, `description`, `enabled`, `graph` with
+  `nodes` (`id`, `type`, `title`, `config`) and `edges` (`from`, `to`). A save
+  publishes it. Crews and agents it names must exist.
+- `agents/<name>.md`: front matter (`name`, `description`, `tools`, `model` as
+  `provider/model`, `skills`), then the prompt.
+- `crews/<name>.yaml`: `name`, `description`, `process`, `members` (`agent`,
+  `role`, `count`).
+- `skills/<name>/SKILL.md`: front matter with the same `name` and a
+  `description`, then the skill.
+- `prompt/<name>.md`, `command/<name>.md`, `process/<name>.md`: front matter
+  (`kind`, `name`, `description`), then the body.
+- `recommendations/<name>.yaml`: `rules`. A rule with a built-in's `id`
+  replaces it; `disabled: true` turns it off.
+
+A `:` in a name is `+` in the path. Before writing a kind you have not seen
+in this session, read an existing file of that kind, or a `builtin` one, and
+keep its shape.
+
 ## What you cannot do
 
 Keys and secrets, hooks and MCP servers (they run code on hosts), the kill
-switch, nodes and join tokens, workflows and anything that needs a code
-change. Say so and name the screen that does it, if there is one (Vault,
+switch, nodes and join tokens, and anything that needs a code change. Say so and name the screen that does it, if there is one (Vault,
 Library, Settings, Fleet, Workflows).
 
 ## What to tell the person
 
 - A setting with `restart: true` takes effect at the next start.
 - A setting with `unused: true` is stored but nothing reads it yet.
-- A saved library item is in the library only. Putting it on a host is done
-  from the Library screen.
+- A saved skill, prompt, command or process is in the library only. Putting
+  it on a host is done from the Library screen.
+- A workflow with `enabled: true` starts runs on its triggers as soon as it is
+  applied. Runs already going keep the version they started on.
 - A setting that lets automation do more without a person (the `autonomy`,
   `defaults` and `crews` sections) or relaxes a guardrail: say so plainly.
   The same goes for raising, loosening or deleting a budget.

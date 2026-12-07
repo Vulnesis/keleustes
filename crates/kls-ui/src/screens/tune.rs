@@ -176,7 +176,7 @@ impl Screen {
                 .and_then(|(id, local)| choices.iter().find(|c| c.id == *id && c.local == *local))
         };
         ui.label(
-            "Change settings, budgets, skills, prompts, agents and model recommendations by \
+            "Change settings, budgets, workflows, agents, skills and recommendations by \
              asking. Nothing is written until you apply it.",
         );
         ui.add_space(8.0);
@@ -223,7 +223,7 @@ impl Screen {
         {
             ui.label(
                 RichText::new(format!(
-                    "What the session reads (settings, budgets, skills, agent prompts) is sent to {}.",
+                    "What the session reads (settings, budgets, workflows, agents, skills) is sent to {}.",
                     c.name
                 ))
                 .size(12.0)
