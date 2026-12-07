@@ -36,14 +36,14 @@ pub struct Screen {
     /// costs tokens.
     provider: Option<(String, bool)>,
     input: String,
-    /// The host name typed to confirm the pending change.
+    /// The name typed to confirm the pending change.
     typed: String,
 }
 
 #[derive(Clone)]
 enum Turn {
     Send(String),
-    /// Apply or reject, with the host name typed for it.
+    /// Apply or reject, with the name typed for it.
     Decide(bool, String),
 }
 
@@ -227,7 +227,7 @@ impl Screen {
         {
             ui.label(
                 RichText::new(format!(
-                    "What the session reads (settings, budgets, workflows, agents, skills, host names and their settings) is sent to {}.",
+                    "What the session reads (settings, budgets, workflows, agents, skills, hooks, MCP servers without their values, host names and their settings) is sent to {}.",
                     c.name
                 ))
                 .size(12.0)
@@ -344,7 +344,7 @@ impl Screen {
                         ui.horizontal(|ui| {
                             let apply = ui
                                 .add_enabled(ok, egui::Button::new("Apply"))
-                                .on_disabled_hover_text("Type the host name")
+                                .on_disabled_hover_text("Type the name")
                                 .clicked();
                             if apply || kit::ghost_button(ui, "Reject").clicked() {
                                 let typed = std::mem::take(&mut self.typed);

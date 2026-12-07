@@ -14,6 +14,7 @@ mod actions;
 mod budgets;
 mod files;
 mod hosts;
+mod installs;
 mod provider;
 #[cfg(test)]
 mod tests;

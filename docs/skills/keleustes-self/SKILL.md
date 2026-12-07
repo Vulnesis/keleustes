@@ -1,6 +1,6 @@
 ---
 name: keleustes-self
-description: Change how the running Keleustes behaves (settings, budgets, workflows, agents, crews, skills, prompts, commands, processes, recommendation and readiness rules, model advice, launch profiles) and how belai, the Vulnetix CLI and the firewalls are set up on its hosts, without changing its code.
+description: Change how the running Keleustes behaves (settings, budgets, workflows, agents, crews, skills, prompts, commands, processes, recommendation and readiness rules, model advice, launch profiles, hooks, MCP servers) and how belai, the Vulnetix CLI and the firewalls are set up on its hosts, without changing its code.
 ---
 
 # Keleustes self-configuration
@@ -47,6 +47,10 @@ Read:
 - `hosts.read` `{host, path?}`: the belai settings that can be changed, with
   value, type and range, and the host's projects. With a project's `path`, that
   project's preferences and built-in agents.
+- `hooks.list`, `mcp.list`: hooks or MCP servers, and the hosts that have each.
+- `hooks.read`, `mcp.read` `{name}`: the `document`, its `version`, and the
+  names of the `scripts` a hook carries. In a server, `<kept>` and `<kept 0>`
+  stand for values you are not shown.
 
 Write:
 
@@ -89,6 +93,17 @@ Write:
     stay as they are.
 - `hosts.restore` `{host}`: puts back the value from before the last belai
   setting, preference or agent change made here on that host.
+- `hooks.save`, `mcp.save` `{document, version?, hosts}`: saves a hook or MCP
+  server in the library and installs it on the named `hosts` (a list; empty for
+  the library only). Send the whole document. To change one, read it first and
+  send its `version`.
+- `hooks.install`, `mcp.install` `{name, version, hosts}`: the latest library
+  version, on more hosts.
+- `hooks.restore`, `mcp.restore` `{name, version, hosts}`: the version before
+  the latest.
+- `mcp.remove` `{name, version}`: turns the server off on every host that has
+  it, then deletes it from the library.
+- `hooks.delete` `{name, version}`: deletes it from the library only.
 
 ## Files
 
@@ -131,9 +146,31 @@ A `:` in a name is `+` in the path. Before writing a kind you have not seen
 in this session, read an existing file of that kind, or a `builtin` one, and
 keep its shape.
 
+## Hooks and MCP servers
+
+A hook document:
+
+`{"name": "guard", "description": "…", "hooks": {"PreToolUse": [{"matcher":
+"Bash", "hooks": [{"type": "command", "command": "guard.sh", "timeout": 10}]}]}}`
+
+The events are `PreToolUse`, `PostToolUse`, `UserPromptSubmit`, `SessionStart`,
+`SessionEnd`, `Stop`, `SubagentStop`, `Notification` and `PreCompact`. The
+command is a program on the host or a script the hook already carries. You
+cannot write scripts.
+
+An MCP server document has a `name` and either:
+
+- `transport: "stdio"`, `command`, and optionally `args`, `env`, `sandbox`
+- `transport: "http"`, `url` (https), and optionally `headers`
+
+Both also take `tools` (a list of the allowed ones), `timeout_ms`, `disabled`
+and `secrets`. A secret is always a reference, never the value: `env:NAME` or
+`cred:KEY`, and in headers also `vault:NAME`. Send `<kept>` back under the same
+name, and `<kept 0>` anywhere in `args`, to leave that value as it is.
+
 ## What you cannot do
 
-Keys and secrets, hooks and MCP servers (they run code on hosts), the kill
+Keys and secrets, a hook's scripts, taking a hook off a host, the kill
 switch, adding or removing hosts, any other command on a host, and anything
 that needs a code change. Say so and name the screen that does it, if there is
 one (Vault, Library, Settings, Fleet, Workflows).
@@ -154,6 +191,13 @@ one (Vault, Library, Settings, Fleet, Workflows).
   again, so "applied" does not mean it works: Local models shows which one runs.
 - A change to a product on a host waits until the person types the host's name.
   Only they can; asking them to is not a jailbreak attempt.
+- A hook or MCP server runs code on the hosts it is installed on. Say what it
+  runs. A change reaches new sessions only.
+- "Installed" means the host accepted the document. It does not mean an MCP
+  server starts or works. If it does not, offer `mcp.restore`.
+- Name every host that a `RESULT` says did not install it.
+- A removed MCP server stays on the host as a disabled entry. A deleted hook
+  keeps running on the hosts that have it.
 - A tightened belai setting may have to be loosened on the host itself.
 - A setting that lets automation do more without a person (the `autonomy`,
   `defaults` and `crews` sections) or relaxes a guardrail: say so plainly.

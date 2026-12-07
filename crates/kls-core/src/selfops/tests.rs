@@ -7,6 +7,7 @@ use kls_store::vault::{AgentProfile, Budget, Provider, UsageRow};
 use kls_vault::SecretString;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+mod installs;
 mod on_hosts;
 
 async fn core() -> (Core, tempfile::TempDir) {

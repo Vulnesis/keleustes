@@ -8,7 +8,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::provider::Target;
-use super::{ACTOR, budgets, files, hosts};
+use super::{ACTOR, budgets, files, hosts, installs};
 use crate::Core;
 use crate::audit::config;
 
@@ -32,6 +32,7 @@ enum Write {
     File(Box<files::Change>),
     Budget(Box<budgets::Change>),
     Host(Box<hosts::Change>),
+    Install(Box<installs::Change>),
     Prefer {
         id: String,
         preferred: bool,
@@ -162,6 +163,14 @@ pub async fn run(core: &Core, target: &Target, block: &str) -> Result<Outcome> {
             let (preview, change) = hosts::restore(core, &v).await?;
             propose(action, preview, Write::Host(Box::new(change)))
         }
+        a if a.starts_with("hooks.") || a.starts_with("mcp.") => {
+            match installs::run(core, action, &v).await? {
+                installs::Outcome::Read(result) => read(action, result),
+                installs::Outcome::Write(preview, change) => {
+                    propose(action, preview, Write::Install(Box::new(change)))
+                }
+            }
+        }
         "profiles.list" => {
             crate::llm::providers::ensure_seed_profiles(core).await?;
             let rows: Vec<Value> = store
@@ -224,11 +233,13 @@ pub async fn run(core: &Core, target: &Target, block: &str) -> Result<Outcome> {
 }
 
 impl Pending {
-    /// The host name a person has to type before this can be applied. The
+    /// What a person has to type before this can be applied: the name of the
+    /// host, or of the hook whose scripts go with it. The
     /// model has no way to give it.
     pub fn confirm(&self) -> Option<&str> {
         match &self.write {
             Write::Host(change) => change.confirm(),
+            Write::Install(change) => change.confirm(),
             _ => None,
         }
     }
@@ -251,6 +262,7 @@ impl Pending {
             Write::File(change) => change.apply(core).await,
             Write::Budget(change) => change.apply(core).await,
             Write::Host(change) => change.apply(core, typed).await,
+            Write::Install(change) => change.apply(core).await,
             Write::Prefer { id, preferred } => {
                 let mut p = crate::llm::providers::profile(core, id).await?;
                 p.preferred = *preferred;

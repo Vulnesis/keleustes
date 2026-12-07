@@ -16,8 +16,10 @@ It can change:
   launch profiles (not ones with a custom runtime, which runs any program).
 - belai, the Vulnetix CLI, the package firewall and the AI firewall on your
   hosts ([below](#products-on-hosts)).
+- Hooks and MCP servers, in the library and on your hosts
+  ([below](#hooks-and-mcp-servers)).
 
-It cannot reach keys and secrets, hooks, MCP servers, the kill switch, which
+It cannot reach keys and secrets, a hook's scripts, the kill switch, which
 hosts there are, or the code. A saved skill, prompt, command or process still
 has to be sent to a host from the Library screen.
 
@@ -95,6 +97,36 @@ Project preferences and agents also need `--web-project-settings`.
 
 Running a command of its own on a host and uninstalling a product are not
 available to Tune.
+
+## Hooks and MCP servers
+
+These run code on hosts, so the proposal shows the whole document and the hosts
+it goes to. Applying it is your confirmation of that code.
+
+- The document is checked by belai's rules before you see it. Apply saves a
+  library version, installs exactly that version on the hosts listed, replacing
+  their copy, and reports each host separately. A host that refuses keeps the
+  copy it had.
+- If a host is offline, or the kill switch or (for MCP servers) the A2A
+  blackout is on, nothing is saved.
+- Tune does not write scripts. When a hook carries some, the proposal lists them
+  with their hashes and you type the hook's name to apply it.
+- The model does not see an MCP server's arguments, or literal values in its
+  environment and headers. It sees `<kept>` and can leave the value in place,
+  but not move it to another name. References such as `env:NAME` are shown.
+- Removing an MCP server installs a disabled version on every host that has it.
+  It is deleted from the library only when all of them took it. Otherwise it
+  stays, disabled, and you can remove it again later.
+
+What this cannot do:
+
+- A change reaches new sessions, not ones already running.
+- An MCP server is checked as a document and not started. One that is valid but
+  fails to start still replaces the old one. Ask Tune to go back to the previous
+  version.
+- A removed MCP server stays on the host as a disabled entry.
+- A hook can be replaced, or deleted from the library, but not taken off a host
+  from here.
 
 ## What holds it in
 

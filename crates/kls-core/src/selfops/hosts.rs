@@ -67,7 +67,7 @@ struct Moved {
     to: String,
 }
 
-fn origin() -> Origin {
+pub(super) fn origin() -> Origin {
     Origin::fleet("tune")
 }
 
@@ -76,7 +76,7 @@ fn plan(row: &HostActionRow) -> Plan {
 }
 
 /// The belai host a name or id means.
-async fn host(core: &Core, want: &str) -> Result<Node> {
+pub(super) async fn host(core: &Core, want: &str) -> Result<Node> {
     let mut found: Vec<Node> = belai_hosts(core)
         .await?
         .into_iter()
@@ -90,7 +90,7 @@ async fn host(core: &Core, want: &str) -> Result<Node> {
         .ok_or_else(|| anyhow!("no host {want:?}; hosts.list gives the names"))
 }
 
-async fn belai_hosts(core: &Core) -> Result<Vec<Node>> {
+pub(super) async fn belai_hosts(core: &Core) -> Result<Vec<Node>> {
     let mut nodes = core.store().nodes().await?;
     nodes.retain(|n| n.kind != "broker" && n.revoked_at.is_none());
     Ok(nodes)
