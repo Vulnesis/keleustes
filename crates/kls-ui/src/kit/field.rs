@@ -258,6 +258,7 @@ pub struct Field<'a> {
     fallback: String,
     limit: Option<Limit>,
     focus: bool,
+    masked: bool,
 }
 
 impl<'a> Field<'a> {
@@ -345,6 +346,12 @@ impl<'a> Field<'a> {
     /// Counts an `area`'s text against a real limit.
     pub fn limit(mut self, limit: Limit) -> Self {
         self.limit = Some(limit);
+        self
+    }
+    /// Hides an `area`'s text (a multi-line secret). Put a Show link in its
+    /// bar with `area_with`.
+    pub fn masked(mut self, masked: bool) -> Self {
+        self.masked = masked;
         self
     }
     /// Puts the cursor in the box this frame (a dialog's first frame).
@@ -1052,6 +1059,7 @@ impl<'a> Field<'a> {
                             .id(id)
                             .font(font.clone())
                             .hint_text(hint)
+                            .password(f.masked)
                             .frame(Frame::new().inner_margin(Margin::symmetric(14, 12)))
                             .desired_width(f32::INFINITY)
                             .desired_rows(rows)
@@ -1130,6 +1138,16 @@ pub fn help_line(ui: &mut Ui, text: &str, color: Color32) {
 
 fn edits_id() -> Id {
     Id::unique("kit_field_edits")
+}
+
+/// Drops what egui keeps about the box `id` (its `Response` has it): the
+/// undo history, which holds earlier text, and whether a secret is shown.
+/// Call it when a secret is saved or its dialog closes.
+pub fn forget(ctx: &egui::Context, id: Id) {
+    ctx.data_mut(|d| {
+        d.remove::<egui::text_edit::TextEditState>(id);
+        d.remove::<bool>(id.with("shown"));
+    });
 }
 
 /// Counts an edit, so a dialog knows a click outside would lose something.
