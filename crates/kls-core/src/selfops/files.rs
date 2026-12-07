@@ -13,12 +13,14 @@ use crate::library_fs::{self as lf, FileStatus};
 
 /// The kinds the session may touch. Hooks and MCP servers run code on hosts,
 /// and the other kinds have actions or screens of their own.
-const KINDS: [&str; 8] = [
+const KINDS: [&str; 10] = [
     "agent",
     "command",
     "crew",
+    crate::llm::advice::KIND,
     "process",
     "prompt",
+    "readiness",
     "recommendation",
     "skill",
     "workflow",

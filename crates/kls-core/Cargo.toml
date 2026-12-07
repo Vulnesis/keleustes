@@ -8,6 +8,7 @@ license.workspace = true
 kls-store.workspace = true
 kls-vault.workspace = true
 kls-libsearch.workspace = true
+kls-builtin.workspace = true
 anyhow.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
 tracing.workspace = true

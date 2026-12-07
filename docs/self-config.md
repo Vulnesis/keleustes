@@ -12,12 +12,13 @@ It can change:
   guardrails, budget defaults and maintenance windows.
 - Budgets.
 - Library files: workflows, agents, crews, skills, prompts, commands,
-  processes and recommendation rules.
+  processes, recommendation rules, changes to readiness rules and model
+  search advice.
 - Which saved launch profile is preferred.
 
 It cannot reach keys and secrets, hooks, MCP servers, the kill switch, nodes
-or the code. Built-in launch profiles, the model search advice and the
-readiness rules are compiled in, so a session cannot change them. A saved
+or the code. Built-in launch profiles are compiled in, so a session cannot
+change them. A saved
 skill, prompt, command or process still has to be sent to a host from the
 Library screen.
 

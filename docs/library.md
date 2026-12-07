@@ -67,8 +67,8 @@ use and the one before it. Restore previous in the Files tab uses them:
 
 Older versions are in the folder's git history.
 
-Recommendation rules are used from the accepted text, never straight from
-the folder. Rule files that were in use before Keleustes kept accepted
+Recommendation rules, readiness changes and model advice are used from the
+accepted text, never straight from the folder. Rule files that were in use before Keleustes kept accepted
 texts are taken in once, at the first start.
 
 ## The Map tab
@@ -104,7 +104,9 @@ Workflows. Only items a published workflow reaches are drawn.
 | Model tiers | `models.yaml` (see [Model tiers](#model-tiers-modelsyaml)) |
 | Workflow | `workflows/<slug>.yaml` |
 | Recommendation rules (docs/recommendations.md) | `recommendations/<name>.yaml` |
-| Builtin agents, crews and rules (read-only) | `builtin/agents/<name>.md`, `builtin/crews/<name>.yaml`, `builtin/recommendations.yaml` |
+| Changes to readiness rules (docs/readiness.md) | `readiness/<name>.yaml` |
+| Advice for finding a local model (docs/local-llm.md) | `model-advice/<name>.yaml` |
+| What Keleustes ships (read-only) | The same paths under `builtin/` |
 
 A `:` in a name is written as `+` in the file name, so `belai:security` is
 `agents/belai+security.md`. The name inside the file is the one that counts.
@@ -193,14 +195,22 @@ graph:
 
 Runs keep the version they started on.
 
-## Builtin agents and crews
+## What Keleustes ships
 
-`builtin/` holds read-only copies of the agents, crews and recommendation
-rules Keleustes ships, written again on every pass (an edit there is
-undone). To change an agent or crew, copy it into `agents/` or `crews/`;
-to change a rule, copy it into a file in `recommendations/` (a rule with
-a built-in's id replaces it). A saved agent with a builtin's name is used
-in its place; a saved crew with a builtin's name sets that crew's members.
+`builtin/` holds read-only copies of what Keleustes ships, written again on
+every pass (an edit there is undone).
+
+- **Agents and crews**: copy one into `agents/` or `crews/` to change it. A
+  saved agent with a builtin's name is used in its place; a saved crew with
+  a builtin's name sets that crew's members.
+- **Recommendation rules**: copy a rule into a file in `recommendations/`.
+  A rule with a built-in's id replaces it.
+- **Readiness rules and model advice**: write only the values you change in
+  `readiness/` or `model-advice/`. The rest follows the builtin files.
+
+In the repository, the shipped files other than the agents and crews are in
+`library/`, in this same layout. They are compiled in, so the app works
+without any file, and a test runs each one through its checks.
 
 ## Model tiers: models.yaml
 

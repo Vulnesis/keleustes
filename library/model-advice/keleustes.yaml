@@ -1,0 +1,82 @@
+# Advice on the Local models screen. To change some of it, put only the
+# values you want to change in <library>/model-advice/<anything>.yaml; the
+# rest stays as it is here. `null` removes a task, size, context or
+# pipeline. See docs/local-llm.md, Your own advice.
+
+# When a model fits a machine.
+fit:
+  # Size of the 4-bit build: bytes for each parameter.
+  bytes_per_param: 0.62
+  # Room a 32K context and the server take beside the weights.
+  overhead_bytes: 1610612736
+  # Share of free GPU memory a model may take and still fit easily.
+  gpu_share: 0.85
+  # Share of RAM a model may take to run on the CPU.
+  ram_share: 0.7
+  # Weights above this are slow on a GPU that shares system memory.
+  shared_gpu_bytes: 10000000000
+  # Share of free memory the launch settings may fill.
+  launch_share: 0.9
+  labels:
+    easy: fits easily
+    tight: tight fit, slow
+    no: needs a bigger machine
+    unknown: size unknown
+
+# What each card recommends. {size} is ", about 5.0 GB", or nothing when the
+# size is unknown; {backend} is the GPU's backend (only in gpu).
+recommend:
+  gpu: Balanced (Q4_K_M) on llama-server with {backend}{size}
+  easy: Balanced (Q4_K_M) on llama-server{size}
+  tight: Balanced (Q4_K_M) on llama-server, part on the CPU{size}
+  no: Too large here{size} for the 4-bit build
+  unknown: Balanced (Q4_K_M) on llama-server{size}
+  embeddings: llama-server with embeddings on, or vLLM
+
+# What the task chips keep: results whose name or tags hold one of `words`,
+# and no more parameters than `max_params`.
+tasks:
+  coding:
+    words: [code, coder, programming]
+  reasoning:
+    words: [reason, think, -r1, qwq, math]
+  small:
+    max_params: 4000000000
+
+# The size picked first when a build has it, and those listed before
+# "Show all".
+default_quant: Q4_K_M
+common_quants: [Q3_K_M, Q4_K_M, Q5_K_M, Q6_K, Q8_0]
+
+# What a size means. `*` at either end matches anything; the longest match
+# counts.
+quants:
+  "F32*": { name: Original, note: "full quality, largest" }
+  "F16*": { name: Original, note: "full quality, largest" }
+  "BF16*": { name: Original, note: "full quality, largest" }
+  "Q8*": { name: Near original, note: hard to tell apart from full }
+  "Q6*": { name: Very good, note: a little smaller than Q8 }
+  "Q5*": { name: Good, note: slightly better than balanced }
+  "Q4_K_M": { name: Balanced, note: the usual choice }
+  "Q4*": { name: Balanced, note: a close cousin of Q4_K_M }
+  "IQ4*": { name: Balanced, note: a close cousin of Q4_K_M }
+  "Q3*": { name: Small, note: noticeably weaker answers }
+  "IQ3*": { name: Small, note: noticeably weaker answers }
+  "*": { name: Smallest, note: only when nothing else fits }
+
+# The context sizes offered, in tokens.
+contexts:
+  8192: short chats
+  32768: documents
+  131072: long work
+  262144: the most
+
+# What a model does, by its Hugging Face pipeline.
+pipelines:
+  image-text-to-text: Chat and image understanding
+  any-to-any: Chat with images and audio
+  text-generation: Text and chat
+  feature-extraction: Embeddings for search and retrieval
+  sentence-similarity: Embeddings for search and retrieval
+  automatic-speech-recognition: Speech to text
+  text-to-image: Image generation (not served by these runtimes)

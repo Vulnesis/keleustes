@@ -1,0 +1,6 @@
+[package]
+name = "kls-builtin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The library files Keleustes ships (library/), compiled in"

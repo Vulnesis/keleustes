@@ -1,11 +1,9 @@
-//! Recommendation rules as YAML: the built-in catalogue, replaced or
-//! extended by the library's `recommendations/` files.
+//! Recommendation rules as YAML: the built-in catalogue (the repository's
+//! `library/recommendations/`), replaced or extended by the person's
+//! `recommendations/` files.
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-
-/// The built-in catalogue.
-pub const BUILTIN: &str = include_str!("builtin.yaml");
 
 /// What a hook's changed files are filtered on before it runs anything.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,16 +145,20 @@ pub fn parse(text: &str) -> Result<Vec<Rule>> {
 /// adds one. A file that does not parse is skipped and named in the
 /// returned problems.
 pub fn merge(files: &[(String, String)]) -> (Vec<Rule>, Vec<String>) {
-    let mut rules = parse(BUILTIN).expect("the built-in recommendations parse");
+    let mut rules: Vec<Rule> = Vec::new();
+    let mut add = |new: Vec<Rule>| {
+        for r in new {
+            rules.retain(|b| b.id != r.id);
+            rules.push(r);
+        }
+    };
+    for (path, text) in kls_builtin::dir(crate::library::DIR) {
+        add(parse(text).unwrap_or_else(|e| panic!("{path}: {e:#}")));
+    }
     let mut problems = Vec::new();
     for (name, text) in files {
         match parse(text).with_context(|| name.clone()) {
-            Ok(user) => {
-                for r in user {
-                    rules.retain(|b| b.id != r.id);
-                    rules.push(r);
-                }
-            }
+            Ok(user) => add(user),
             Err(e) => problems.push(format!("{e:#}")),
         }
     }

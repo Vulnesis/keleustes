@@ -339,6 +339,7 @@ pub async fn ingest(
         &l,
         &RuleOpts {
             slsa_target: settings.slsa_target,
+            overrides: crate::overrides::in_use(),
         },
     );
     let existing = store.readiness_actions_for(&key).await?;
@@ -431,6 +432,7 @@ pub async fn ingest(
             "reopened": plan.counts.reopened,
             "resolved": plan.counts.resolved,
             "gone": plan.counts.gone,
+            "ruleOff": plan.counts.rule_off,
             "open": plan.counts.open,
             "repos": out.repos,
         }),
@@ -459,8 +461,8 @@ async fn audit(
         actor: format!("readiness:{}", who.id),
         actor_kind: "rule".into(),
         msg: format!(
-            "readiness {hostname}: {} new, {} reopened, {} resolved, {} gone",
-            c.new, c.reopened, c.resolved, c.gone
+            "readiness {hostname}: {} new, {} reopened, {} resolved, {} gone, {} with their rule off",
+            c.new, c.reopened, c.resolved, c.gone, c.rule_off
         ),
         subject: json!({ "machineKey": key, "hostname": hostname, "runId": run_id }),
         payload: json!({

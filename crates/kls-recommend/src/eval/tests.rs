@@ -58,7 +58,7 @@ fn found(f: &Facts) -> Vec<Finding> {
         .into_iter()
         .map(|o| match o {
             Outcome::Found(x) => x,
-            Outcome::Unknown(s) => panic!("unknown {s:?}"),
+            o => panic!("{o:?}"),
         })
         .collect()
 }

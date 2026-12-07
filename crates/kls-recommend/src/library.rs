@@ -3,7 +3,7 @@
 //! built-in rules with the accepted files merged in, swapped whole when a
 //! file that passes its checks changes. A broken file is refused with the
 //! reason on the Library screen, and its last working version stays in use.
-//! `builtin/recommendations.yaml` is a read-only copy of the built-in rules
+//! `builtin/recommendations/` holds read-only copies of the built-in rules
 //! to copy from.
 
 use crate::rules::{self, Rule};
@@ -25,17 +25,21 @@ pub fn in_use() -> Arc<Vec<Rule>> {
     IN_USE.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// Adds the rules to the library sync and puts the accepted files in use.
-/// Called once the data directory is open, before the first scan.
+/// Adds every file-only kind (these rules, readiness overrides, model
+/// advice) and the shipped files to the library sync, then puts the accepted
+/// files in use. Called once the data directory is open, before the first
+/// scan.
 pub async fn use_library(core: &Core) {
     library_fs::register(Arc::new(Rules));
+    kls_readiness::overrides::register();
+    kls_core::llm::advice::register();
     library_fs::register_builtins(
-        "recommend",
+        "shipped",
         Arc::new(|| {
-            vec![(
-                "recommendations.yaml".to_string(),
-                rules::BUILTIN.to_string(),
-            )]
+            kls_builtin::FILES
+                .iter()
+                .map(|(p, t)| (p.to_string(), t.to_string()))
+                .collect()
         }),
     );
     if let Err(e) = library_fs::load(core).await {

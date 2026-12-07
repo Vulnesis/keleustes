@@ -111,8 +111,8 @@ work, for example after a failed pre-push check.
 ## Your own rules
 
 Rules are YAML. The built-in catalogue is
-`crates/kls-recommend/src/builtin.yaml`; the library folder keeps a
-read-only copy at `builtin/recommendations.yaml` to copy from. Files in
+`library/recommendations/` in the repository; the library folder keeps a
+read-only copy in `builtin/recommendations/` to copy from. Files in
 `recommendations/*.yaml` in the library folder (docs/library.md; on Linux
 `~/.local/share/keleustes/library`, or `library.dir`) are applied over it
 in name order:

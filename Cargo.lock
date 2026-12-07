@@ -3227,6 +3227,7 @@ dependencies = [
  "gtk",
  "hex",
  "kls-broker",
+ "kls-builtin",
  "kls-core",
  "kls-engine",
  "kls-forge",
@@ -3294,6 +3295,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "kls-builtin"
+version = "0.2.0"
+
+[[package]]
 name = "kls-core"
 version = "0.2.0"
 dependencies = [
@@ -3304,6 +3309,7 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "jiff",
+ "kls-builtin",
  "kls-libsearch",
  "kls-llm-presets",
  "kls-scan",
@@ -3459,8 +3465,10 @@ name = "kls-readiness"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "futures",
  "hex",
+ "kls-builtin",
  "kls-core",
  "kls-forge",
  "kls-proto",
@@ -3468,6 +3476,7 @@ dependencies = [
  "kls-store",
  "serde",
  "serde_json",
+ "serde_norway",
  "sha2 0.10.9",
  "tempfile",
  "tokio",
@@ -3482,6 +3491,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
+ "kls-builtin",
  "kls-core",
  "kls-readiness",
  "kls-scan",

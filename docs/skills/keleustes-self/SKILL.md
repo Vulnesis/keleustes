@@ -1,6 +1,6 @@
 ---
 name: keleustes-self
-description: Change how the running Keleustes behaves (settings, budgets, workflows, agents, crews, skills, prompts, commands, processes, recommendation rules, launch profile recommendations) without changing its code.
+description: Change how the running Keleustes behaves (settings, budgets, workflows, agents, crews, skills, prompts, commands, processes, recommendation and readiness rules, model advice, launch profile recommendations) without changing its code.
 ---
 
 # Keleustes self-configuration
@@ -31,9 +31,10 @@ Read:
 - `settings.list` `{section?}`: settings with current value and type. With a
   `section`, also the default, allowed options and help.
 - `files.list` `{kind?}`: the library's files. `kind` is `workflow`, `agent`,
-  `crew`, `skill`, `prompt`, `command`, `process`, `recommendation`, or
-  `builtin` for read-only copies of what Keleustes ships. `refused` on a file
-  is why its latest edit is not in use; the last working version is.
+  `crew`, `skill`, `prompt`, `command`, `process`, `recommendation`,
+  `readiness`, `model-advice`, or `builtin` for read-only copies of what
+  Keleustes ships. `refused` on a file is why its latest edit is not in use;
+  the last working version is.
 - `files.read` `{path}`: one file's text and its `version`.
 - `files.check` `{path, text}`: whether a text would be accepted.
 - `budgets.list`: budgets with their ids and what each has spent this period.
@@ -81,6 +82,15 @@ Write:
   (`kind`, `name`, `description`), then the body.
 - `recommendations/<name>.yaml`: `rules`. A rule with a built-in's `id`
   replaces it; `disabled: true` turns it off.
+- `readiness/<name>.yaml`: `rules`, each changing how a built-in readiness
+  rule reports: `id`, then any of `disabled`, `severity`, `title`, `why`,
+  `docs`, `thresholds`. It cannot add a rule. The ids are in
+  `builtin/readiness/keleustes.yaml`.
+- `model-advice/<name>.yaml`: the advice on the Local models screen. Read
+  `builtin/model-advice/keleustes.yaml`.
+
+For `readiness` and `model-advice`, write only the values that change: the
+rest keeps following what Keleustes ships.
 
 A `:` in a name is `+` in the path. Before writing a kind you have not seen
 in this session, read an existing file of that kind, or a `builtin` one, and
@@ -100,6 +110,8 @@ Library, Settings, Fleet, Workflows).
   it on a host is done from the Library screen.
 - A workflow with `enabled: true` starts runs on its triggers as soon as it is
   applied. Runs already going keep the version they started on.
+- A recommendation or readiness change applies from the next scan. Turning a
+  readiness rule off closes its open actions without fixing anything; say so.
 - A setting that lets automation do more without a person (the `autonomy`,
   `defaults` and `crews` sections) or relaxes a guardrail: say so plainly.
   The same goes for raising, loosening or deleting a budget.

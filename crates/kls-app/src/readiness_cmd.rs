@@ -170,12 +170,13 @@ pub async fn run(core: &Core, cmd: &ReadinessCmd, ctx: &Ctx) -> Result<Done> {
             }
             let r = kls_readiness::scan_local(core, "owner", None).await?;
             ctx.out(format!(
-                "{} repositories; {} new, {} reopened, {} resolved, {} gone; {} open",
+                "{} repositories; {} new, {} reopened, {} resolved, {} gone, {} with their rule off; {} open",
                 r.repos,
                 r.counts.new,
                 r.counts.reopened,
                 r.counts.resolved,
                 r.counts.gone,
+                r.counts.rule_off,
                 r.counts.open
             ));
             if !r.owner {

@@ -46,8 +46,8 @@ async fn the_last_working_version_stays_in_use() {
     assert_eq!(rep.read, [MINE], "{rep:?}");
     assert_eq!(title().as_deref(), Some("A"));
     assert_eq!(
-        std::fs::read_to_string(root.join("builtin/recommendations.yaml")).unwrap(),
-        rules::BUILTIN
+        std::fs::read_to_string(root.join("builtin/recommendations/keleustes.yaml")).unwrap(),
+        kls_builtin::dir(DIR).next().unwrap().1
     );
 
     // Broken B from the app: nothing changes, not even the file.

@@ -98,8 +98,8 @@ GPU and RAM the broker reported:
 | --- | --- |
 | fits easily | Q4 weights (parameters x 0.62 bytes) plus 1.5 GiB fit in 85% of free GPU memory. On a GPU that shares system memory (its total is at least half the RAM), weights over 10 GB read "tight fit, slow" instead. |
 | tight fit, slow | The weights plus overhead fit in 70% of RAM, so part runs on the CPU. |
-| needs a bigger GPU | Neither. |
-| unknown | The broker reported no memory figures, or the model has no parameter count. |
+| needs a bigger machine | Neither. |
+| size unknown | The broker reported no memory figures, or the model has no parameter count. |
 
 "Fits this machine" (on by default) keeps only "fits easily" and "tight fit"
 results. The context memory
@@ -126,6 +126,38 @@ mints its client key (shown once) and starts the server.
 
 **Running.** Each provider's state, port and pid, speed, first-token time,
 request and error counts, queue and context, then the broker's log stream.
+
+### Your own advice
+
+The figures and texts above are defaults: `library/model-advice/` in the
+repository, copied to `builtin/model-advice/` in the library folder
+([The library as files](library.md)). To change some, put only those values
+in `model-advice/<name>.yaml`:
+
+```yaml
+fit:
+  gpu_share: 0.75          # leave more GPU memory free
+tasks:
+  coding:
+    words: [code, coder, devstral]
+quants:
+  "Q8*": { note: our default on the big machine }
+contexts:
+  65536: whole repositories
+  262144: null             # no longer offered
+default_quant: Q5_K_M
+```
+
+- Maps merge by key, `null` removes an entry, and a list or a single value
+  replaces the default. Values you leave out follow later releases; a full
+  copy of the builtin file does not.
+- `quants` keys are sizes, with `*` at either end for anything. An exact
+  name counts first, then the longest pattern.
+- A `recommend` text can hold `{size}`, and `recommend.gpu` also `{backend}`.
+- The screen uses a saved file at once. A file with an unknown field or a
+  figure out of range is refused, and its last working version stays in use.
+
+How results are found, folded and ranked is not configurable.
 
 ## Set up a broker
 

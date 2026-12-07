@@ -98,6 +98,43 @@ Recommendations are rules too: `recommend.*` actions suggest git hooks
 chosen from each repository's context and the tools installed. See
 [Recommendations](recommendations.md).
 
+### Changing a rule
+
+Files in `readiness/*.yaml` in the library folder ([The library as
+files](library.md)) change how a rule in the table above reports. What it
+looks for stays in the app.
+
+```yaml
+rules:
+  - id: forge.unsupported
+    disabled: true
+  - id: signing.off
+    severity: medium
+    title: "{title} (release policy)"
+    why: Releases are only cut from signed commits.
+    docs: https://example.com/signing
+  - id: slsa.level
+    thresholds:
+      signed_percent: 50
+```
+
+| Field | Meaning |
+|---|---|
+| `disabled` | `true` turns the rule off. Its open actions close as `rule_off`, not as fixed, and reopen if you turn it back on and the gap is still there. |
+| `severity` | `info`, `low`, `medium` or `high`, for everything the rule finds. |
+| `title` | Replaces the title. `{title}` is the rule's own title, `{subject}` what it is about and `{repo}` the repository path (empty for the whole machine). |
+| `why` | Replaces the explanation. |
+| `docs` | An `https://` link, offered beside the rule's own remedies. |
+| `thresholds.signed_percent` | `slsa.level` only: the percent of recent commits that must be signed (80). |
+
+- A field you leave out keeps its value. Files apply in name order over the
+  ones Keleustes ships (`library/readiness/` in the repository, copied to
+  `builtin/readiness/`).
+- A change applies from the next scan.
+- An unknown rule, field or threshold is refused, and the last working
+  version of the file stays in use.
+- `recommend.*` rules are changed in `recommendations/` instead.
+
 ## Actions
 
 An action is opened once. Later scans refresh it silently, so you are
@@ -114,6 +151,7 @@ New readiness actions**, Mute, and quiet hours.
   an allowed signers file), then checks the action. Every fix is audited and
   respects the kill switch.
 - When every clone of a repository is deleted, its actions close as `gone`.
+- When a rule is turned off, its open actions close as `rule_off`.
 
 ## Command line
 

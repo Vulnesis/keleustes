@@ -1226,7 +1226,9 @@ fn inside(path: &str) -> Result<()> {
 pub fn writable(path: &str) -> Result<()> {
     inside(path)?;
     if path.split('/').next() == Some(BUILTIN_DIR) {
-        bail!("builtin/ is read-only: copy the file into agents/ or crews/ to change it");
+        bail!(
+            "builtin/ is read-only: copy the file to the same path without builtin/ to change it"
+        );
     }
     if path != models::PATH && kind_of_path(path).is_none() {
         bail!("{path} is not a library file (see the layout in docs/library.md)");

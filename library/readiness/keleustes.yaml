@@ -1,0 +1,42 @@
+# The readiness rules. What each one looks for is in the app; these files
+# change how it reports. Put changes in <library>/readiness/<anything>.yaml:
+# a field you leave out keeps its value. See docs/readiness.md, Changing a
+# rule.
+#
+#   - id: signing.off
+#     disabled: true          # closes its open actions as "rule_off"
+#     severity: low           # info, low, medium or high
+#     title: "{title} (team rule)"   # {title}, {subject} and {repo}
+#     why: Our release policy needs signed commits.
+#     docs: https://example.com/signing
+#
+rules:
+  # Forge CLI installed and signed in for each forge the repositories use.
+  - id: forge.cli
+  # Keleustes can reach each forge the repositories use.
+  - id: forge.unreachable
+  # Remotes on forges Keleustes does not support yet.
+  - id: forge.unsupported
+  # Programs the CI definitions use, installed or runnable through a CI runner.
+  - id: tools.missing
+  # A CI runner for steps with no local equivalent.
+  - id: tools.runner
+  # git user.name and user.email set.
+  - id: identity.missing
+  # Commit email verified on the forge account.
+  - id: identity.unverified
+  # Commit signing on.
+  - id: signing.off
+  # A signing key configured and present.
+  - id: signing.no_key
+  # The signing key registered on the forge account.
+  - id: signing.not_on_forge
+  # SSH signatures verifiable locally.
+  - id: signing.allowed_signers
+  # Recent commits signed.
+  - id: history.signatures
+  # SLSA source and build track level against the target.
+  - id: slsa.level
+    thresholds:
+      # Percent of recent commits that must be signed.
+      signed_percent: 80

@@ -19,6 +19,7 @@ pub mod fix;
 pub mod ingest;
 pub mod lookups;
 pub mod model;
+pub mod overrides;
 pub mod reconcile;
 pub mod remote;
 pub mod rules;
@@ -475,7 +476,10 @@ pub(crate) async fn settle(core: &Core, id: &str, who: &str) -> Result<Checked> 
     let at = now_ms();
     now.last_checked_at = at;
     let result = if now.state == "done" {
-        now.done_by = format!("owner:{who}");
+        // Closed because its rule was turned off: nobody fixed it.
+        if now.done_by != reconcile::RULE_OFF {
+            now.done_by = format!("owner:{who}");
+        }
         now.check_result_json = json!({ "ok": true, "at": at }).to_string();
         store.readiness_update_action(&now).await?;
         Checked::Done {
