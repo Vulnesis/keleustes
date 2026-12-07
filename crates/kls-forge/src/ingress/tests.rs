@@ -145,6 +145,27 @@ fn the_public_address_is_a_host_and_port() {
     assert_eq!(ok("http://203.0.113.7:7480/"), "http://203.0.113.7:7480");
     assert_eq!(ok("https://Hooks.Example.com"), "https://hooks.example.com");
     assert_eq!(ok("http://[2001:db8::1]:7480"), "http://[2001:db8::1]:7480");
+    let private = |s: &str| PublicBase::parse(s).unwrap().private();
+    for far in [
+        "http://203.0.113.7:7480",
+        "https://hooks.example.com",
+        "http://[2001:db8::1]",
+        "http://100.128.0.1",
+    ] {
+        assert_eq!(private(far), None);
+    }
+    for near in [
+        "http://192.168.1.4:7480",
+        "http://localhost",
+        "http://[fd00::1]",
+    ] {
+        assert!(private(near).is_some(), "{near}");
+    }
+    assert!(
+        private("http://100.64.0.9")
+            .unwrap()
+            .contains("carrier-grade")
+    );
     for bad in [
         "203.0.113.7",
         "ftp://a.example",
@@ -575,7 +596,31 @@ mod reconciling {
         gh.clear_calls();
         let again = apply(&svc, "acme/api", false, "cli").await;
         assert_eq!(again.action, Action::Nothing { id: 9 });
-        assert_eq!(again.forge_says, "202 OK");
+        assert!(again.forge_says == "202 OK" && !again.failing);
+        for (last, failing) in [
+            (
+                json!({ "code": null, "status": "unused", "message": null }),
+                false,
+            ),
+            (
+                json!({ "code": null, "status": "timeout", "message": null }),
+                true,
+            ),
+            (
+                json!({ "code": 502, "status": "x", "message": "Bad Gateway" }),
+                true,
+            ),
+            (
+                json!({ "code": 503, "status": "x", "message": "stopped" }),
+                false,
+            ),
+        ] {
+            let mut h = github(9, URL);
+            h["last_response"] = last;
+            gh.on("GET", LIST, 200, json!([foreign, h]));
+            let s = plan(&svc, "acme/api", "cli").await;
+            assert_eq!((s.action, s.failing), (Action::Nothing { id: 9 }, failing));
+        }
         assert!(writes(&gh).is_empty());
 
         // A new address and a new secret edit the same hook.
@@ -773,10 +818,11 @@ mod reconciling {
         let s = plan(&svc, key, "cli").await;
         assert_eq!(s.action, Action::Nothing { id: 6 });
         glab.on("GET", &list, 200, json!([of("disabled")]));
-        glab.on("PUT", &format!("{hooks}/6"), 200, of("executable"));
+        // An edit does not start a hook GitLab stopped, so none is sent.
         let s = apply(&svc, key, false, "cli").await;
-        assert_eq!(s.forge_says, "disabled");
-        assert_eq!(glab.count("PUT", &format!("{hooks}/6")), 1);
+        assert_eq!(s.action, Action::Nothing { id: 6 });
+        assert!(s.failing && s.forge_says == "disabled");
+        assert_eq!(reconcile::applied(&core).await.unwrap(), [key]);
     }
 
     /// A node keeps a record of its jobs, so a secret is never sent through one.

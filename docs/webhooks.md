@@ -82,6 +82,11 @@ second one. It also puts back what someone changed on the forge.
 | left alone | A webhook has our path at another address. It may be a colleague's Keleustes, or yours before a reinstall. `apply --adopt` takes it over. |
 | not possible | The reason follows, such as a missing permission. |
 
+Readiness checks the webhooks `apply` added and raises an action when one
+changed or its deliveries fail ([Readiness](readiness.md#rules)). GitLab stops
+calling a webhook that keeps failing: fix the address, then send a test from
+its webhook page to start it again.
+
 All other webhooks are left alone. `keleustes webhooks remove` deletes ours;
 run it before you stop managing a repository or clear the public address.
 

@@ -38,7 +38,7 @@ pub async fn apply(r: &Remedy) -> Result<String> {
 
 /// Fixes Keleustes main runs itself, whatever machine the action is on:
 /// they act on the forge, not on a clone.
-pub const MAIN_FIXES: &[&str] = &["propose_pr"];
+pub const MAIN_FIXES: &[&str] = &["propose_pr", "webhook_apply"];
 
 /// One file of a `propose_pr` fix.
 #[derive(Clone, Debug, Default, Serialize, serde::Deserialize)]
@@ -87,6 +87,20 @@ pub async fn propose_pr(core: &Core, args: &serde_json::Value, who: &str) -> Res
     ))
 }
 
+/// Adds or corrects the webhook of `args.repo`.
+async fn webhook_apply(core: &Core, args: &serde_json::Value) -> Result<String> {
+    use kls_forge::ingress::reconcile::{self, Action};
+    let repo = args["repo"].as_str().unwrap_or("");
+    let svc = kls_forge::service(core);
+    match reconcile::apply(&svc, repo, false, "user").await.action {
+        Action::Add => Ok(format!("added the webhook of {repo}")),
+        Action::Update { .. } => Ok(format!("corrected the webhook of {repo}")),
+        Action::Nothing { .. } => Ok(format!("the webhook of {repo} is in step")),
+        Action::Elsewhere { url, .. } => bail!("the webhook of {repo} delivers to {url}"),
+        Action::Blocked { why } => bail!("{why}"),
+    }
+}
+
 async fn audit(
     core: &Core,
     who: &str,
@@ -132,7 +146,10 @@ pub async fn run_fix(core: &Core, id: &str, index: usize, who: &str) -> Result<F
     kls_core::control::check(core, "readiness_fix", id, who).await?;
 
     if main_fix {
-        let result = propose_pr(core, &r.args, who).await;
+        let result = match r.fix.as_str() {
+            "webhook_apply" => webhook_apply(core, &r.args).await,
+            _ => propose_pr(core, &r.args, who).await,
+        };
         audit(
             core,
             who,
@@ -143,6 +160,14 @@ pub async fn run_fix(core: &Core, id: &str, index: usize, who: &str) -> Result<F
         )
         .await;
         let output = result?;
+        if r.fix == "webhook_apply" {
+            let checked = complete(core, id, who).await?;
+            return Ok(Fixed {
+                output,
+                machine_key: a.machine_key,
+                checked,
+            });
+        }
         // The gap stays until the pull request merges; the next scan sees
         // it open and says so on the action.
         return Ok(Fixed {

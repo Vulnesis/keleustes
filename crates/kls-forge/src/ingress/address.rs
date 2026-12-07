@@ -79,6 +79,34 @@ impl PublicBase {
         &self.0
     }
 
+    /// Why no forge on the internet can deliver here, when the address
+    /// itself says so (names are not resolved).
+    pub fn private(&self) -> Option<String> {
+        let u = reqwest::Url::parse(&self.0).ok()?;
+        let host = u.host_str()?.trim_matches(['[', ']']);
+        if host == "localhost" || host.ends_with(".local") {
+            return Some(format!("{host} is a local name"));
+        }
+        let ip: std::net::IpAddr = host.parse().ok()?;
+        let shared = matches!(ip, std::net::IpAddr::V4(v)
+            if v.octets()[0] == 100 && v.octets()[1] & 0xc0 == 64);
+        if shared {
+            return Some(format!("{ip} is behind carrier-grade NAT"));
+        }
+        let private = match ip {
+            std::net::IpAddr::V4(v) => {
+                v.is_private() || v.is_loopback() || v.is_link_local() || v.is_unspecified()
+            }
+            std::net::IpAddr::V6(v) => {
+                v.is_loopback()
+                    || v.is_unspecified()
+                    || v.is_unique_local()
+                    || v.is_unicast_link_local()
+            }
+        };
+        private.then(|| format!("{ip} is a private address"))
+    }
+
     /// The payload URL of a hook path.
     pub fn url(&self, path: &str) -> String {
         format!("{}{path}", self.0)
