@@ -15,10 +15,16 @@ pub use kls_store::sessions::{AuditLine, Dispatch, Entry, InboxItem, Job, Sessio
 pub mod actions;
 /// Delivered / agent done / verified, kept apart (O-061).
 pub mod axes;
+/// Recorded and native sessions of every host in one list.
+pub mod catalog;
 /// Run step, budgets, PR checks, cards and todo around a session (WP5).
 pub mod context;
+/// Removing the original of a teleported session once the target continued it.
+pub mod original;
 /// How a session ended, and role-manager decisions in transcripts (WP5).
 pub mod outcome;
+/// Deleting a session from its host and from here, and scanning hosts now.
+pub mod purge;
 /// Resume or fork a belai session, run an approved plan (#46, #52).
 pub mod resume;
 /// Start fields of session, worker and crew dispatches and MCP bindings (P3).

@@ -10,6 +10,7 @@ use crate::ax::view::{self, Want};
 use crate::ax::{self, AxError, Code, Ctx, Done, fail, q};
 use anyhow::{Context, Result};
 use clap::Subcommand;
+use kls_core::sessions::purge;
 use kls_core::{Core, DispatchSpec};
 use kls_store::sessions::SessionQuery;
 use serde_json::{Value, json};
@@ -152,7 +153,12 @@ pub enum SessionsCmd {
     /// Past native sessions of third-party harnesses a node reports
     /// (metadata only), most recently modified first.
     Native {
-        node: String,
+        /// Node id or name (or --all).
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        node: Option<String>,
+        /// Every node; each line starts with the node's name.
+        #[arg(long)]
+        all: bool,
         /// Only this harness (registry id).
         #[arg(long, default_value = "")]
         harness: String,
@@ -164,6 +170,42 @@ pub enum SessionsCmd {
         days: u32,
         #[arg(long, default_value_t = 100)]
         limit: i64,
+    },
+    /// Look for native sessions on a node (or --all) now instead of at its
+    /// next two-minute scan.
+    Scan {
+        /// Node id or name (or --all).
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        node: Option<String>,
+        #[arg(long)]
+        all: bool,
+        /// Seconds to wait for each node.
+        #[arg(long, default_value_t = 90)]
+        wait: u64,
+    },
+    /// Delete an ended session from its node for good, then from here.
+    /// Without --yes it only lists what would be deleted.
+    Delete {
+        /// A session id, or the node id or name of a native session.
+        session: String,
+        /// The native session's key (sessions native).
+        key: Option<String>,
+        /// Delete what is listed. It cannot be undone.
+        #[arg(long)]
+        yes: bool,
+        /// Remove the record here and leave the files on the node (one that
+        /// is offline or gone).
+        #[arg(long, conflicts_with = "key")]
+        record_only: bool,
+        /// The session reads "uncertain" and you know it has ended (audited).
+        #[arg(long)]
+        confirm_uncertain: bool,
+        /// Why (audit log).
+        #[arg(long, default_value = "")]
+        reason: String,
+        /// Seconds to wait for the node.
+        #[arg(long, default_value_t = 90)]
+        wait: u64,
     },
     /// Adopt a native session: continue it on its node (resume), mirror a
     /// live one read-only (follow) or move it to another node (teleport).
@@ -182,10 +224,32 @@ pub enum SessionsCmd {
         /// The session reads "uncertain" and you know it has ended (audited).
         #[arg(long)]
         confirm_uncertain: bool,
+        /// teleport: delete the original for good once the target has
+        /// continued the session, usually after its first prompt there. Lists
+        /// what will go; an original that changes first is kept.
+        #[arg(long)]
+        remove_original: bool,
         /// teleport: seconds to wait for the origin to upload the bundle (the
         /// upload runs from this process).
         #[arg(long, default_value_t = 120)]
         wait: u64,
+    },
+    /// Continue a native session in another harness on its node. The node
+    /// converts a copy; the original stays as it is.
+    Migrate {
+        node: String,
+        /// The native session's key (sessions native).
+        key: String,
+        /// The harness to continue in (sessions harnesses), or belai.
+        #[arg(long)]
+        to_harness: String,
+        /// history: the messages, with tool calls as text. summary: a fresh
+        /// session that starts from a written summary.
+        #[arg(long, default_value = "history", value_parser = ["history", "summary"])]
+        mode: String,
+        /// The session reads "uncertain" and you know it has ended (audited).
+        #[arg(long)]
+        confirm_uncertain: bool,
     },
     /// Print a session's transcript.
     Transcript {
@@ -206,7 +270,8 @@ pub enum SessionsCmd {
         attach: Vec<std::path::PathBuf>,
     },
     /// Move a session to another node (the origin uploads a bundle; run
-    /// `belai -teleport <id>` on the target to continue it).
+    /// `belai -teleport <id>` on the target to continue it). An ended session
+    /// of another harness continues by itself, in the same directory.
     Teleport {
         session: String,
         /// Target node id or name.
@@ -287,7 +352,10 @@ impl SessionsCmd {
             SessionsCmd::Library { .. } => "sessions.library",
             SessionsCmd::Harnesses { .. } => "sessions.harnesses",
             SessionsCmd::Native { .. } => "sessions.native",
+            SessionsCmd::Scan { .. } => "sessions.scan",
+            SessionsCmd::Delete { .. } => "sessions.delete",
             SessionsCmd::Adopt { .. } => "sessions.adopt",
+            SessionsCmd::Migrate { .. } => "sessions.migrate",
             SessionsCmd::Transcript { .. } => "sessions.transcript",
             SessionsCmd::Prompt { .. } => "sessions.prompt",
             SessionsCmd::Teleport { .. } => "sessions.teleport",
@@ -313,14 +381,53 @@ impl SessionsCmd {
             | SessionsCmd::Wait { .. }
             | SessionsCmd::Harnesses { .. }
             | SessionsCmd::Native { .. }
+            | SessionsCmd::Scan { .. }
             | SessionsCmd::Transcript { .. }
             | SessionsCmd::Show { .. }
             | SessionsCmd::A2aAcks { .. }
             | SessionsCmd::Requests { .. } => false,
             SessionsCmd::HarnessKeys { set } => set.is_some(),
+            SessionsCmd::Delete { yes, .. } => *yes,
             _ => true,
         }
     }
+}
+
+/// A refused or failed host action with the code an agent can act on.
+fn host_refusal(e: anyhow::Error) -> anyhow::Error {
+    use kls_core::hosts::Refusal;
+    let code = match e.downcast_ref::<Refusal>() {
+        Some(Refusal::KillSwitch(m)) if m == "paused" => Code::RefusedPaused,
+        Some(Refusal::KillSwitch(_)) => Code::RefusedStopped,
+        Some(Refusal::Offline) => Code::NodeUnavailable,
+        _ => Code::RefusedNode,
+    };
+    fail(code, format!("{e:#}"))
+}
+
+/// What a delete would remove, one thing a line.
+fn preview_lines(p: &purge::Preview) -> Vec<String> {
+    let files = p.files.iter();
+    let steps = p.steps.iter().filter(|s| !s.argv.is_empty());
+    files
+        .map(|f| format!("{}\t{}\t{}", f.path, f.size, f.files))
+        .chain(steps.map(|s| format!("runs\t{}", s.argv.join(" "))))
+        .chain(p.notes.iter().map(|n| format!("note\t{n}")))
+        .collect()
+}
+
+/// Adopts a native session; a refusal carries the code an agent can act on.
+async fn adopt_native(
+    core: &Core,
+    req: &kls_core::native::AdoptRequest,
+) -> Result<kls_core::native::Adopted> {
+    core.adopt_native(req).await.map_err(|e| {
+        if e.downcast_ref::<kls_core::control::Blocked>().is_some() {
+            e
+        } else {
+            fail(Code::RefusedPolicy, e.to_string())
+        }
+    })
 }
 
 /// Waits until teleport `id` has its bundle ("ready" or "delivered"), up to
@@ -837,6 +944,11 @@ pub async fn run(core: &Core, hub: &kls_node::Hub, cmd: &SessionsCmd, ctx: &Ctx)
             let t = core.teleport_request(session, &s.node_id, &to).await?;
             ctx.out(&t.id);
             let cur = settle_teleport(core, &t.id, *wait).await?;
+            if core.teleport_native(&cur.id).await?.is_some() {
+                eprintln!("ready: {} bytes; the target continues it", cur.size);
+                return Ok(Done::data(json!({ "teleportId": cur.id,
+                    "status": cur.status, "size": cur.size })));
+            }
             eprintln!(
                 "ready: {} bytes; on the target run: belai -teleport {}",
                 cur.size, cur.id
@@ -1080,14 +1192,99 @@ pub async fn run(core: &Core, hub: &kls_node::Hub, cmd: &SessionsCmd, ctx: &Ctx)
             }
             Ok(Done::data(json!({ "harnesses": out })))
         }
+        SessionsCmd::Scan { node, wait, .. } => {
+            let id = match node {
+                Some(n) => node_id(core, n).await?,
+                None => String::new(),
+            };
+            let wait = Duration::from_secs((*wait).max(1));
+            let by = kls_core::hosts::Origin::fleet("sessions.cli");
+            let got = purge::scan(core, &id, &by, wait).await?;
+            let mut out = Vec::new();
+            for s in &got {
+                let (n, why) = match &s.outcome {
+                    Ok(n) => (Some(*n), ""),
+                    Err(e) => (None, e.as_str()),
+                };
+                let said = n.map_or(why.to_string(), |n| format!("{n} sessions"));
+                ctx.out(format!("{}\t{said}", s.node_name));
+                out.push(json!({ "nodeId": s.node_id, "node": s.node_name,
+                                 "sessions": n, "error": why }));
+            }
+            // One node that did not scan is an error; of several, the rest did.
+            if let ([one], Some(_)) = (got.as_slice(), node)
+                && let Err(why) = &one.outcome
+            {
+                return Err(fail(Code::RefusedNode, why.clone()));
+            }
+            Ok(Done::data(json!({ "nodes": out })))
+        }
+        SessionsCmd::Delete {
+            session,
+            key,
+            yes,
+            record_only,
+            confirm_uncertain,
+            reason,
+            wait,
+        } => {
+            let by = kls_core::hosts::Origin {
+                reason: reason.clone(),
+                ..kls_core::hosts::Origin::fleet("sessions.cli")
+            };
+            let target = match key {
+                Some(k) => {
+                    let node = node_id(core, session).await?;
+                    purge::target_of_native(core, &node, k).await
+                }
+                None => purge::target_of(core, session).await,
+            }
+            .map_err(|e| fail(Code::InvalidState, format!("{e:#}")))?;
+            let data = |deleted: bool, p: &purge::Preview| {
+                json!({ "nodeId": target.node_id, "sessionId": target.session_id,
+                        "key": target.native_key, "deleted": deleted,
+                        "recordOnly": record_only, "files": p.files, "steps": p.steps,
+                        "notes": p.notes })
+            };
+            if *record_only {
+                if *yes {
+                    purge::forget(core, &target.session_id, &by).await?;
+                } else {
+                    ctx.out("removes the record here; the files stay on the node (--yes to do it)");
+                }
+                return Ok(Done::data(data(*yes, &Default::default())));
+            }
+            if let Some(why) = purge::blocked(core, &target.node_id).await? {
+                return Err(fail(Code::RefusedNode, why));
+            }
+            let wait = Duration::from_secs((*wait).max(1));
+            let p = purge::preview(core, &target, *confirm_uncertain, by.clone(), wait)
+                .await
+                .map_err(host_refusal)?;
+            for l in preview_lines(&p) {
+                ctx.out(l);
+            }
+            if *yes {
+                purge::purge(core, &p.action_id, by, wait)
+                    .await
+                    .map_err(host_refusal)?;
+                ctx.out("deleted");
+            }
+            Ok(Done::data(data(*yes, &p)))
+        }
         SessionsCmd::Native {
             node,
+            all: _,
             harness,
             cwd,
             days,
             limit,
         } => {
-            let id = node_id(core, node).await?;
+            let id = match node {
+                Some(n) => node_id(core, n).await?,
+                None => String::new(),
+            };
+            let nodes = core.store().nodes().await?;
             let since = if *days == 0 {
                 0
             } else {
@@ -1104,12 +1301,20 @@ pub async fn run(core: &Core, hub: &kls_node::Hub, cmd: &SessionsCmd, ctx: &Ctx)
                 .await?;
             let mut out = Vec::new();
             for r in rows {
-                ctx.out(format!(
+                let name = nodes.iter().find(|n| n.id == r.node_id);
+                let name = name.map_or(r.node_id.as_str(), |n| n.name.as_str());
+                let line = format!(
                     "{}\t{}\t{}\t{}\t{}\t{}",
                     r.key, r.harness, r.live, r.turns, r.cwd, r.title
-                ));
+                );
+                ctx.out(if id.is_empty() {
+                    format!("{name}\t{line}")
+                } else {
+                    line
+                });
                 out.push(
-                    json!({ "key": r.key, "harness": r.harness, "nativeId": r.native_id,
+                    json!({ "nodeId": r.node_id, "node": name, "seenAt": r.seen_at,
+                    "key": r.key, "harness": r.harness, "nativeId": r.native_id,
                     "format": r.format, "cwd": r.cwd, "title": r.title, "modifiedAt": r.modified_at,
                     "size": r.size, "turns": r.turns, "live": r.live, "resumable": r.resumable,
                     "teleportable": r.teleportable, "cwdOffered": r.cwd_offered,
@@ -1125,6 +1330,7 @@ pub async fn run(core: &Core, hub: &kls_node::Hub, cmd: &SessionsCmd, ctx: &Ctx)
             to,
             cwd,
             confirm_uncertain,
+            remove_original,
             wait,
         } => {
             let id = node_id(core, node).await?;
@@ -1138,7 +1344,35 @@ pub async fn run(core: &Core, hub: &kls_node::Hub, cmd: &SessionsCmd, ctx: &Ctx)
                     "a teleport needs --to <node> and --cwd <one of its trusted directories>",
                 ));
             }
+            let mut original = None;
+            if *remove_original {
+                if action != "teleport" {
+                    return Err(fail(
+                        Code::UsageError,
+                        "--remove-original comes with --action teleport",
+                    ));
+                }
+                if let Some(why) = purge::blocked(core, &id).await? {
+                    return Err(fail(Code::RefusedNode, why));
+                }
+                let t = purge::target_of_native(core, &id, key)
+                    .await
+                    .map_err(|e| fail(Code::InvalidState, format!("{e:#}")))?;
+                let by = kls_core::hosts::Origin::fleet("sessions.cli");
+                let p = purge::preview(core, &t, *confirm_uncertain, by, purge::WAIT)
+                    .await
+                    .map_err(host_refusal)?;
+                eprintln!("deleted from the origin once the target has continued it:");
+                for l in preview_lines(&p) {
+                    eprintln!("{l}");
+                }
+                original = Some(p);
+            }
             let req = kls_core::native::AdoptRequest {
+                remove_preview: original
+                    .as_ref()
+                    .map(|p| p.action_id.clone())
+                    .unwrap_or_default(),
                 node_id: id.clone(),
                 key: key.clone(),
                 action: action.clone(),
@@ -1146,14 +1380,9 @@ pub async fn run(core: &Core, hub: &kls_node::Hub, cmd: &SessionsCmd, ctx: &Ctx)
                 target_cwd: cwd.clone().unwrap_or_default(),
                 actor: "owner:cli".into(),
                 confirm_uncertain: *confirm_uncertain,
+                ..Default::default()
             };
-            let got = match core.adopt_native(&req).await {
-                Ok(g) => g,
-                Err(e) if e.downcast_ref::<kls_core::control::Blocked>().is_some() => {
-                    return Err(e);
-                }
-                Err(e) => return Err(fail(Code::RefusedPolicy, e.to_string())),
-            };
+            let got = adopt_native(core, &req).await?;
             let handle = if got.dispatch_id.is_empty() {
                 &got.teleport_id
             } else {
@@ -1170,13 +1399,40 @@ pub async fn run(core: &Core, hub: &kls_node::Hub, cmd: &SessionsCmd, ctx: &Ctx)
             }
             let mut d = Done::data(json!({ "adoptionId": got.adoption_id,
                 "dispatchId": got.dispatch_id, "teleportId": got.teleport_id,
-                "teleportStatus": status }));
+                "teleportStatus": status, "removes": original }));
             if !got.dispatch_id.is_empty() {
                 d.next = vec![format!(
                     "keleustes sessions wait {} --for started",
                     got.dispatch_id
                 )];
             }
+            Ok(d)
+        }
+        SessionsCmd::Migrate {
+            node,
+            key,
+            to_harness,
+            mode,
+            confirm_uncertain,
+        } => {
+            let req = kls_core::native::AdoptRequest {
+                node_id: node_id(core, node).await?,
+                key: key.clone(),
+                action: "migrate".into(),
+                target_harness: to_harness.clone(),
+                mode: mode.clone(),
+                actor: "owner:cli".into(),
+                confirm_uncertain: *confirm_uncertain,
+                ..Default::default()
+            };
+            let got = adopt_native(core, &req).await?;
+            ctx.out(&got.dispatch_id);
+            let mut d = Done::data(json!({ "adoptionId": got.adoption_id,
+                "dispatchId": got.dispatch_id, "harness": to_harness, "mode": mode }));
+            d.next = vec![format!(
+                "keleustes sessions wait {} --for started",
+                got.dispatch_id
+            )];
             Ok(d)
         }
         SessionsCmd::Requests { state } => {

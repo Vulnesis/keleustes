@@ -1,7 +1,9 @@
 //! Native session adoption (docs/gaps/harnesses.md G3): the past sessions
 //! third-party harnesses left on each host, as the host reports them in
 //! `NodeFrame.native`, and adopting one: continue it here (`resume`), mirror
-//! a live one read-only (`follow`) or move it to another node (`teleport`).
+//! a live one read-only (`follow`), move it to another node (`teleport`) or
+//! continue it in another harness on the same node (`migrate`: belai converts
+//! a copy, and the original is only read).
 //!
 //! Host text is untrusted: every row is cleaned again here (controls
 //! dropped, titles at most 120 characters, refusals 200), keys and ids are
@@ -43,6 +45,9 @@ pub mod kinds {
     pub const NATIVE_REFUSED: &str = "native.refused";
     /// A native bundle was stored and the target asked to take it.
     pub const NATIVE_TELEPORT: &str = "native.teleport";
+    /// The original of a teleport can go, was removed or was kept (`outcome`,
+    /// `reason`).
+    pub const NATIVE_ORIGINAL: &str = "native.original";
     pub const PREFIXES: [&str; 1] = ["native."];
 }
 
@@ -55,8 +60,17 @@ pub const REFUSAL_MAX: usize = 200;
 /// ("uncertain"), and the teleport a `teleport_in` imports.
 pub const OPT_CONFIRM: &str = "native_confirm";
 pub const OPT_TELEPORT_ID: &str = "teleport_id";
+/// What a `migrate` carries: [`MODE_HISTORY`] or [`MODE_SUMMARY`].
+pub const OPT_MIGRATE_MODE: &str = "migrate_mode";
 /// The dispatch feature a host lists when it takes `Dispatch.native_adopt`.
 pub const FEATURE: &str = "native_adopt";
+/// The dispatch feature a host lists when it takes `native_adopt` "migrate".
+pub const FEATURE_MIGRATE: &str = "native_migrate";
+/// The dispatch feature a host lists when its native bundles carry, and it
+/// takes, the files a session keeps beside its transcript ([`SIDECARS`]).
+pub const FEATURE_SIDECARS: &str = "native_sidecars";
+/// The bundle file those travel in.
+pub const SIDECARS: &str = "sidecars.tar";
 /// The session mode belai upserts a follow mirror with.
 pub const FOLLOW_MODE: &str = "follow";
 
@@ -76,6 +90,8 @@ pub enum AdoptAction {
     Resume,
     Follow,
     Teleport,
+    /// Continue it in another harness on the same node.
+    Migrate,
 }
 
 impl AdoptAction {
@@ -84,6 +100,7 @@ impl AdoptAction {
             AdoptAction::Resume => "resume",
             AdoptAction::Follow => "follow",
             AdoptAction::Teleport => "teleport",
+            AdoptAction::Migrate => "migrate",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -91,10 +108,30 @@ impl AdoptAction {
             "resume" | "continue" => AdoptAction::Resume,
             "follow" => AdoptAction::Follow,
             "teleport" => AdoptAction::Teleport,
+            "migrate" => AdoptAction::Migrate,
             _ => return None,
         })
     }
 }
+
+/// What a migration carries: the messages, with tool calls as text.
+pub const MODE_HISTORY: &str = "history";
+/// A fresh session whose first prompt is a summary of the old one.
+pub const MODE_SUMMARY: &str = "summary";
+/// belai itself, as the harness a session is migrated to.
+pub const BELAI: &str = "belai";
+
+/// The store formats belai reads a session from to migrate it.
+const READABLE: [&str; 5] = [
+    "jsonl-claude",
+    "jsonl-codex",
+    "jsonl-pi",
+    "sqlite-goose",
+    "sqlite-opencode",
+];
+/// The harnesses belai writes a history for. Any other one that starts with a
+/// prompt takes a summary.
+const WRITABLE: [&str; 6] = ["claude-code", "codex", "pi", "goose", "opencode", BELAI];
 
 /// One native frame, as the node server read it off the wire.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -111,11 +148,19 @@ pub struct NativeFrame {
 pub struct AdoptRequest {
     pub node_id: String,
     pub key: String,
-    /// "resume", "follow" or "teleport".
+    /// "resume", "follow", "teleport" or "migrate".
     pub action: String,
     /// teleport: the node it moves to and one of that node's trusted dirs.
     pub target_node: String,
     pub target_cwd: String,
+    /// migrate: the harness it continues in ([`BELAI`] included), and
+    /// [`MODE_HISTORY`] or [`MODE_SUMMARY`].
+    pub target_harness: String,
+    pub mode: String,
+    /// teleport: the delete preview the owner approved, to remove the original
+    /// once the target has continued it ([`crate::sessions::original`]).
+    /// Empty keeps it.
+    pub remove_preview: String,
     /// Who asked: "owner", "owner:cli".
     pub actor: String,
     /// The owner confirmed that a session reported "uncertain" is not
@@ -128,7 +173,7 @@ pub struct AdoptRequest {
 #[serde(rename_all = "camelCase")]
 pub struct Adopted {
     pub adoption_id: String,
-    /// resume/follow: the session dispatch.
+    /// resume/follow/migrate: the session dispatch.
     pub dispatch_id: String,
     /// teleport: the teleport (the target's dispatch follows the upload).
     pub teleport_id: String,
@@ -157,6 +202,10 @@ pub struct TeleportNative {
     /// file, or "rows" for a sqlite dialect), for the `native.teleport` audit.
     /// The target checks the bundle against the same list before importing.
     pub files: Vec<NativeFileRef>,
+    /// Both hosts take [`SIDECARS`]: the source is asked to add them.
+    pub sidecars: bool,
+    /// The original goes once the target has continued it.
+    pub removal: Option<crate::sessions::original::Removal>,
 }
 
 /// One part of a native bundle as its upload header names it.
@@ -324,7 +373,7 @@ pub fn refusal(
                 return Some("only a live session can be followed".into());
             }
         }
-        AdoptAction::Resume | AdoptAction::Teleport => {
+        AdoptAction::Resume | AdoptAction::Teleport | AdoptAction::Migrate => {
             if row.live == "live" {
                 return Some(LIVE_REFUSAL.into());
             }
@@ -367,9 +416,67 @@ pub fn refusal(
                 }
             }
         }
+        AdoptAction::Migrate => {
+            if !source.host.capabilities.takes_feature(FEATURE_MIGRATE) {
+                return Some(format!(
+                    "node {} does not migrate sessions (update belai on the host)",
+                    source.name
+                ));
+            }
+            if !READABLE.contains(&row.format.as_str()) {
+                return Some(format!("belai cannot convert {} sessions", row.harness));
+            }
+        }
         AdoptAction::Follow => {}
     }
     None
+}
+
+/// Why `row` cannot continue in `harness` on its node with `mode`, beyond
+/// what [`refusal`] says of the session itself.
+pub fn migrate_refusal(
+    row: &NativeSession,
+    source: &Node,
+    harness: &str,
+    mode: &str,
+) -> Option<String> {
+    if harness.is_empty() {
+        return Some("pick the harness to continue in".into());
+    }
+    if harness == row.harness {
+        return Some(format!("it is a {harness} session already; continue it"));
+    }
+    if !matches!(mode, MODE_HISTORY | MODE_SUMMARY) {
+        return Some("a migration carries the history or a summary".into());
+    }
+    if harness == BELAI {
+        return None;
+    }
+    if !launchable(source, harness) {
+        return Some(format!("node {} cannot start {harness}", source.name));
+    }
+    if mode == MODE_HISTORY && !WRITABLE.contains(&harness) {
+        return Some(format!(
+            "belai cannot write {harness} sessions; use a summary"
+        ));
+    }
+    None
+}
+
+/// The harnesses `row` can continue in on its node: id and name, belai last.
+pub fn migrate_targets(row: &NativeSession, source: &Node) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = source
+        .host
+        .harnesses
+        .iter()
+        .filter(|h| h.launchable() && h.id != row.harness && h.id != BELAI)
+        .map(|h| {
+            let name = if h.name.is_empty() { &h.id } else { &h.name };
+            (h.id.clone(), name.clone())
+        })
+        .collect();
+    out.push((BELAI.into(), "belai".into()));
+    out
 }
 
 /// Whether a teleport's session id names a native session.
@@ -378,7 +485,7 @@ pub fn native_teleport_key(session_id: &str) -> Option<&str> {
 }
 
 impl Core {
-    async fn native_audit(
+    pub(crate) async fn native_audit(
         &self,
         event: &str,
         msg: String,
@@ -452,6 +559,7 @@ impl Core {
     async fn native_refuse(&self, req: &AdoptRequest, harness: &str, why: String) -> anyhow::Error {
         let payload = json!({"node": req.node_id, "key": req.key, "action": req.action,
             "harness": harness, "targetNode": req.target_node, "targetCwd": req.target_cwd,
+            "targetHarness": req.target_harness, "mode": req.mode,
             "confirmedUncertain": req.confirm_uncertain, "origin": {"actor": req.actor},
             "reason": why, "outcome": "refused"});
         let _ = self
@@ -490,7 +598,7 @@ impl Core {
         req.key = req.key.trim().to_ascii_lowercase();
         let Some(action) = AdoptAction::parse(&req.action) else {
             let why = format!(
-                "unknown action {:?} (resume, follow or teleport)",
+                "unknown action {:?} (resume, follow, teleport or migrate)",
                 req.action
             );
             return Err(self.native_refuse(&req, "", why).await);
@@ -536,9 +644,39 @@ impl Core {
         ) {
             return Err(self.native_refuse(&req, &row.harness, why).await);
         }
+        if action == AdoptAction::Migrate
+            && let Some(why) = migrate_refusal(&row, &source, &req.target_harness, &req.mode)
+        {
+            return Err(self.native_refuse(&req, &row.harness, why).await);
+        }
+        let mut removal = None;
+        if !req.remove_preview.is_empty() {
+            use crate::sessions::original;
+            let got = match &target {
+                None => Err(anyhow::anyhow!("only a teleport removes the original")),
+                Some(t) => match original::blocked(self, &source, t).await {
+                    Ok(None) => {
+                        original::approved(self, &req.node_id, &req.key, &req.remove_preview).await
+                    }
+                    Ok(Some(why)) => Err(anyhow::anyhow!(why)),
+                    Err(e) => Err(e),
+                },
+            };
+            match got {
+                Ok(r) => removal = Some(r),
+                Err(e) => {
+                    let why = format!("the original cannot be removed: {e:#}");
+                    return Err(self.native_refuse(&req, &row.harness, why).await);
+                }
+            }
+        }
         let uncertain = row.live == "uncertain";
         let adoption_id = uuid::Uuid::now_v7().to_string();
-        let origin = json!({"actor": req.actor, "adoptionId": adoption_id});
+        let mut origin = json!({"actor": req.actor, "adoptionId": adoption_id});
+        if action == AdoptAction::Migrate {
+            // Kept with the dispatch, so it outlives the original.
+            origin["migratedFrom"] = json!(row.harness);
+        }
         let mut out = Adopted {
             adoption_id: adoption_id.clone(),
             ..Default::default()
@@ -553,7 +691,7 @@ impl Core {
             ..Default::default()
         };
         match action {
-            AdoptAction::Resume | AdoptAction::Follow => {
+            AdoptAction::Resume | AdoptAction::Follow | AdoptAction::Migrate => {
                 let mut spec = DispatchSpec {
                     kind: "session".into(),
                     cwd: row.cwd.clone(),
@@ -564,8 +702,13 @@ impl Core {
                     native_key: req.key.clone(),
                     ..Default::default()
                 };
-                if uncertain && req.confirm_uncertain && action == AdoptAction::Resume {
+                if uncertain && req.confirm_uncertain && action != AdoptAction::Follow {
                     spec.options.insert(OPT_CONFIRM.into(), "uncertain".into());
+                }
+                if action == AdoptAction::Migrate {
+                    spec.harness = req.target_harness.clone();
+                    spec.options
+                        .insert(OPT_MIGRATE_MODE.into(), req.mode.clone());
                 }
                 let id = match self.gateway() {
                     Ok(g) => g.dispatch(&req.node_id, spec).await,
@@ -596,6 +739,11 @@ impl Core {
                     schema_version: String::new(),
                     confirm_uncertain: uncertain && req.confirm_uncertain,
                     files: Vec::new(),
+                    sidecars: target
+                        .iter()
+                        .chain([&source])
+                        .all(|n| n.host.capabilities.takes_feature(FEATURE_SIDECARS)),
+                    removal: removal.clone(),
                 };
                 let t = match self
                     .teleport_request_native(&req.node_id, &req.target_node, &row, &meta)
@@ -621,6 +769,8 @@ impl Core {
                    "harness": row.harness, "format": row.format, "nativeId": row.native_id,
                    "live": row.live, "confirmedUncertain": uncertain && req.confirm_uncertain,
                    "targetNode": req.target_node, "targetCwd": dir,
+                   "targetHarness": req.target_harness, "mode": req.mode,
+                   "removeOriginal": removal.is_some(),
                    "dispatchId": out.dispatch_id, "teleportId": out.teleport_id,
                    "adoptionId": adoption_id, "origin": origin, "outcome": adoption.outcome}),
             &req.node_id,
@@ -657,6 +807,19 @@ impl Core {
             .link_native_adoption(dispatch_id, session_id)
             .await?;
         Ok(a.action == "follow")
+    }
+
+    /// The harness the session of `dispatch_id` was migrated from, if it was.
+    pub async fn migrated_from(&self, dispatch_id: &str) -> Result<Option<String>> {
+        if dispatch_id.is_empty() {
+            return Ok(None);
+        }
+        let Some(d) = self.store().dispatch(dispatch_id).await? else {
+            return Ok(None);
+        };
+        let spec: DispatchSpec = serde_json::from_str(&d.spec_json).unwrap_or_default();
+        let origin: Value = serde_json::from_str(&spec.origin_json).unwrap_or_default();
+        Ok(origin["migratedFrom"].as_str().map(str::to_string))
     }
 
     /// Whether a session only mirrors a live native session: no prompt,
@@ -897,6 +1060,51 @@ mod tests {
             Some(CWD_REFUSAL)
         );
     }
+
+    #[test]
+    fn migrations_need_a_host_a_source_and_a_target_that_fit() {
+        use AdoptAction::Migrate;
+        let old = node("old", true);
+        let why = refusal(&row("idle"), Migrate, false, &old, None).unwrap();
+        assert!(why.contains("update belai"), "{why}");
+        let mut src = node("a", true);
+        let caps = &mut src.host.capabilities;
+        caps.dispatch_features.push(FEATURE_MIGRATE.into());
+        for (id, state) in [("codex", "launch"), ("crush", "launch"), ("pi", "detected")] {
+            src.host.harnesses.push(HarnessInfo {
+                id: id.into(),
+                state: state.into(),
+                ..Default::default()
+            });
+        }
+        let refused = |live: &str, sure| refusal(&row(live), Migrate, sure, &src, None);
+        assert_eq!(refused("idle", false), None);
+        assert_eq!(refused("live", true).as_deref(), Some(LIVE_REFUSAL));
+        assert_eq!(
+            refused("uncertain", false).as_deref(),
+            Some(UNCERTAIN_REFUSAL)
+        );
+        assert_eq!(refused("uncertain", true), None);
+        let mut r = row("idle");
+        r.format = "json-vscode".into();
+        assert!(refusal(&r, Migrate, false, &src, None).is_some());
+
+        let to = |h: &str, mode: &str| migrate_refusal(&row("idle"), &src, h, mode);
+        assert_eq!(to("codex", MODE_HISTORY), None);
+        assert_eq!(to(BELAI, MODE_HISTORY), None);
+        assert_eq!(to("crush", MODE_SUMMARY), None);
+        assert!(to("crush", MODE_HISTORY).unwrap().contains("summary"));
+        assert!(to("claude-code", MODE_HISTORY).is_some(), "the same one");
+        assert!(to("pi", MODE_SUMMARY).is_some(), "not launchable");
+        assert!(to("", MODE_HISTORY).is_some());
+        assert!(to("codex", "").is_some());
+        let ids: Vec<String> = migrate_targets(&row("idle"), &src)
+            .into_iter()
+            .map(|t| t.0)
+            .collect();
+        assert_eq!(ids, ["codex", "crush", BELAI]);
+    }
+
     #[test]
     fn native_file_lists_are_plain_names_with_sums() {
         let ok = |name: &str| NativeFileRef {

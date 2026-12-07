@@ -126,7 +126,7 @@ async fn finish_dry(core: &Core, id: &str, sha: &str) {
 async fn confirmed(core: &Core, kind: &str) -> Result<HostActionRow> {
     let class = class_of(kind).unwrap();
     let mut r = req(kind, Origin::owner("products"));
-    if matches!(class, Class::Provision | Class::Shell) {
+    if matches!(class, Class::Provision | Class::Shell) || kind == SESSION_DELETE {
         let dry = request_action(core, r.clone().dry()).await?;
         finish_dry(core, &dry.id, "p1").await;
         r.preview_sha256 = "p1".into();

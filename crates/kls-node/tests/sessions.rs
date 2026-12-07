@@ -332,6 +332,47 @@ async fn upsert_append_end_are_idempotent_and_owned() {
     assert_eq!(lines.len(), 2);
 }
 
+/// A host that still has a deleted session queued replays it: every call is
+/// acknowledged, so it stops, and nothing is stored again.
+#[tokio::test]
+async fn a_deleted_session_is_not_stored_again() {
+    let h = start().await;
+    let a = join(&h, pb::Capabilities::default()).await;
+    let mut sa = a.sessions();
+    let end = || pb::SessionEnd {
+        session_id: "s1".into(),
+        ended_at_ms: 99,
+        reason: "completed".into(),
+        ..Default::default()
+    };
+    sa.upsert(upsert("s1")).await.unwrap();
+    sa.end(end()).await.unwrap();
+    let by = kls_core::hosts::Origin::fleet("sessions");
+    kls_core::sessions::purge::forget(h.core(), "s1", &by)
+        .await
+        .unwrap();
+
+    sa.upsert(upsert("s1")).await.unwrap();
+    let r = sa
+        .append(pb::SessionEntries {
+            session_id: "s1".into(),
+            entries: vec![entry(4, "a"), entry(5, "b")],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(r.next_index, 6);
+    sa.end(end()).await.unwrap();
+    let store = h.core().store();
+    assert!(store.session("s1").await.unwrap().is_none());
+    assert!(store.entries("s1", 0, 0).await.unwrap().is_empty());
+    assert!(store.session_extras("s1").await.unwrap().is_none());
+
+    // Other sessions of the host are stored as before.
+    sa.upsert(upsert("s2")).await.unwrap();
+    assert!(store.session("s2").await.unwrap().is_some());
+}
+
 #[tokio::test]
 async fn inbox_replays_streams_live_and_keeps_until_acked() {
     let h = start().await;

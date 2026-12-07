@@ -2,7 +2,9 @@
 //! Owner: M1 sessions workstream.
 
 use crate::server::{Hub, authenticate, authenticate_any, internal};
-use kls_core::sessions::{AuditLine, Entry, InboxBody, InboxItem, Refusal, Session, kinds};
+use kls_core::sessions::{
+    AuditLine, Entry, InboxBody, InboxItem, Refusal, Session, kinds, original,
+};
 use kls_proto::v1::{self as pb, inbox_item, sessions_server::Sessions};
 use std::pin::Pin;
 use tokio::sync::broadcast::error::RecvError;
@@ -197,11 +199,43 @@ pub fn inbox_pb(item: &InboxItem) -> anyhow::Result<pb::InboxItem> {
     })
 }
 
+/// Removes the originals of `teleports` in the background: the host that
+/// reports is not kept waiting for the one that deletes.
+pub(crate) fn remove_originals(core: &kls_core::Core, teleports: Vec<String>) {
+    if teleports.is_empty() {
+        return;
+    }
+    let core = core.clone();
+    tokio::spawn(async move {
+        for t in teleports {
+            if let Err(e) = original::run(&core, &t, kls_core::sessions::purge::WAIT).await {
+                tracing::warn!("original of teleport {t}: {e:#}");
+            }
+        }
+    });
+}
+
+impl Svc {
+    /// The session was deleted: what its host replays is acknowledged, so
+    /// the host stops sending it, and not stored.
+    async fn purged(&self, node: &str, session_id: &str) -> Result<bool, Status> {
+        self.hub
+            .core()
+            .store()
+            .session_purged(session_id, node)
+            .await
+            .map_err(internal)
+    }
+}
+
 #[tonic::async_trait]
 impl Sessions for Svc {
     async fn upsert(&self, req: Request<pb::SessionUpsert>) -> Result<Response<pb::Ok>, Status> {
         let node = authenticate(&self.hub, &req).await?;
         let u = req.into_inner();
+        if self.purged(&node, &u.session_id).await? {
+            return Ok(Response::new(pb::Ok {}));
+        }
         let mut upd = extras_of(&u);
         let plan = crate::status::plan_limits_of(&u.plan_limits);
         let mut s = session_of(u);
@@ -265,12 +299,27 @@ impl Sessions for Svc {
                 })
             })
             .collect::<Result<Vec<_>, Status>>()?;
+        if self.purged(&node, &r.session_id).await? {
+            let next = entries.iter().map(|e| e.idx + 1).max().unwrap_or(0);
+            return Ok(Response::new(pb::AppendResult {
+                next_index: next.max(0) as u64,
+            }));
+        }
         let out = self
             .hub
             .core()
             .session_append(&node, &r.session_id, &entries)
             .await
             .map_err(status)?;
+        // A teleported session was continued: its original may go now. An
+        // error is answered as one, so the host sends the entries again.
+        let core = self.hub.core();
+        if let Some(t) = original::resumed(core, &node, &r.session_id, &entries)
+            .await
+            .map_err(internal)?
+        {
+            remove_originals(core, vec![t]);
+        }
         Ok(Response::new(pb::AppendResult {
             next_index: out.next_index.max(0) as u64,
         }))
@@ -279,6 +328,9 @@ impl Sessions for Svc {
     async fn end(&self, req: Request<pb::SessionEnd>) -> Result<Response<pb::Ok>, Status> {
         let node = authenticate(&self.hub, &req).await?;
         let r = req.into_inner();
+        if self.purged(&node, &r.session_id).await? {
+            return Ok(Response::new(pb::Ok {}));
+        }
         let reason: String = r.reason.chars().take(500).collect();
         self.hub
             .core()

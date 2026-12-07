@@ -685,9 +685,18 @@ because only one client can drive a process.
 - Resume: `Dispatch.harness_resume` uses `resume_argv` with the native id.
   Keleustes offers **Resume** on an ended harness session whose node still
   advertises that harness and whose `harness_session_id` is set.
-- Teleport is not supported for harness sessions in v1. The native file
-  belongs to the harness's home on that host. `Teleport` refuses them with a
-  reason.
+- Teleport: a running harness session is refused with a reason. Once it has
+  ended, its files are a native session of its host, and that is what
+  travels, to the same harness on another host. When both hosts list
+  `native_sidecars`, the files a session keeps beside its transcript go too.
+- The original stays. When the owner asks for its removal, they approve a
+  delete preview first. It goes only after the target reports
+  `harness_continuity` for the same native session, with a bundle that was
+  whole and a fresh preview with the approved hash. Otherwise it is kept and
+  the Sessions screen says why (`kls-core/src/sessions/original.rs`).
+- Migrate: an ended native session continues in another harness on its host,
+  from its history or from a summary. belai converts a copy and only reads the
+  original (host feature `native_migrate`).
 
 ### C5. A2A for a harness session: MCP bridge
 

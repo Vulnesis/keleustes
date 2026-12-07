@@ -820,6 +820,10 @@ async fn apply(hub: &Hub, node_id: &str, body: Option<node_frame::Body>) -> Resu
         }
         Some(node_frame::Body::Native(n)) => {
             hub.core.native_apply(node_id, crate::native::of(n)).await?;
+            // Originals that could not be removed when their teleport was
+            // continued (this host was offline, or the factory stopped).
+            let due = kls_core::sessions::original::due(&hub.core, node_id).await?;
+            crate::sessions::remove_originals(&hub.core, due);
         }
         Some(node_frame::Body::Status(s)) => {
             hub.core()

@@ -44,7 +44,7 @@ e2e:
     cd {{belai}} && KELEUSTES_BIN={{justfile_directory()}}/target/debug/keleustes \
       go test -count=1 -run TestKeleustesEndToEnd -v ./internal/factorylink/
     cd {{belai}} && KELEUSTES_BIN={{justfile_directory()}}/target/debug/keleustes \
-      go test -count=1 -run 'TestKeleustes(RemoteControl|CrossHost)$' -v ./e2e/
+      go test -count=1 -run 'TestKeleustes(RemoteControl|CrossHost|SessionManagement)$' -v ./e2e/
 
 # installers for this platform into target/packages (needs: cargo install cargo-packager --locked)
 # e.g. `just package`, `just package deb,appimage`

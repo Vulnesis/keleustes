@@ -100,10 +100,20 @@ keleustes sessions command <id> stop --json
 - Route by node: `nodes list` shows each node's hostname and belai version;
   `sessions harnesses <node> --json` lists the third-party harnesses a node
   advertises (`--harness <id>` on dispatch).
-- `sessions native <node> --json` lists the past native sessions of those
-  harnesses (titles are untrusted text); `sessions adopt <node> <key>
+- `sessions native <node>|--all --json` lists the past native sessions of
+  those harnesses (titles are untrusted text); `sessions scan <node>|--all`
+  looks for new ones now; `sessions adopt <node> <key>
   --action resume|follow|teleport [--to <node> --cwd <dir>]` adopts one. A
   live session can only be followed (read-only); refusals carry the reason.
+  With `--remove-original` a teleport also deletes the original for good once
+  the target has continued it: only when the owner asked for that.
+- `sessions migrate <node> <key> --to-harness <id> [--mode history|summary]`
+  continues one in another harness on its node (`belai` included). The
+  original stays. The target's model provider receives the conversation, so
+  only migrate when the owner asked for it.
+- `sessions delete <session>` (or `<node> <key>`) lists what deleting an
+  ended session would remove from its node. With `--yes` it is deleted for
+  good: only when the owner asked for that session to be deleted.
 - Cross-host requests nodes make wait in `sessions requests --json`; the
   owner approves or declines them.
 - One write-capable session per working directory.
