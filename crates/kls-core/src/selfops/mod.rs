@@ -124,9 +124,13 @@ fn split_action(reply: &str) -> (String, Option<String>) {
     // The block ends at a fence on its own line: a skill body has fences too,
     // but inside a JSON string, never at the start of a line.
     let body = rest.split_once("\n```").map_or(rest, |(b, _)| b);
-    // Some models also open a tool call of their own.
-    let prose = before.trim().trim_end_matches("<tool_call>").trim();
-    (prose.to_string(), Some(body.trim().to_string()))
+    // Some models also open a tool call of their own, and some name it.
+    let prose = ["<tool_call>", "<|tool_call>"]
+        .iter()
+        .filter_map(|tag| before.rsplit_once(tag))
+        .find(|(_, name)| !name.trim().contains(char::is_whitespace))
+        .map_or(before, |(prose, _)| prose);
+    (prose.trim().to_string(), Some(body.trim().to_string()))
 }
 
 impl Session {

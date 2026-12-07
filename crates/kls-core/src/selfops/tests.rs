@@ -610,8 +610,13 @@ fn a_router_is_settled_on_the_model_it_picked() {
 
 #[test]
 fn a_models_own_tool_call_tag_is_not_shown() {
-    let (prose, block) = split_action("Looking.<tool_call>\n```keleustes\n{}\n```");
-    assert_eq!((prose.as_str(), block.as_deref()), ("Looking.", Some("{}")));
+    for tag in ["<tool_call>", "<|tool_call>call:keleustes-self"] {
+        let (prose, block) = split_action(&format!("Looking.{tag}\n```keleustes\n{{}}\n```"));
+        assert_eq!((prose.as_str(), block.as_deref()), ("Looking.", Some("{}")));
+    }
+    let said = "The <tool_call> tag is a model's own.";
+    let (prose, _) = split_action(&format!("{said}\n```keleustes\n{{}}\n```"));
+    assert_eq!(prose, said);
 }
 
 #[test]
