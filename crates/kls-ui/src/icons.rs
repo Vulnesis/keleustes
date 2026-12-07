@@ -2,6 +2,10 @@
 //! `assets/Phosphor-LICENSE`. Use as text: `icons::label(icons::CHECK, "Save")`.
 
 pub(crate) static FONT: &[u8] = include_bytes!("../assets/Phosphor.ttf");
+/// Geist and Geist Mono (variable weight), SIL Open Font License; see
+/// `assets/Geist-LICENSE`.
+static SANS: &[u8] = include_bytes!("../assets/Geist.ttf");
+static MONO: &[u8] = include_bytes!("../assets/GeistMono.ttf");
 
 pub const GAUGE: &str = "\u{e628}";
 pub const PULSE: &str = "\u{e000}";
@@ -142,10 +146,27 @@ pub const CLOUD_ARROW_DOWN: &str = "\u{e1ac}";
 /// The bundled Phosphor has no radar glyph; crosshair stands in.
 pub const RADAR: &str = "\u{e1d6}";
 
-/// Adds the icon font as a fallback to both text families, so icon
+/// Puts Geist first in both text families, with egui's own fonts behind it
+/// for what it lacks, and adds the icon font as the last fallback, so icon
 /// codepoints render inline with any label.
 pub fn install(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
+    for (name, data, family) in [
+        ("geist", SANS, egui::FontFamily::Proportional),
+        ("geist-mono", MONO, egui::FontFamily::Monospace),
+    ] {
+        let mut font = egui::FontData::from_static(data);
+        // The file's own default may be its thinnest weight.
+        font.tweak.coords = egui::epaint::text::VariationCoords::new([("wght", 400.0)]);
+        fonts
+            .font_data
+            .insert(name.into(), std::sync::Arc::new(font));
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .insert(0, name.into());
+    }
     fonts.font_data.insert(
         "phosphor".into(),
         std::sync::Arc::new(egui::FontData::from_static(FONT)),

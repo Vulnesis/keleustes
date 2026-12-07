@@ -1,0 +1,39 @@
+# Form fields and dialogs
+
+Every form in the desktop app uses the fields in `crates/kls-ui/src/kit/field.rs` and the dialog in `kit/dialog.rs`. Screens do not add egui's own text boxes, dropdowns, checkboxes or windows.
+
+## Which field
+
+| The value is | Use |
+|---|---|
+| Short text | `text` (`.mono()` for paths, ids and globs) |
+| A secret | `secret` |
+| A number | `number` with a `Num` (range, step, unit) |
+| One of up to about four short choices | `segments` |
+| One of five or more, or of names that change | `select` |
+| Free text with likely values | `suggest` |
+| Inherited, on or off | `tri` |
+| A list | `tags`, or `tags_str` when it is stored as one string |
+| Several of a short fixed set | `choices` |
+| A setting that is on or off | `switch` |
+| A confirmation, or a picked row | `check` |
+| Long text | `area`, or `area_with` for buttons inside its frame |
+| Something nobody can edit here | `read_only` |
+| A filter above a list | `Field::search` and `filter` |
+
+## Rules
+
+- The label sits above the field and the unit inside it. Help is written under the field, not in a tooltip.
+- Showing a form changes nothing. A stored value that is not among the choices is kept and shown, a blank number stays blank, and `tags_str` rewrites its string only when the list is edited.
+- State is never shown by colour alone: "Changed", "Needs a restart" and range errors are words.
+- A disabled field says why under it.
+- A counter appears only where the code behind the field has a limit, in the unit that code counts (`Limit::Chars` or `Limit::Bytes`).
+- A dialog has one main action, named with a verb. Its footer says what will happen, or what is missing while the action is off.
+- Esc, Cancel and X close a dialog. A click outside closes it only while nothing in it has been edited. Esc closes an open dropdown first.
+
+## Checking by eye
+
+- `cargo run -p kls-ui --example fields` shows every field and its states.
+- `cargo run -p kls-ui --example screens -- budgets` opens one screen over an empty temporary database. Nothing listens and your own data is not read.
+
+Both take `--light` and `--shot out.png`. `screens` also takes `--do click:x,y`, `--do type:text` and `--do key:Escape` to reach a dialog first.

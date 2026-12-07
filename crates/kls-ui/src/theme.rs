@@ -64,12 +64,13 @@ pub struct Palette {
 }
 
 impl Palette {
-    /// The stronger outline for a hovered card.
+    /// The outline of a form field or a hovered card: 3:1 on every surface,
+    /// so a box can be found without its fill.
     pub fn line_strong(&self) -> Color32 {
         if self.bg == DARK.bg {
             Color32::from_rgb(0x56, 0x68, 0x7e)
         } else {
-            Color32::from_rgb(0x8a, 0x97, 0xa8)
+            Color32::from_rgb(0x7d, 0x89, 0x99)
         }
     }
 }
@@ -292,6 +293,24 @@ mod tests {
                     contrast(c, bg) >= 4.5,
                     "{c:?} on selection {bg:?} (dark={dark})"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn fields_can_be_seen_and_chosen_text_read() {
+        for p in [DARK, LIGHT] {
+            for s in [p.bg, p.panel] {
+                assert!(contrast(p.line_strong(), s) >= 3.0, "field edge on {s:?}");
+                // The wash is premultiplied: source over the surface.
+                let a = 1.0 - p.gold_wash.a() as f32 / 255.0;
+                let over = |c: u8, d: u8| (c as f32 + d as f32 * a).round() as u8;
+                let bg = Color32::from_rgb(
+                    over(p.gold_wash.r(), s.r()),
+                    over(p.gold_wash.g(), s.g()),
+                    over(p.gold_wash.b(), s.b()),
+                );
+                assert!(contrast(p.gold_text, bg) >= 4.5, "chosen text on {bg:?}");
             }
         }
     }

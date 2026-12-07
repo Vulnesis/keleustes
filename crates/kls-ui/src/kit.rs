@@ -9,6 +9,9 @@
 //! the shared layout pieces (wrapping grids, side-by-side splits) and small
 //! controls (tabs, filter chips, field labels, list rows, table rules).
 
+pub mod dialog;
+pub mod field;
+
 use crate::icons;
 use crate::theme::{Palette, palette};
 use egui::{
