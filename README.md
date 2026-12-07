@@ -116,6 +116,10 @@ there.
 Not built yet:
 - **Auto-update:** there is no release channel to update from yet.
 
+## License
+
+[Apache-2.0](LICENSE).
+
 ## Checks
 
 ```sh
