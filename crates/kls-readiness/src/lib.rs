@@ -14,6 +14,7 @@
 
 pub mod capabilities;
 pub mod context;
+pub mod custom;
 pub mod facts;
 pub mod fix;
 pub mod ingest;
@@ -132,6 +133,7 @@ pub async fn scan_local(core: &Core, trigger: &str, target: Option<Target>) -> R
         only_repos: target.repos.clone(),
         machine_only: target.machine_only,
         forge_hosts,
+        tools: overrides::in_use().probes(),
     };
     let report = kls_scan::scan(&o).await;
     let r = ingest(

@@ -189,6 +189,9 @@ pub struct Facts {
     pub local: bool,
     pub repos: Vec<Repo>,
     pub tools: Vec<Tool>,
+    /// Programs looked for besides the catalogue ("id|program"), found or
+    /// not.
+    pub looked_for: std::collections::BTreeSet<String>,
     pub forge_clis: Vec<ForgeCli>,
     pub keys: Vec<Key>,
     pub git_global: GitConfig,
@@ -311,6 +314,11 @@ pub fn from_report(r: &pb::ReadinessReport, local: bool) -> Facts {
                 path: t.path.clone(),
                 version: t.version.clone(),
             })
+            .collect(),
+        looked_for: r
+            .scope
+            .iter()
+            .flat_map(|s| s.looked_for.iter().cloned())
             .collect(),
         forge_clis: r
             .forge_clis

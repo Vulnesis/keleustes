@@ -104,7 +104,7 @@ Workflows. Only items a published workflow reaches are drawn.
 | Model tiers | `models.yaml` (see [Model tiers](#model-tiers-modelsyaml)) |
 | Workflow | `workflows/<slug>.yaml` |
 | Recommendation rules (docs/recommendations.md) | `recommendations/<name>.yaml` |
-| Changes to readiness rules (docs/readiness.md) | `readiness/<name>.yaml` |
+| Readiness rules: changes and your own (docs/readiness.md) | `readiness/<name>.yaml` |
 | Advice for finding a local model (docs/local-llm.md) | `model-advice/<name>.yaml` |
 | What Keleustes ships (read-only) | The same paths under `builtin/` |
 

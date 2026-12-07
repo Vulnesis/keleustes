@@ -84,8 +84,14 @@ Write:
   replaces it; `disabled: true` turns it off.
 - `readiness/<name>.yaml`: `rules`, each changing how a built-in readiness
   rule reports: `id`, then any of `disabled`, `severity`, `title`, `why`,
-  `docs`, `thresholds`. It cannot add a rule. The ids are in
-  `builtin/readiness/keleustes.yaml`.
+  `docs`, `thresholds`. The ids are in `builtin/readiness/keleustes.yaml`.
+  A new rule has an id under `custom.`, a `title`, and a `when` with any of
+  `tool_missing`, `git_config` (`key`, then one of `is`, `is_not`,
+  `ends_with`, `not_ends_with`), `languages`, `ecosystems` and `files`, all of
+  which must hold. Its `remedies` (`label`, `command`) are for the person to
+  copy; nothing runs them. A program Keleustes does not know goes under
+  `tools` (`id`, `program`, `label`) in the same file. It is looked for on
+  `PATH` and never run.
 - `model-advice/<name>.yaml`: the advice on the Local models screen. Read
   `builtin/model-advice/keleustes.yaml`.
 

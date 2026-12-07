@@ -1,9 +1,10 @@
 //! Changes to how the built-in rules report (docs/readiness.md, Changing a
 //! rule): off, severity, wording, a guide link and thresholds. The defaults
 //! are the shipped `library/readiness/` files; a person's `readiness/*.yaml`
-//! go over them field by field. What a rule looks for stays in [`crate::rules`].
+//! go over them field by field. What a rule looks for stays in
+//! [`crate::rules`]. The same files hold new rules ([`custom`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock, RwLock};
 
 use anyhow::{Context, Result, bail};
@@ -11,8 +12,10 @@ use kls_core::Core;
 use kls_core::library_fs::{self, FileKind};
 use serde::Deserialize;
 
+use crate::custom::{self, Tool, When};
 use crate::model::{Outcome, Remedy, Severity};
 use crate::rules::{RULES, slsa};
+use kls_scan::probe::MAX_EXTRA as MAX_TOOLS;
 
 pub const KIND: &str = "readiness";
 pub const DIR: &str = "readiness";
@@ -36,46 +39,64 @@ pub struct Override {
     /// An https link offered beside the rule's own remedies.
     pub docs: Option<String>,
     pub thresholds: BTreeMap<String, u32>,
+    /// Custom rules only: when it applies, and commands to copy.
+    pub when: Option<When>,
+    pub remedies: Option<Vec<custom::Command>>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct File {
+/// One file.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct File {
+    tools: Vec<Tool>,
     rules: Vec<Override>,
 }
 
 impl Override {
-    fn check(&self) -> Result<()> {
+    /// `tools`: the ids its file adds.
+    fn check(&self, tools: &BTreeSet<&str>) -> Result<()> {
         let id = &self.id;
-        if !RULES.iter().any(|(r, _)| r == id) {
-            let ids: Vec<&str> = RULES.iter().map(|(r, _)| *r).collect();
-            bail!("there is no rule {id:?}; the rules are {}", ids.join(", "));
-        }
-        let line = |what: &str, s: &Option<String>, max: usize| -> Result<()> {
-            if let Some(s) = s
-                && (s.trim().is_empty()
-                    || s.chars().count() > max
-                    || s.trim_end().chars().any(char::is_control))
-            {
-                bail!("rule {id}: {what} must be one line of 1-{max} characters");
+        let is_custom = id.starts_with(custom::PREFIX);
+        if !is_custom {
+            if !RULES.iter().any(|(r, _)| r == id) {
+                let ids: Vec<&str> = RULES.iter().map(|(r, _)| *r).collect();
+                bail!(
+                    "there is no rule {id:?}; a new one starts with {}, and the others are {}",
+                    custom::PREFIX,
+                    ids.join(", ")
+                );
             }
-            Ok(())
-        };
-        line("title", &self.title, 200)?;
-        line("why", &self.why, 1000)?;
-        line("docs", &self.docs, 500)?;
+            if self.when.is_some() || self.remedies.is_some() {
+                bail!("rule {id} is built in, so it takes no `when` or `remedies`");
+            }
+        }
+        for (what, s, max) in [
+            ("title", &self.title, 200),
+            ("why", &self.why, 1000),
+            ("docs", &self.docs, 500),
+        ] {
+            if let Some(s) = s {
+                custom::line(&format!("rule {id}: {what}"), s, max)?;
+            }
+        }
         if let Some(t) = &self.title {
-            let left = ["{title}", "{subject}", "{repo}"]
+            // A custom rule has no title of its own to put in.
+            let own = if is_custom { "{subject}" } else { "{title}" };
+            let left = [own, "{subject}", "{repo}"]
                 .iter()
                 .fold(t.clone(), |t, p| t.replace(p, ""));
             if left.contains(['{', '}']) {
-                bail!("rule {id}: a title takes only {{title}}, {{subject}} and {{repo}}");
+                let first = if is_custom { "" } else { "{title}, " };
+                bail!("rule {id}: a title takes only {first}{{subject}} and {{repo}}");
             }
         }
         if let Some(d) = &self.docs
             && (!d.starts_with("https://") || d.len() < 12 || d.trim().contains(' '))
         {
             bail!("rule {id}: docs must be an https:// link");
+        }
+        if is_custom {
+            return custom::check(self, tools);
         }
         for (name, n) in &self.thresholds {
             let Some((_, _, lo, hi)) = THRESHOLDS.iter().find(|t| t.0 == id && t.1 == name) else {
@@ -108,25 +129,50 @@ impl Override {
 }
 
 /// Parses and checks one file.
-pub fn parse(text: &str) -> Result<Vec<Override>> {
-    let f: File = serde_norway::from_str(text)?;
+pub fn parse(text: &str) -> Result<File> {
+    let f: File = serde_norway::from_str::<Option<File>>(text)?.unwrap_or_default();
+    if f.rules.is_empty() && f.tools.is_empty() {
+        bail!("expected `rules:` or `tools:`");
+    }
+    let mut tools = BTreeSet::new();
+    for t in &f.tools {
+        t.check()?;
+        if !tools.insert(t.id.as_str()) {
+            bail!("tool {} is listed twice", t.id);
+        }
+    }
+    if tools.len() > MAX_TOOLS {
+        bail!("at most {MAX_TOOLS} tools");
+    }
     for (i, r) in f.rules.iter().enumerate() {
-        r.check()?;
+        r.check(&tools)?;
         if f.rules[..i].iter().any(|x| x.id == r.id) {
             bail!("rule {} is listed twice", r.id);
         }
     }
-    Ok(f.rules)
+    Ok(f)
 }
 
-/// The overrides of every rule, by id.
+/// The overrides of every built-in rule and the custom rules, by id, and
+/// the tools they add.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Overrides(BTreeMap<String, Override>);
+pub struct Overrides {
+    rules: BTreeMap<String, Override>,
+    tools: BTreeMap<String, Tool>,
+}
 
 impl Overrides {
-    fn add(&mut self, rules: Vec<Override>) {
-        for r in rules {
-            let e = self.0.entry(r.id.clone()).or_insert_with(|| Override {
+    fn add(&mut self, f: File) {
+        for t in f.tools {
+            self.tools.insert(t.id.clone(), t);
+        }
+        for r in f.rules {
+            // A whole custom rule replaces an earlier one with its id.
+            if r.when.is_some() {
+                self.rules.insert(r.id.clone(), r);
+                continue;
+            }
+            let e = self.rules.entry(r.id.clone()).or_insert_with(|| Override {
                 id: r.id.clone(),
                 ..Default::default()
             });
@@ -134,20 +180,56 @@ impl Overrides {
         }
     }
 
+    /// The custom rules that are on.
+    pub fn custom(&self) -> impl Iterator<Item = &Override> {
+        self.rules
+            .values()
+            .filter(|r| r.when.is_some() && !self.off(&r.id))
+    }
+
+    /// A tool a file adds.
+    pub fn tool(&self, id: &str) -> Option<&Tool> {
+        self.tools.get(id)
+    }
+
+    /// What reporters are asked to look for besides the catalogue:
+    /// "id|program".
+    pub fn probes(&self) -> Vec<String> {
+        self.tools
+            .values()
+            .take(MAX_TOOLS)
+            .map(Tool::probe)
+            .collect()
+    }
+
+    /// Of these rules with open actions, the custom ones no file has any
+    /// more, as turned off.
+    pub fn retired<'a>(&self, rules: impl Iterator<Item = &'a str>) -> Vec<Outcome> {
+        rules
+            .filter(|r| r.starts_with(custom::PREFIX) && !self.rules.contains_key(*r))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|r| Outcome::Off(r.into()))
+            .collect()
+    }
+
     pub fn off(&self, rule: &str) -> bool {
-        self.0.get(rule).and_then(|o| o.disabled).unwrap_or(false)
+        self.rules
+            .get(rule)
+            .and_then(|o| o.disabled)
+            .unwrap_or(false)
     }
 
     /// A threshold; the shipped files give every one.
     pub fn threshold(&self, rule: &str, name: &str) -> Option<u32> {
-        self.0.get(rule)?.thresholds.get(name).copied()
+        self.rules.get(rule)?.thresholds.get(name).copied()
     }
 
     /// What the built-in rules reported, as these overrides have it. A rule
     /// that is off reports only that.
     pub fn apply(&self, outcomes: Vec<Outcome>) -> Vec<Outcome> {
         let mut out: Vec<Outcome> = self
-            .0
+            .rules
             .keys()
             .filter(|r| self.off(r))
             .map(|r| Outcome::Off(r.clone()))
@@ -157,7 +239,7 @@ impl Overrides {
                 Outcome::Found(f) if self.off(&f.scope.rule) => {}
                 Outcome::Unknown(s) if self.off(&s.rule) => {}
                 Outcome::Found(mut f) => {
-                    if let Some(o) = self.0.get(&f.scope.rule) {
+                    if let Some(o) = self.rules.get(&f.scope.rule) {
                         if let Some(s) = o.severity {
                             f.severity = s;
                         }
@@ -183,7 +265,7 @@ impl Overrides {
 }
 
 /// Fills a title in one pass, so a `{repo}` inside a subject stays as it is.
-fn fill(template: &str, title: &str, subject: &str, repo: &str) -> String {
+pub(crate) fn fill(template: &str, title: &str, subject: &str, repo: &str) -> String {
     let mut out = String::new();
     let mut rest = template.trim();
     while let Some(i) = rest.find('{') {
@@ -297,7 +379,7 @@ mod tests {
     #[test]
     fn the_shipped_file_lists_every_rule_and_changes_none() {
         for (id, _) in RULES {
-            assert!(SHIPPED.0.contains_key(*id), "{id} is not in library/");
+            assert!(SHIPPED.rules.contains_key(*id), "{id} is not in library/");
         }
         let before = vec![found(signing::OFF), found("recommend.x")];
         assert_eq!(SHIPPED.apply(before.clone()), before);

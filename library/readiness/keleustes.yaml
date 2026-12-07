@@ -10,6 +10,21 @@
 #     why: Our release policy needs signed commits.
 #     docs: https://example.com/signing
 #
+# A new rule has an id under custom., a title, and conditions that must all
+# hold. See docs/readiness.md, Your own rules.
+#
+# tools:                        # looked for on PATH, never run
+#   - {id: buf-cli, program: buf, label: Buf}
+# rules:
+#   - id: custom.buf
+#     title: Install Buf
+#     severity: low
+#     when:
+#       tool_missing: buf-cli   # also git_config, ecosystems, files
+#       languages: [protobuf]
+#     remedies:                 # to copy; Keleustes never runs them
+#       - {label: Install with Homebrew, command: brew install buf}
+#
 rules:
   # Forge CLI installed and signed in for each forge the repositories use.
   - id: forge.cli

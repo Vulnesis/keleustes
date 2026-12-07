@@ -33,11 +33,12 @@ pub fn register(name: &'static str, rules: ExtraRules) {
     v.push((name, rules));
 }
 
-/// Whether this process evaluates `rule`: a built-in rule, or one in a
-/// registered extra set (named by its prefix: "recommend" covers
+/// Whether this process evaluates `rule`: a built-in rule, a custom one, or
+/// one in a registered extra set (named by its prefix: "recommend" covers
 /// "recommend.*").
 pub fn evaluated(rule: &str) -> bool {
     RULES.iter().any(|(id, _)| *id == rule)
+        || rule.starts_with(crate::custom::PREFIX)
         || EXTRA
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -116,6 +117,7 @@ pub fn evaluate(f: &Facts, l: &Lookups, o: &RuleOpts) -> Vec<Outcome> {
     history::eval(f, &mut out);
     slsa::eval(f, l, o, &mut out);
     out.0 = o.overrides.apply(out.0);
+    crate::custom::eval(f, &o.overrides, &mut out);
     for (_, rules) in EXTRA.read().unwrap_or_else(|e| e.into_inner()).iter() {
         out.0.extend(rules(f, l, o));
     }

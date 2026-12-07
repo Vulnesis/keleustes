@@ -135,6 +135,54 @@ rules:
   version of the file stays in use.
 - `recommend.*` rules are changed in `recommendations/` instead.
 
+### Your own rules
+
+The same files can add rules. A new rule's id starts with `custom.`, and it
+needs a `title` and a `when`. Every condition under `when` must hold.
+
+```yaml
+tools:
+  - id: buf-cli
+    program: buf
+    label: Buf
+rules:
+  - id: custom.buf
+    title: Install Buf
+    severity: low
+    why: We lint protobuf with it before pushing.
+    when:
+      tool_missing: buf-cli
+      languages: [protobuf]
+    remedies:
+      - label: Install with Homebrew
+        command: brew install buf
+  - id: custom.work-email
+    title: "{repo} commits with a private address"
+    when:
+      git_config: {key: user.email, not_ends_with: "@example.com"}
+      languages: [go]
+```
+
+| Condition | Holds when |
+|---|---|
+| `tool_missing` | The machine does not have this tool: one Keleustes already looks for, or one under `tools` in the same file. |
+| `git_config` | The repository's `key` compares as given with one of `is`, `is_not`, `ends_with` and `not_ends_with`, ignoring case. An unset key is empty. Keys: `user.name`, `user.email`, `commit.gpgsign`, `tag.gpgsign`, `gpg.format`, `gpg.ssh.allowedSignersFile`. |
+| `languages`, `ecosystems` | The repository uses one of them. |
+| `files` | The repository has one of them among the files a scan records: package manifests, infrastructure files, CI definitions, and scanner and linter configs. A name matches in any folder, a path with `/` matches whole, and `*` may stand at either end. |
+
+- A rule with `tool_missing` opens one action for the machine and lists the
+  repositories. Any other rule opens one for each repository.
+- `severity` is `info` unless you set it. `why` and `docs` work as above. A
+  title takes `{subject}` and `{repo}`.
+- Remedies are commands to copy. Keleustes never runs them.
+- A tool under `tools` is looked for on `PATH` and never run, so it has no
+  version. `program` is a bare name. Up to 50 are looked for.
+- Other machines get the list with their next heartbeat and are asked for one
+  scan. Until a machine has looked, the rule does not say the tool is missing.
+  A broker or satellite from before this feature never looks, so update it.
+- Removing a rule, or turning it off, closes its open actions as `rule_off` at
+  the next scan.
+
 ## Actions
 
 An action is opened once. Later scans refresh it silently, so you are

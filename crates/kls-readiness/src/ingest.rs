@@ -334,15 +334,17 @@ pub async fn ingest(
             }
         }
     }
-    let outcomes = rules::evaluate(
-        &f,
-        &l,
-        &RuleOpts {
-            slsa_target: settings.slsa_target,
-            overrides: crate::overrides::in_use(),
-        },
-    );
+    let rule_opts = RuleOpts {
+        slsa_target: settings.slsa_target,
+        overrides: crate::overrides::in_use(),
+    };
+    let mut outcomes = rules::evaluate(&f, &l, &rule_opts);
     let existing = store.readiness_actions_for(&key).await?;
+    outcomes.extend(
+        rule_opts
+            .overrides
+            .retired(existing.iter().map(|a| a.rule_id.as_str())),
+    );
     let paths: HashSet<String> = f.repos.iter().map(|r| r.path.clone()).collect();
     let plan = reconcile::plan(&key, &outcomes, &existing, &paths, now);
 

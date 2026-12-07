@@ -62,6 +62,9 @@ pub struct Options {
     /// scanned repositories use (a partial scan passes the machine's known
     /// hosts, so their state stays current).
     pub forge_hosts: Vec<(String, String)>,
+    /// Programs to look for besides the catalogue ("name|program"); found
+    /// on PATH or not, never run.
+    pub tools: Vec<String>,
 }
 
 impl Default for Options {
@@ -78,6 +81,7 @@ impl Default for Options {
             only_repos: Vec::new(),
             machine_only: false,
             forge_hosts: Vec::new(),
+            tools: Vec::new(),
         }
     }
 }
@@ -157,7 +161,10 @@ pub async fn scan(o: &Options) -> pb::ReadinessReport {
     hosts.sort();
     hosts.dedup();
 
-    let (tools, forge_clis) = tokio::join!(probe::tools(), probe::forge_clis(&hosts));
+    let (mut tools, forge_clis) = tokio::join!(probe::tools(), probe::forge_clis(&hosts));
+    let looked_for = probe::extra(&o.tools);
+    tools.extend(probe::present(&looked_for));
+    tools.sort_by(|a, b| a.name.cmp(&b.name));
 
     let mut keys = machine::home()
         .map(|h| keys::ssh_keys(&h.join(".ssh")))
@@ -198,6 +205,7 @@ pub async fn scan(o: &Options) -> pb::ReadinessReport {
         digest: digest(&report),
         notes,
         only_repos: o.only_repos.clone(),
+        looked_for,
         ..Default::default()
     });
     report
