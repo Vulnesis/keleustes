@@ -1,5 +1,6 @@
 use std::sync::{Arc, Mutex};
 
+use super::trial::evaluate;
 use super::*;
 use crate::vault;
 use kls_store::llm::{LaunchProfileRow, LlmProvider};
@@ -166,6 +167,8 @@ async fn an_invalid_item_is_refused_before_the_person_is_asked() {
         r#"{"action":"files.save","path":"skills/tidy/SKILL.md","text":"---\nname: other\ndescription: d\n---\nx"}"#,
         r#"{"action":"files.save","path":"prompt/Not A Name.md","text":"x"}"#,
         r#"{"action":"files.save","path":"agents/x.md","text":"---\nname: Not A Name\n---\nx"}"#,
+        // The front matter without its lines of ---.
+        r#"{"action":"files.save","path":"prompt/notes.md","text":"kind: prompt\nname: notes\n\nx"}"#,
         r#"{"action":"files.save","path":"../x.md","text":"x"}"#,
         r#"{"action":"files.save","path":"models.yaml","text":"tiers: {}"}"#,
     ] {
@@ -590,6 +593,25 @@ async fn a_changed_launch_profile_is_tried_again() {
     profile.profile_json = r#"{"a":2}"#.into();
     store.upsert_launch_profile(&profile).await.unwrap();
     assert_eq!(weak().await.unwrap(), Verdict::NotSuited);
+}
+
+#[test]
+fn a_router_is_settled_on_the_model_it_picked() {
+    let free = Target {
+        model: "openrouter/free".into(),
+        ..remote("openrouter")
+    };
+    let one = provider::settled(&free, "acme/small:free").unwrap();
+    assert_eq!(one.model, "acme/small:free");
+    for bad in ["", "openrouter/free", "acme/small"] {
+        assert!(provider::settled(&free, bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_models_own_tool_call_tag_is_not_shown() {
+    let (prose, block) = split_action("Looking.<tool_call>\n```keleustes\n{}\n```");
+    assert_eq!((prose.as_str(), block.as_deref()), ("Looking.", Some("{}")));
 }
 
 #[test]

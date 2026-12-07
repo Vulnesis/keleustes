@@ -35,9 +35,17 @@ pub enum Verdict {
     NotSuited,
 }
 
+/// Tries the model a person chose. Also returns the one a session would use:
+/// for a router, the model it picked.
+pub async fn choose(core: &Core, t: &Target) -> Result<(Target, Verdict)> {
+    let one = provider::settle(core, t).await?;
+    let verdict = evaluate(core, &one).await?;
+    Ok((one, verdict))
+}
+
 /// Tries the model, unless it passed within the week. An error is the call
 /// failing (network, key, budget), which says nothing about the model.
-pub async fn evaluate(core: &Core, t: &Target) -> Result<Verdict> {
+pub(super) async fn evaluate(core: &Core, t: &Target) -> Result<Verdict> {
     evaluate_with(core, t, |h| async move {
         provider::complete(core, t, &system_prompt(), &h).await
     })

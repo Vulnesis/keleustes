@@ -29,7 +29,7 @@ use serde_json::json;
 use crate::Core;
 pub use actions::Pending;
 pub use provider::{ProviderChoice, Target, choices};
-pub use trial::{NOT_SUITED, Verdict, evaluate};
+pub use trial::{NOT_SUITED, Verdict, choose};
 
 /// The built-in skill: everything the session knows how to do.
 pub const SKILL: &str = include_str!("../../../../docs/skills/keleustes-self/SKILL.md");
@@ -124,13 +124,16 @@ fn split_action(reply: &str) -> (String, Option<String>) {
     // The block ends at a fence on its own line: a skill body has fences too,
     // but inside a JSON string, never at the start of a line.
     let body = rest.split_once("\n```").map_or(rest, |(b, _)| b);
-    (before.trim().to_string(), Some(body.trim().to_string()))
+    // Some models also open a tool call of their own.
+    let prose = before.trim().trim_end_matches("<tool_call>").trim();
+    (prose.to_string(), Some(body.trim().to_string()))
 }
 
 impl Session {
     /// Starts a session on a model that passes its trial; any other is
     /// refused with [`NOT_SUITED`].
     pub async fn start(core: &Core, target: Target) -> Result<Self> {
+        let target = provider::settle(core, &target).await?;
         trial::require(core, &target).await?;
         core.emit(
             kinds::STARTED,

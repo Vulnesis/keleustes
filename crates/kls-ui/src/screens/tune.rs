@@ -15,6 +15,9 @@ use crate::{icons, kit};
 
 pub const READY: bool = true;
 
+/// The model a session would use (a router picks one) and how it did.
+type Tried = Result<(Target, Verdict), String>;
+
 #[derive(Default)]
 struct Slot {
     /// What is drawn. A turn works on a copy and puts it back.
@@ -22,8 +25,8 @@ struct Slot {
     /// The turn under way.
     turn: Option<Turn>,
     starting: bool,
-    /// The chosen model and how its trial went (`None`: under way).
-    trial: Option<(Target, Option<Result<Verdict, String>>)>,
+    /// The chosen model and its trial (`None`: under way).
+    trial: Option<(Target, Option<Tried>)>,
     /// Bumped by "New session", so a late answer is dropped.
     generation: u64,
     error: String,
@@ -131,7 +134,7 @@ impl Screen {
         }
         let slot = self.slot.clone();
         model.act(move |m| async move {
-            let r = selfops::evaluate(m.core(), &target)
+            let r = selfops::choose(m.core(), &target)
                 .await
                 .map_err(|e| format!("{e:#}"));
             let mut s = slot.lock().unwrap();
@@ -252,10 +255,21 @@ impl Screen {
                     ui.label("Testing the model…");
                 });
             }
-            Some((t, Some(Ok(Verdict::Suited)))) => ready = Some(t.clone()),
-            Some((_, Some(Ok(Verdict::NotSuited)))) => {
-                ui.colored_label(p.red, selfops::NOT_SUITED);
-                ui.label("Choose another model.");
+            Some((t, Some(Ok((one, verdict))))) => {
+                let routed = t != one;
+                if routed {
+                    ui.label(format!("{} picked {}.", t.model, one.model));
+                }
+                match verdict {
+                    Verdict::Suited => ready = Some(one.clone()),
+                    Verdict::NotSuited => {
+                        ui.colored_label(p.red, selfops::NOT_SUITED);
+                        ui.label("Choose another model.");
+                    }
+                }
+                if routed && kit::ghost_button(ui, "Pick again").clicked() {
+                    chosen = Some(t.clone());
+                }
             }
             Some((t, Some(Err(e)))) => {
                 ui.colored_label(p.red, format!("The model could not be tested: {e}"));
@@ -328,7 +342,7 @@ impl Screen {
                 }
                 if let Some(pending) = session.pending().filter(|_| turn.is_none()) {
                     ui.add_space(8.0);
-                    kit::card(ui).show(ui, |ui| {
+                    kit::card(ui).inner_margin(12).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(RichText::new(format!("Proposed: {}", pending.action)).strong());
                         ui.label(kit::mono(&pending.preview, 12.0, p.muted));
@@ -390,7 +404,7 @@ fn entry(ui: &mut egui::Ui, e: &Entry) {
     ui.add_space(6.0);
     match e {
         Entry::You(t) => {
-            kit::card(ui).show(ui, |ui| {
+            kit::card(ui).inner_margin(12).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(RichText::new(t).strong());
             });

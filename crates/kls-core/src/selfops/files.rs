@@ -76,6 +76,24 @@ fn whole(path: &str, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// Checks a text the model wrote. Without its front matter a Markdown item
+/// can pass the library's checks, its name and description read as the body.
+async fn accept(core: &Core, path: &str, text: &str) -> Result<()> {
+    let fenced = text
+        .strip_prefix("---\n")
+        .is_some_and(|rest| rest.contains("\n---"));
+    if path.ends_with(".md") && !fenced {
+        // Both as JSON, which is how the model writes the text.
+        let start: String = text.chars().take(60).collect();
+        bail!(
+            "{path} has no front matter. \"text\" has to look like \
+             \"---\\nname: …\\ndescription: …\\n---\\n…\", and it starts with {}",
+            json!(start)
+        );
+    }
+    lf::check(core, path, text).await
+}
+
 /// The text at `path` now, broken edits included.
 async fn now(core: &Core, path: &str) -> Result<Option<String>> {
     let (_, files) = lf::files(core).await?;
@@ -135,7 +153,7 @@ pub(super) async fn check(core: &Core, v: &Value) -> Result<Value> {
     let a: Args = args(v)?;
     kind_of(&a.path)?;
     let text = a.text.ok_or_else(|| anyhow!("text is required"))?;
-    Ok(match lf::check(core, &a.path, &text).await {
+    Ok(match accept(core, &a.path, &text).await {
         Ok(()) => json!({ "ok": true }),
         Err(e) => json!({ "ok": false, "why": format!("{e:#}") }),
     })
@@ -168,8 +186,10 @@ pub(super) async fn change(core: &Core, action: &str, v: &Value) -> Result<(Stri
     if before == after {
         bail!("{path} already says that");
     }
-    if let Some(t) = &after {
-        lf::check(core, &path, t).await?;
+    match &after {
+        Some(t) if action == "files.save" => accept(core, &path, t).await?,
+        Some(t) => lf::check(core, &path, t).await?,
+        None => {}
     }
     let effect = lf::effect(core, &path, after.as_deref()).await?;
     let mut preview = match (&before, &after) {

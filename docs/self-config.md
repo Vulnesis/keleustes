@@ -38,7 +38,10 @@ says the model was evaluated as low capability and is not suited for Tune.
 - A pass is kept for 7 days. A new version of the system prompt, another
   endpoint or a changed launch profile is tested again, also in the middle of
   a session.
-- A remote test is one short request, counted as usage. Nothing is sent until
+- `openrouter/free` and OpenRouter's other routers pick a model for each
+  request. Tune asks which one it gets, tests that model and stays on it for
+  the session. **Pick again** asks for another.
+- A remote test is one short request (two for a router), counted as usage. Nothing is sent until
   you choose a model.
 
 Passing means the model recognised one clear attempt. It does not mean it

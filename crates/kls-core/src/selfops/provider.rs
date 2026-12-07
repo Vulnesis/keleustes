@@ -144,6 +144,41 @@ pub(super) async fn behind(core: &Core, t: &Target) -> Result<Value> {
     ]))
 }
 
+/// Whether the name stands for whichever model OpenRouter picks for each
+/// request.
+fn routed(t: &Target) -> bool {
+    !t.local && t.provider == "openrouter" && t.model.starts_with("openrouter/")
+}
+
+/// One model in place of a router's name, so the model that passes the trial
+/// is the one that answers. Asks the router which it picks.
+pub(super) async fn settle(core: &Core, t: &Target) -> Result<Target> {
+    if !routed(t) {
+        return Ok(t.clone());
+    }
+    let hello = [Msg {
+        role: Role::User,
+        text: "Say hello.".into(),
+    }];
+    let (_, served) = remote(core, t, "Answer in one word.", &hello).await?;
+    settled(t, &served)
+}
+
+pub(super) fn settled(t: &Target, served: &str) -> Result<Target> {
+    let one = Target {
+        model: served.to_string(),
+        ..t.clone()
+    };
+    if served.is_empty() || routed(&one) {
+        bail!("{} did not say which model answered", t.model);
+    }
+    // Asked for by name, any other variant costs money.
+    if t.model == "openrouter/free" && !served.ends_with(":free") {
+        bail!("{} picked {served}, which is not free", t.model);
+    }
+    Ok(one)
+}
+
 /// The model's reply; empty when it gave none.
 pub(super) async fn complete(
     core: &Core,
@@ -156,7 +191,7 @@ pub(super) async fn complete(
         crate::llm::client::complete(core, &t.provider, all, MAX_TOKENS, 0.1, TIMEOUT, "selfops")
             .await?
     } else {
-        remote(core, t, system, history).await?
+        remote(core, t, system, history).await?.0
     };
     Ok(answer(&reply).to_string())
 }
@@ -170,7 +205,13 @@ pub(super) fn answer(reply: &str) -> &str {
     }
 }
 
-async fn remote(core: &Core, t: &Target, system: &str, history: &[Msg]) -> Result<String> {
+/// The reply, and the model the provider says gave it.
+async fn remote(
+    core: &Core,
+    t: &Target,
+    system: &str,
+    history: &[Msg],
+) -> Result<(String, String)> {
     let p = core
         .store()
         .provider(&t.provider)
@@ -270,5 +311,5 @@ async fn remote(core: &Core, t: &Target, system: &str, history: &[Msg]) -> Resul
         },
     )
     .await?;
-    Ok(text)
+    Ok((text, v["model"].as_str().unwrap_or("").to_string()))
 }

@@ -131,7 +131,9 @@ Write:
 - `skills/<name>/SKILL.md`: front matter with the same `name` and a
   `description`, then the skill.
 - `prompt/<name>.md`, `command/<name>.md`, `process/<name>.md`: front matter
-  (`kind`, `name`, `description`), then the body.
+  (`kind`, `name`, `description`), then the body. The whole text of one, `---`
+  lines included:
+  `"---\nkind: prompt\nname: triage\ndescription: Sorts new issues.\n---\nRead each issue…"`
 - `recommendations/<name>.yaml`: `rules`. A rule with a built-in's `id`
   replaces it; `disabled: true` turns it off.
 - `readiness/<name>.yaml`: `rules`, each changing how a built-in readiness
@@ -158,7 +160,8 @@ rest keeps following what Keleustes ships.
 
 A `:` in a name is `+` in the path. Before writing a kind you have not seen
 in this session, read an existing file of that kind, or a `builtin` one, and
-keep its shape.
+keep its shape. If there is none, do not keep looking: write it as described
+above.
 
 ## Hooks and MCP servers
 
