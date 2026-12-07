@@ -8,12 +8,15 @@
 //! Fleet calls [`show`] each frame and [`open`] on a row click; deep links
 //! `keleustes://fleet/<node>[/<tab>][?item=…]` arrive through [`open_link`].
 
+use crate::fleet::ScheduleForm;
 use crate::fmt;
 use crate::icons;
 use crate::kit;
+use crate::kit::dialog::{Act, Dialog, Foot};
+use crate::kit::field::{self, Field, Num};
 use crate::loader::Loader;
 use crate::model::{Model, Notice, Snapshot};
-use crate::theme::{palette, primary_button};
+use crate::theme::palette;
 use egui::RichText;
 use kls_core::hosts::{
     self, ActionRequest, Class, HostActionRowExt, HostView, Inventory, Level, Origin, PlanStep,
@@ -296,12 +299,266 @@ struct Preview {
     typed: String,
 }
 
+/// What a form sends, in order.
+type Params = Vec<(&'static str, String)>;
+
+/// The footer of a form whose button asks the host for a dry run.
+const AFTER_PREVIEW: &str = "Nothing changes until you confirm the preview";
+
 struct ConfigEdit {
     key: String,
     old: String,
     value: String,
     /// A project preference (project_prefs_set) for this repo path; None: global.
     path: Option<String>,
+    /// Opened without a key, to add one.
+    add: bool,
+    /// Save the OTLP endpoint on every host.
+    everywhere: bool,
+}
+
+/// How a setting is entered. The host checks the value again.
+#[derive(Debug, PartialEq)]
+enum Shape {
+    Choice(&'static [(&'static str, &'static str)]),
+    Whole(i64, i64),
+    Text,
+}
+
+fn shape(key: &str) -> Shape {
+    match key {
+        "agents.enabled"
+        | "guardrails"
+        | "ask_permission"
+        | "read_only"
+        | "sync.remote_prompts"
+        | "sync.hooks"
+        | "a2a.enabled"
+        | "telemetry.traces"
+        | "telemetry.metrics" => Shape::Choice(&[("true", "On"), ("false", "Off")]),
+        "effort" => Shape::Choice(&[
+            ("low", "Low"),
+            ("medium", "Medium"),
+            ("high", "High"),
+            ("none", "None"),
+        ]),
+        "sandbox.mode" => {
+            Shape::Choice(&[("off", "Off"), ("auto", "Auto"), ("required", "Required")])
+        }
+        "agents.max_workers" => Shape::Whole(1, 64),
+        "session_retention_days" => Shape::Whole(1, 3650),
+        _ => Shape::Text,
+    }
+}
+
+impl ConfigEdit {
+    fn new(key: &str, old: &str, path: Option<&str>) -> Self {
+        Self {
+            key: key.into(),
+            old: old.into(),
+            value: old.into(),
+            path: path.map(str::to_string),
+            add: key.is_empty() || key == TELEMETRY_HEADER,
+            everywhere: false,
+        }
+    }
+
+    fn header(&self) -> bool {
+        self.path.is_none() && self.key.starts_with(TELEMETRY_HEADER)
+    }
+
+    fn title(&self) -> &'static str {
+        match (self.path.is_some(), self.header(), self.add) {
+            (true, _, true) => "Add project setting",
+            (true, _, false) => "Edit project setting",
+            (_, true, true) => "Add telemetry header",
+            (_, true, false) => "Edit telemetry header",
+            _ => "Edit host setting",
+        }
+    }
+
+    fn shape(&self) -> Shape {
+        if self.path.is_some() {
+            // Blank clears a preference, which only text can say.
+            Shape::Text
+        } else {
+            shape(&self.key)
+        }
+    }
+
+    /// What is wrong with the header's name and with the value. A value
+    /// left as it was is not questioned.
+    fn errors(&self) -> (&'static str, String) {
+        let v = self.value.trim();
+        if self.header() {
+            let name = if self.key.trim() == TELEMETRY_HEADER
+                || hosts::telemetry_value(self.key.trim(), "").is_ok()
+            {
+                ""
+            } else {
+                "Use up to 64 letters, digits and -"
+            };
+            let value = match hosts::telemetry_value("telemetry.headers.x", v) {
+                // How a new header starts: the footer asks for the rest.
+                _ if v == "env:" => "",
+                Ok(()) => "",
+                Err(_) => "Enter env: and a variable name in capitals, such as env:OTEL_KEY",
+            };
+            return (name, value.into());
+        }
+        if self.path.is_some() || v == self.old {
+            return ("", String::new());
+        }
+        let value = match self.shape() {
+            Shape::Whole(a, b) => Num::whole(a, b).read(v).err().unwrap_or_default(),
+            _ if self.key == "telemetry.otlp_endpoint"
+                && hosts::telemetry_value(&self.key, v).is_err() =>
+            {
+                "Use an http:// or https:// address with no user name, ? or #".into()
+            }
+            _ => String::new(),
+        };
+        ("", value)
+    }
+
+    /// The footer, and whether it can be saved.
+    fn say(&self, host: &str) -> (String, bool) {
+        let key = self.key.trim();
+        let (name, value) = self.errors();
+        let blank = self.value.trim().is_empty();
+        if key.is_empty() {
+            ("Enter a setting".into(), false)
+        } else if key == TELEMETRY_HEADER {
+            ("Enter a header name".into(), false)
+        } else if !name.is_empty() {
+            ("Change the name to continue".into(), false)
+        } else if !value.is_empty() {
+            ("Change the value to continue".into(), false)
+        } else if self.header() && self.value.trim() == "env:" {
+            ("Enter a variable name after env:".into(), false)
+        } else if self.everywhere {
+            ("Changes every host that accepts settings".into(), true)
+        } else if self.header() && blank {
+            (format!("Removes this header on {host}"), true)
+        } else if self.path.is_some() && blank {
+            (format!("Clears this setting on {host}"), true)
+        } else if self.value.trim() == self.old && !self.header() {
+            let same = if blank {
+                "Saves a blank value"
+            } else {
+                "Same as now"
+            };
+            (same.into(), true)
+        } else {
+            (format!("Changes {host} only"), true)
+        }
+    }
+
+    fn request(&self, node: &str, sha: &str, origin: Origin) -> ActionRequest {
+        let kind = if self.path.is_some() {
+            "project_prefs_set"
+        } else {
+            "config_set"
+        };
+        let mut req = ActionRequest::new(node, kind, origin)
+            .param("key", self.key.trim())
+            .param("value", self.value.trim());
+        match &self.path {
+            Some(path) => req = req.param("path", path),
+            None => req.if_match = sha.to_string(),
+        }
+        req
+    }
+
+    fn fields(&mut self, ui: &mut egui::Ui, sha: &str, host: &str) {
+        let (bad_name, bad_value) = self.errors();
+        // A preference or header without a value yet can be named here.
+        let names = self.old.is_empty() && (self.path.is_some() || self.header());
+        let old = if self.header() {
+            "Hidden"
+        } else if self.old.is_empty() {
+            if self.path.is_some() {
+                "Not set"
+            } else {
+                // The host's settings may not have been loaded.
+                "Not set or not loaded"
+            }
+        } else {
+            &self.old
+        };
+        let mut rows = Vec::new();
+        if !names {
+            rows.push(("Setting", self.key.as_str(), true));
+        }
+        if !self.add {
+            rows.push(("Now", old, !self.old.is_empty()));
+        }
+        if let Some(path) = &self.path {
+            rows.push(("Repository", path, true));
+        } else if !sha.is_empty() {
+            rows.push(("Settings file SHA-256", short(sha), true));
+        }
+        field::facts(ui, &rows);
+        if names && self.header() {
+            let mut name = self.key[TELEMETRY_HEADER.len()..].to_string();
+            if Field::new("Header")
+                .mono()
+                .hint("x-api-key")
+                .error(bad_name)
+                .text(ui, &mut name)
+                .changed()
+            {
+                self.key = format!("{TELEMETRY_HEADER}{name}");
+            }
+        } else if names {
+            Field::new("Setting")
+                .mono()
+                .hint("vulnetix.sweep")
+                .text(ui, &mut self.key);
+        }
+        let tightens = REMOTE_KEYS
+            .iter()
+            .any(|(_, k, mode)| *k == self.key && *mode == "tighten");
+        let mut help = String::new();
+        if self.header() {
+            help.push_str("env: and the name of a variable on the host. Blank removes it. ");
+        } else if self.path.is_some() {
+            help.push_str("Blank clears it. ");
+        } else if tightens {
+            help.push_str("The host only accepts a safer value. ");
+        }
+        if self.path.is_none() && !sha.is_empty() && !self.everywhere {
+            help.push_str(&format!(
+                "Saved only if the file on {host} has not changed since it was read."
+            ));
+        }
+        let f = Field::new("New value").help(help.trim_end());
+        match self.shape() {
+            Shape::Choice(all) => {
+                let other = self.value.clone();
+                f.fallback(other).segments(ui, &mut self.value, all);
+            }
+            Shape::Whole(a, b) if self.value.trim() == self.old => {
+                // A stored value out of range is not questioned until edited.
+                let num = Num::whole(a, b).blank();
+                if num.ok(&self.value) {
+                    f.number(ui, &mut self.value, num);
+                } else {
+                    f.mono().text(ui, &mut self.value);
+                }
+            }
+            Shape::Whole(a, b) => {
+                f.number(ui, &mut self.value, Num::whole(a, b));
+            }
+            Shape::Text => {
+                f.mono().error(bad_value).text(ui, &mut self.value);
+            }
+        }
+        if self.key == "telemetry.otlp_endpoint" && self.path.is_none() {
+            let to = [(false, host), (true, "Every host")];
+            Field::new("Save to").segments(ui, &mut self.everywhere, &to);
+        }
+    }
 }
 
 /// §3.2 Dispatch, from the header or a repo row (cwd preset).
@@ -313,6 +570,33 @@ struct DispatchForm {
     prompt: String,
 }
 
+impl DispatchForm {
+    fn say(&self, host: &str) -> (String, bool) {
+        if self.kind == "worker" && self.agent.is_empty() {
+            ("Choose an agent for a worker".into(), false)
+        } else if self.cwd.trim().is_empty() {
+            ("Choose a directory".into(), false)
+        } else {
+            (format!("Starts a {} on {host}", self.kind), true)
+        }
+    }
+
+    fn spec(&self, surface: String) -> kls_core::gateway::DispatchSpec {
+        kls_core::gateway::DispatchSpec {
+            kind: self.kind.clone(),
+            cwd: self.cwd.trim().to_string(),
+            agent: self.agent.trim().to_string(),
+            prompt: self.prompt.trim().to_string(),
+            trigger: Some(kls_core::gateway::Trigger {
+                source: "console".into(),
+                subject: surface,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Default)]
 struct CloneForm {
     open: bool,
@@ -322,11 +606,40 @@ struct CloneForm {
     depth: String,
 }
 
-#[derive(Default)]
-struct SchedForm {
-    profile: String,
-    dir: String,
-    cron: String,
+impl CloneForm {
+    fn depth() -> Num<'static> {
+        Num::whole(1, 100_000).unit("commits").blank()
+    }
+
+    fn forge(&self) -> &str {
+        match self.forge_host.trim() {
+            "" => "github.com",
+            f => f,
+        }
+    }
+
+    fn params(&self) -> Params {
+        let mut p = vec![
+            ("forge_host", self.forge().to_string()),
+            ("owner", self.owner.trim().to_string()),
+            ("name", self.name.trim().to_string()),
+        ];
+        if !self.depth.trim().is_empty() {
+            p.push(("depth", self.depth.trim().to_string()));
+        }
+        p
+    }
+
+    fn say(&self) -> (String, bool) {
+        let (o, n) = (self.owner.trim(), self.name.trim());
+        if o.is_empty() || n.is_empty() {
+            ("Enter an owner and a name".into(), false)
+        } else if !Self::depth().ok(&self.depth) {
+            ("Change the depth to continue".into(), false)
+        } else {
+            (format!("{}/{o}/{n}", self.forge()), true)
+        }
+    }
 }
 
 struct InstallForm {
@@ -336,6 +649,95 @@ struct InstallForm {
     profile: String,
 }
 
+/// The products the host can install.
+const INSTALLABLE: [&str; 3] = ["cli", "sensor", "broker"];
+
+fn absent(st: &hosts::ProductStatus) -> bool {
+    st.state.is_empty() || st.state == "absent"
+}
+
+/// The release of a product to ask for: the host's latest, and for the
+/// broker this server's own when the host knows none.
+fn release(id: &str, st: &hosts::ProductStatus) -> String {
+    if id == "broker" && st.latest.is_empty() {
+        format!("v{}", env!("CARGO_PKG_VERSION"))
+    } else {
+        st.latest.clone()
+    }
+}
+
+/// belai refuses to upgrade a directly installed broker without a version.
+fn upgrade_params(id: &str, st: &hosts::ProductStatus) -> Params {
+    let mut p = vec![("product", id.to_string())];
+    if id == "broker" {
+        p.push(("version", release(id, st)));
+    }
+    p
+}
+
+impl InstallForm {
+    fn new(inv: &Inventory, id: &str) -> Self {
+        let st = inv.product(id).cloned().unwrap_or_default();
+        Self {
+            product: id.into(),
+            method: if st.install_method.is_empty() {
+                "brew".into()
+            } else {
+                st.install_method.clone()
+            },
+            version: release(id, &st),
+            profile: String::new(),
+        }
+    }
+
+    /// The products to choose from: those not on the host yet.
+    fn offered(&self, inv: &Inventory) -> Vec<(&'static str, &'static str)> {
+        INSTALLABLE
+            .into_iter()
+            .filter(|id| *id == self.product || inv.product(id).is_none_or(absent))
+            .map(|id| (id, product_name(id)))
+            .collect()
+    }
+
+    fn params(&self) -> Params {
+        let mut p = vec![("product", self.product.clone())];
+        if self.product == "cli" {
+            p.push(("method", self.method.clone()));
+        }
+        if !self.version.trim().is_empty() {
+            p.push(("version", self.version.trim().to_string()));
+        }
+        if self.product == "sensor" && !self.profile.trim().is_empty() {
+            p.push(("profile", self.profile.trim().to_string()));
+        }
+        p
+    }
+
+    /// Holds back only what the host always refuses.
+    fn say(&self) -> (&'static str, bool) {
+        if self.product == "sensor" && self.profile.trim().is_empty() {
+            ("Enter the sensor profile to continue", false)
+        } else if self.direct() && self.version.trim().is_empty() {
+            ("Enter the version to download", false)
+        } else {
+            (AFTER_PREVIEW, true)
+        }
+    }
+
+    fn direct(&self) -> bool {
+        self.product == "cli" && self.method == "direct"
+    }
+
+    fn version_help(&self) -> &'static str {
+        match self.product.as_str() {
+            "cli" if self.direct() => "The release to download, such as v1.2.3.",
+            "cli" => "Homebrew and Scoop always install their latest.",
+            "sensor" => "Needed unless the sensor program is already on the host.",
+            _ => "The release to install, such as v1.2.3.",
+        }
+    }
+}
+
 /// Uninstall of a sensor whose profile is locked: the host refuses without a
 /// one-time code the console makes for that device.
 struct UninstallForm {
@@ -343,11 +745,113 @@ struct UninstallForm {
     code: String,
 }
 
+impl UninstallForm {
+    fn params(&self) -> Params {
+        vec![
+            ("product", self.product.clone()),
+            ("code", self.code.trim().to_string()),
+        ]
+    }
+}
+
 struct PartsForm {
     product: String,
-    parts: Vec<(String, String, bool)>,
+    /// What the firewall can cover: id and name.
+    parts: Vec<(String, String)>,
+    on: Vec<String>,
     purge: bool,
     scope: String,
+    /// The repository of a project scope.
+    path: String,
+}
+
+const FIREWALLS: [&str; 2] = ["package_firewall", "ai_firewall"];
+
+impl PartsForm {
+    fn new(inv: &Inventory, id: &str) -> Self {
+        let parts = inv.product(id).map(|s| s.parts.clone()).unwrap_or_default();
+        Self {
+            product: id.into(),
+            on: parts
+                .iter()
+                .filter(|t| t.on)
+                .map(|t| t.id.clone())
+                .collect(),
+            parts: parts
+                .into_iter()
+                .map(|t| {
+                    let name = if t.label.is_empty() {
+                        t.id.clone()
+                    } else {
+                        t.label
+                    };
+                    (t.id, name)
+                })
+                .collect(),
+            purge: false,
+            scope: "user".into(),
+            path: String::new(),
+        }
+    }
+
+    fn ai(&self) -> bool {
+        self.product == "ai_firewall"
+    }
+
+    fn params(&self) -> Params {
+        // In the host's order, whatever order they were picked in.
+        let on: Vec<&str> = self
+            .parts
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .filter(|id| self.on.iter().any(|x| x == id))
+            .collect();
+        let mut p = vec![("product", self.product.clone()), ("on", on.join(","))];
+        if self.ai() {
+            p.push(("scope", self.scope.clone()));
+            if self.scope == "project" {
+                p.push(("path", self.path.clone()));
+            }
+        } else {
+            p.push(("purge", self.purge.to_string()));
+        }
+        p
+    }
+
+    fn say(&self, host: &str) -> (String, bool) {
+        if self.ai() && self.scope == "project" && self.path.is_empty() {
+            return ("Choose a repository".into(), false);
+        }
+        match self.on.len() {
+            // The host refuses a purge that keeps something.
+            n if n > 0 && self.purge && !self.ai() => {
+                ("Clear every ecosystem to purge".into(), false)
+            }
+            0 => (format!("Nothing will be covered on {host}"), true),
+            n => (format!("{n} covered on {host}"), true),
+        }
+    }
+}
+
+/// The button that runs a previewed action, and whether it removes something.
+fn run_verb(kind: &str) -> (&'static str, bool) {
+    match kind {
+        "product_install" => ("Run install", false),
+        "product_upgrade" | "belai_upgrade" => ("Run upgrade", false),
+        "product_uninstall" => ("Run uninstall", true),
+        "product_configure" => ("Apply change", false),
+        "product_auth" => ("Sign in", false),
+        "rc_restart" => ("Restart", false),
+        "repo_clone" => ("Clone", false),
+        "shell_exec" => ("Run command", false),
+        _ => ("Run", false),
+    }
+}
+
+/// Whether the host name is typed before this action runs.
+fn needs_name(r: &HostActionRow) -> bool {
+    r.class_enum()
+        .is_some_and(|c| matches!(c, Class::Provision | Class::Shell))
 }
 
 pub struct HostScreen {
@@ -374,7 +878,7 @@ pub struct HostScreen {
     new_step_params: String,
     reason: String,
     shell_argv: String,
-    sched_form: SchedForm,
+    sched_form: Option<ScheduleForm>,
     /// Cron edits in progress, by schedule id.
     sched_cron: std::collections::HashMap<String, String>,
     /// A hook or MCP install armed by its first click.
@@ -439,7 +943,7 @@ impl HostScreen {
             new_step_params: String::new(),
             reason: String::new(),
             shell_argv: String::new(),
-            sched_form: SchedForm::default(),
+            sched_form: None,
             sched_cron: Default::default(),
             lib_armed: None,
             lib_files: None,
@@ -500,6 +1004,11 @@ impl HostScreen {
             m.egui_ctx().request_repaint();
             Ok(None)
         });
+    }
+
+    fn preview_form(&self, model: &Model, kind: &str, params: Params, title: &str) {
+        let params: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        self.preview(model, kind, &params, title);
     }
 
     /// A gated button. Returns true when clicked.
@@ -578,10 +1087,15 @@ impl HostScreen {
                 Tab::Audit => self.audit(ui, model, &view),
             });
         self.preview_dialog(ui.ctx(), model, &view, &node.name);
-        self.edit_dialog(ui.ctx(), model, &view);
-        self.parts_dialog(ui.ctx(), model);
-        self.install_dialog(ui.ctx(), model);
-        self.uninstall_dialog(ui.ctx(), model);
+        let inv = view
+            .inventory
+            .as_ref()
+            .map(|(_, i)| i.clone())
+            .unwrap_or_default();
+        self.edit_dialog(ui.ctx(), model, &inv, &node.name);
+        self.parts_dialog(ui.ctx(), model, &inv, &node.name);
+        self.install_dialog(ui.ctx(), model, &inv, &node.name);
+        self.uninstall_dialog(ui.ctx(), model, &node.name);
         self.clone_dialog(ui.ctx(), model);
         self.dispatch_dialog(ui.ctx(), model, &view, &node);
         self.rename_dialog(ui.ctx(), model, &node);
@@ -603,89 +1117,46 @@ impl HostScreen {
         let Some(mut f) = self.dispatch.take() else {
             return;
         };
-        let mut open = true;
-        let mut send = false;
-        let dirs: Vec<String> = view
+        let mut dirs: Vec<(String, String)> = Vec::new();
+        for d in view
             .inventory
             .as_ref()
             .map(|(_, i)| i.repos.iter().map(|r| r.path.clone()).collect::<Vec<_>>())
             .unwrap_or_default()
             .into_iter()
             .chain(node.host.trusted_dirs.iter().cloned())
-            .collect();
-        egui::Window::new(icons::label(
-            icons::PLAY,
-            &format!("Dispatch · {}", node.name),
-        ))
-        .collapsible(false)
-        .resizable(false)
-        .open(&mut open)
-        .show(ctx, |ui| {
-            kit::field(ui, "Kind", |ui| {
-                for k in ["session", "worker"] {
-                    ui.selectable_value(&mut f.kind, k.to_string(), k);
-                }
-            });
-            kit::field(ui, "Dir", |ui| {
-                egui::ComboBox::from_id_salt("host-dispatch-dir")
-                    .selected_text(icons::label(icons::FOLDER_SIMPLE, or_dash(&f.cwd)))
-                    .show_ui(ui, |ui| {
-                        for d in &dirs {
-                            ui.selectable_value(&mut f.cwd, d.clone(), d);
-                        }
-                    });
-            });
-            kit::field(ui, "Agent", |ui| {
-                egui::ComboBox::from_id_salt("host-dispatch-agent")
-                    .selected_text(if f.agent.is_empty() {
-                        "default"
-                    } else {
-                        f.agent.as_str()
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut f.agent, String::new(), "default");
-                        for a in &node.host.agents {
-                            ui.selectable_value(&mut f.agent, a.clone(), a);
-                        }
-                    });
-            });
-            kit::field(ui, "Prompt", |ui| {
-                ui.add(egui::TextEdit::multiline(&mut f.prompt).desired_rows(3))
-            });
-            let ready = view.online
-                && view.control.mode.running()
-                && !f.cwd.trim().is_empty()
-                && (f.kind == "session" || !f.agent.is_empty());
-            let why = if !view.online {
-                "Offline"
-            } else if !view.control.mode.running() {
-                "Factory stopped"
-            } else if f.kind == "worker" && f.agent.is_empty() {
-                "Pick an agent"
-            } else {
-                "Pick a dir"
-            };
-            if ui
-                .add_enabled(ready, egui::Button::new(icons::label(icons::PLAY, "Start")))
-                .on_disabled_hover_text(why)
-                .clicked()
-            {
-                send = true;
+        {
+            if !dirs.iter().any(|(x, _)| *x == d) {
+                dirs.push((d.clone(), d));
             }
-        });
-        if send {
-            let spec = kls_core::gateway::DispatchSpec {
-                kind: f.kind.clone(),
-                cwd: f.cwd.trim().to_string(),
-                agent: f.agent.trim().to_string(),
-                prompt: f.prompt.trim().to_string(),
-                trigger: Some(kls_core::gateway::Trigger {
-                    source: "console".into(),
-                    subject: self.origin().surface,
-                    ..Default::default()
-                }),
-                ..Default::default()
+        }
+        let title = format!("Dispatch to {}", node.name);
+        let act = Dialog::new("host_dispatch", icons::PLAY, &title).show(ctx, |d| {
+            d.body(|ui| {
+                let kinds = [("session", "Session"), ("worker", "Worker")];
+                Field::new("Kind").segments(ui, &mut f.kind, &kinds);
+                let cwd = f.cwd.clone();
+                Field::new("Directory")
+                    .mono()
+                    .hint("Choose a directory")
+                    .fallback(cwd)
+                    .select(ui, &mut f.cwd, &dirs);
+                let mut agents = vec![(String::new(), "Default".to_string())];
+                agents.extend(node.host.agents.iter().map(|a| (a.clone(), a.clone())));
+                Field::new("Agent").select(ui, &mut f.agent, &agents);
+                Field::new("Prompt").optional().area(ui, &mut f.prompt, 3);
+            });
+            let (say, ready) = if !view.online {
+                (format!("{} is offline", node.name), false)
+            } else if !view.control.mode.running() {
+                ("The factory is stopped".into(), false)
+            } else {
+                f.say(&node.name)
             };
+            d.foot(Foot::new("Start").icon(icons::PLAY).say(say).ready(ready))
+        });
+        if act == Act::Go {
+            let spec = f.spec(self.origin().surface);
             let node_id = self.node_id.clone();
             model.act(move |m| async move {
                 let id = m.core().gateway()?.dispatch(&node_id, spec).await?;
@@ -693,7 +1164,7 @@ impl HostScreen {
             });
             return;
         }
-        if open {
+        if act != Act::Close {
             self.dispatch = Some(f);
         }
     }
@@ -702,34 +1173,16 @@ impl HostScreen {
         let Some(mut name) = self.rename.take() else {
             return;
         };
-        let mut keep = true;
-        egui::Window::new(icons::label(icons::PENCIL_SIMPLE, "Rename"))
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.label(kit::mono(&node.name, 12.0, palette(ui.ctx()).muted));
-                ui.add(egui::TextEdit::singleline(&mut name).char_limit(hosts::NODE_NAME_MAX));
-                ui.horizontal(|ui| {
-                    let ok = !name.trim().is_empty() && name.trim() != node.name;
-                    if ui
-                        .add_enabled(ok, egui::Button::new(icons::label(icons::CHECK, "Save")))
-                        .clicked()
-                    {
-                        let (id, n, o) =
-                            (self.node_id.clone(), name.trim().to_string(), self.origin());
-                        model.act(move |m| async move {
-                            hosts::rename_node(m.core(), &id, &n, o).await?;
-                            Ok(None)
-                        });
-                        keep = false;
-                    }
-                    if kit::ghost_button(ui, &icons::label(icons::X, "Cancel")).clicked() {
-                        keep = false;
-                    }
+        match crate::fleet::rename_dialog(ctx, &node.name, &mut name) {
+            Act::Go => {
+                let (id, n, o) = (self.node_id.clone(), name.trim().to_string(), self.origin());
+                model.act(move |m| async move {
+                    hosts::rename_node(m.core(), &id, &n, o).await?;
+                    Ok(None)
                 });
-            });
-        if keep {
-            self.rename = Some(name);
+            }
+            Act::Close => {}
+            _ => self.rename = Some(name),
         }
     }
 
@@ -743,39 +1196,24 @@ impl HostScreen {
         if !self.revoke_armed {
             return false;
         }
-        let mut gone = false;
-        egui::Window::new(icons::label(icons::PROHIBIT, "Revoke"))
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                let p = palette(ui.ctx());
-                ui.colored_label(
-                    p.amber,
-                    icons::label(icons::WARNING, &format!("Revoke {}?", node.name)),
-                )
-                .on_hover_text("Certificate stops at once; rejoin needs a new token");
-                ui.horizontal(|ui| {
-                    if kit::danger_button(ui, &icons::label(icons::PROHIBIT, "Revoke")).clicked() {
-                        let (id, o) = (self.node_id.clone(), self.origin());
-                        let why = if o.reason.is_empty() {
-                            "revoked from the host view".to_string()
-                        } else {
-                            format!("revoked from the host view: {}", o.reason)
-                        };
-                        model.act(move |m| async move {
-                            let changed = m.hub.revoke(&id, &why).await?;
-                            hosts::record_revoke(m.core(), &id, changed, o).await?;
-                            Ok(Some(Notice::Info("Node revoked".into())))
-                        });
-                        self.revoke_armed = false;
-                        gone = true;
-                    }
-                    if kit::ghost_button(ui, &icons::label(icons::X, "Cancel")).clicked() {
-                        self.revoke_armed = false;
-                    }
-                });
+        let act = crate::fleet::revoke_dialog(ctx, &node.name);
+        if act == Act::Go {
+            let (id, o) = (self.node_id.clone(), self.origin());
+            let why = if o.reason.is_empty() {
+                "revoked from the host view".to_string()
+            } else {
+                format!("revoked from the host view: {}", o.reason)
+            };
+            model.act(move |m| async move {
+                let changed = m.hub.revoke(&id, &why).await?;
+                hosts::record_revoke(m.core(), &id, changed, o).await?;
+                Ok(Some(Notice::Info("Node revoked".into())))
             });
-        gone
+        }
+        if matches!(act, Act::Go | Act::Close) {
+            self.revoke_armed = false;
+        }
+        act == Act::Go
     }
 
     fn back(&mut self, ui: &mut egui::Ui) -> bool {
@@ -833,7 +1271,8 @@ impl HostScreen {
         });
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            let level = g.level.map(Level::as_str).unwrap_or("—");
+            ui.spacing_mut().interact_size.y = field::HEIGHT;
+            let level = g.level.map(Level::as_str).unwrap_or("-");
             kit::chip(ui, &format!("gate: {level}"), p.cyan)
                 .on_hover_text("belai rc --keleustes-manage");
             let shell = if g.shell { "shell on" } else { "shell off" };
@@ -896,11 +1335,9 @@ impl HostScreen {
             if live && kit::danger_button(ui, &icons::label(icons::PROHIBIT, "Revoke")).clicked() {
                 self.revoke_armed = true;
             }
-            ui.add(
-                egui::TextEdit::singleline(&mut self.reason)
-                    .hint_text("reason (audit)")
-                    .desired_width(180.0),
-            );
+            Field::bare("Reason for the audit log")
+                .width(220.0)
+                .text(ui, &mut self.reason);
         });
         if !view.online {
             ui.colored_label(
@@ -960,7 +1397,7 @@ impl HostScreen {
                             ui.label(
                                 RichText::new(format!(
                                     "{} {}",
-                                    if t.ok { "✓" } else { "—" },
+                                    if t.ok { "✓" } else { "-" },
                                     t.name
                                 ))
                                 .color(c),
@@ -980,11 +1417,7 @@ impl HostScreen {
                         let st = inv.product(id).cloned().unwrap_or_default();
                         ui.horizontal(|ui| {
                             ui.label(icons::label(product_icon(id), product_name(id)));
-                            let state = if st.state.is_empty() {
-                                "—"
-                            } else {
-                                &st.state
-                            };
+                            let state = if st.state.is_empty() { "-" } else { &st.state };
                             ui.label(RichText::new(state).color(state_color(&p, state)));
                             ui.label(kit::mono(&st.version, 12.0, p.muted));
                         });
@@ -1001,7 +1434,7 @@ impl HostScreen {
                     let l = &inv.limits;
                     let pair = |a: u32, b: u32| {
                         if b == 0 {
-                            "—".to_string()
+                            "-".to_string()
                         } else {
                             format!("{a} / {b}")
                         }
@@ -1137,7 +1570,7 @@ impl HostScreen {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 14.0;
                         let state = if st.state.is_empty() {
-                            "—"
+                            "-"
                         } else {
                             st.state.as_str()
                         };
@@ -1174,8 +1607,8 @@ impl HostScreen {
                         if unsupported {
                             return;
                         }
-                        let absent = st.state.is_empty() || st.state == "absent";
-                        let installable = matches!(id, "cli" | "sensor" | "broker");
+                        let absent = absent(&st);
+                        let installable = INSTALLABLE.contains(&id);
                         if installable
                             && absent
                             && self.gated(
@@ -1186,30 +1619,16 @@ impl HostScreen {
                                 "Install",
                             )
                         {
-                            self.install = Some(InstallForm {
-                                product: id.into(),
-                                method: if st.install_method.is_empty() {
-                                    "brew".into()
-                                } else {
-                                    st.install_method.clone()
-                                },
-                                version: if id == "broker" && st.latest.is_empty() {
-                                    // The broker matches this server's release.
-                                    format!("v{}", env!("CARGO_PKG_VERSION"))
-                                } else {
-                                    st.latest.clone()
-                                },
-                                profile: String::new(),
-                            });
+                            self.install = Some(InstallForm::new(&inv, id));
                         }
                         if installable
                             && !absent
                             && self.gated(ui, g, "product_upgrade", icons::ARROW_UP, "Upgrade")
                         {
-                            self.preview(
+                            self.preview_form(
                                 model,
                                 "product_upgrade",
-                                &[("product", id)],
+                                upgrade_params(id, &st),
                                 &format!("Upgrade {}", product_name(id)),
                             );
                         }
@@ -1222,7 +1641,7 @@ impl HostScreen {
                                 model,
                                 "product_auth",
                                 &[("product", "cli")],
-                                "CLI sign in",
+                                "Sign in the CLI",
                             );
                         }
                         if matches!(id, "package_firewall" | "ai_firewall") {
@@ -1232,16 +1651,7 @@ impl HostScreen {
                                 "Ecosystems"
                             };
                             if self.gated(ui, g, "product_configure", icons::SLIDERS, label) {
-                                self.parts = Some(PartsForm {
-                                    product: id.into(),
-                                    parts: st
-                                        .parts
-                                        .iter()
-                                        .map(|t| (t.id.clone(), t.label.clone(), t.on))
-                                        .collect(),
-                                    purge: false,
-                                    scope: "user".into(),
-                                });
+                                self.parts = Some(PartsForm::new(&inv, id));
                             }
                         }
                         if !absent
@@ -1306,153 +1716,181 @@ impl HostScreen {
         }
     }
 
-    fn install_dialog(&mut self, ctx: &egui::Context, model: &Model) {
+    fn install_dialog(&mut self, ctx: &egui::Context, model: &Model, inv: &Inventory, host: &str) {
         let Some(mut f) = self.install.take() else {
             return;
         };
-        let mut keep = true;
-        let title = format!("Install {}", product_name(&f.product));
-        egui::Window::new(icons::label(icons::DOWNLOAD_SIMPLE, &title))
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                if f.product == "cli" {
-                    ui.horizontal(|ui| {
-                        for m in ["brew", "scoop", "direct"] {
-                            ui.radio_value(&mut f.method, m.to_string(), m);
-                        }
-                    });
-                }
-                kit::field(ui, "Version", |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut f.version).hint_text("latest"))
-                });
-                if f.product == "sensor" {
-                    kit::field(ui, "Profile", |ui| {
-                        ui.add(egui::TextEdit::singleline(&mut f.profile).hint_text("profile id"))
-                    });
-                }
-                ui.horizontal(|ui| {
-                    if primary_button(ui, &icons::label(icons::EYE, "Preview")).clicked() {
-                        let mut params = vec![("product", f.product.as_str())];
-                        if f.product == "cli" {
-                            params.push(("method", f.method.as_str()));
-                        }
-                        if !f.version.trim().is_empty() {
-                            params.push(("version", f.version.trim()));
-                        }
-                        if !f.profile.trim().is_empty() {
-                            params.push(("profile", f.profile.trim()));
-                        }
-                        self.preview(model, "product_install", &params, &title);
-                        keep = false;
+        let act = Dialog::new("host_install", icons::DOWNLOAD_SIMPLE, "Install a product").show(
+            ctx,
+            |d| {
+                d.body(|ui| {
+                    let offered = f.offered(inv);
+                    if Field::new("Product")
+                        .help(format!("On {host}"))
+                        .select(ui, &mut f.product, &offered)
+                        .changed()
+                    {
+                        f = InstallForm::new(inv, &f.product);
                     }
-                    if kit::ghost_button(ui, &icons::label(icons::X, "Cancel")).clicked() {
-                        keep = false;
+                    if f.product == "cli" {
+                        let other = f.method.clone();
+                        Field::new("Install with").fallback(other).segments(
+                            ui,
+                            &mut f.method,
+                            &[
+                                ("brew", "Homebrew"),
+                                ("scoop", "Scoop"),
+                                ("direct", "Direct download"),
+                            ],
+                        );
+                    }
+                    let version = Field::new("Version").mono().help(f.version_help());
+                    let version = if f.direct() {
+                        version.hint("v1.2.3")
+                    } else {
+                        version.optional().hint("Latest")
+                    };
+                    version.text(ui, &mut f.version);
+                    if f.product == "sensor" {
+                        Field::new("Profile")
+                            .mono()
+                            .hint("Profile id")
+                            .help("The sensor profile to enrol with.")
+                            .text(ui, &mut f.profile);
                     }
                 });
-            });
-        if keep {
-            self.install = Some(f);
+                let (say, ready) = f.say();
+                d.foot(
+                    Foot::new("Preview install")
+                        .icon(icons::EYE)
+                        .say(say)
+                        .ready(ready),
+                )
+            },
+        );
+        match act {
+            Act::Go => {
+                let title = format!("Install {}", product_name(&f.product));
+                self.preview_form(model, "product_install", f.params(), &title);
+            }
+            Act::Close => {}
+            _ => self.install = Some(f),
         }
     }
 
-    fn uninstall_dialog(&mut self, ctx: &egui::Context, model: &Model) {
+    fn uninstall_dialog(&mut self, ctx: &egui::Context, model: &Model, host: &str) {
         let Some(mut f) = self.uninstall.take() else {
             return;
         };
-        let mut keep = true;
         let title = format!("Uninstall {}", product_name(&f.product));
-        egui::Window::new(icons::label(icons::TRASH, &title))
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.label(icons::label(icons::LOCK_SIMPLE, "Locked profile"));
-                kit::field(ui, "Code", |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut f.code).hint_text("XXXX-XXXX-XXXX"))
+        let act = Dialog::new("host_uninstall", icons::TRASH, &title)
+            .width(480.0)
+            .show(ctx, |d| {
+                let first = d.opened;
+                d.body(|ui| {
+                    ui.label(format!(
+                        "This sensor has a locked profile, so {host} asks for an uninstall code."
+                    ));
+                    Field::new("Uninstall code")
+                        .icon(icons::LOCK_SIMPLE)
+                        .mono()
+                        .hint("XXXX-XXXX-XXXX")
+                        .focus(first)
+                        .text(ui, &mut f.code);
                 });
-                ui.horizontal(|ui| {
-                    let code = f.code.trim();
-                    if ui
-                        .add_enabled(
-                            !code.is_empty(),
-                            egui::Button::new(icons::label(icons::EYE, "Preview")),
-                        )
-                        .clicked()
-                    {
-                        self.preview(
-                            model,
-                            "product_uninstall",
-                            &[("product", f.product.as_str()), ("code", code)],
-                            &title,
-                        );
-                        keep = false;
-                    }
-                    if kit::ghost_button(ui, &icons::label(icons::X, "Cancel")).clicked() {
-                        keep = false;
-                    }
-                });
+                let ready = !f.code.trim().is_empty();
+                d.foot(
+                    Foot::new("Preview uninstall")
+                        .icon(icons::EYE)
+                        .say(if ready {
+                            AFTER_PREVIEW
+                        } else {
+                            "Enter the code to continue"
+                        })
+                        .ready(ready),
+                )
             });
-        if keep {
-            self.uninstall = Some(f);
+        match act {
+            Act::Go => self.preview_form(model, "product_uninstall", f.params(), &title),
+            Act::Close => {}
+            _ => self.uninstall = Some(f),
         }
     }
 
-    fn parts_dialog(&mut self, ctx: &egui::Context, model: &Model) {
+    fn parts_dialog(&mut self, ctx: &egui::Context, model: &Model, inv: &Inventory, host: &str) {
         let Some(mut f) = self.parts.take() else {
             return;
         };
-        let mut keep = true;
-        let title = if f.product == "ai_firewall" {
-            "AI firewall clients"
-        } else {
-            "Package firewall ecosystems"
-        };
-        egui::Window::new(icons::label(icons::SLIDERS, title))
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                for (id, label, on) in &mut f.parts {
-                    let text = if label.is_empty() {
-                        id.clone()
-                    } else {
-                        label.clone()
-                    };
-                    ui.checkbox(on, text);
+        let act = Dialog::new("host_firewall", icons::SLIDERS, "Firewall coverage").show(ctx, |d| {
+            d.body(|ui| {
+                let offered: Vec<(&str, &str)> = FIREWALLS
+                    .into_iter()
+                    .filter(|id| {
+                        *id == f.product || inv.product(id).is_none_or(|s| s.state != "unsupported")
+                    })
+                    .map(|id| (id, product_name(id)))
+                    .collect();
+                if Field::new("Firewall")
+                    .segments(ui, &mut f.product, &offered)
+                    .changed()
+                {
+                    f = PartsForm::new(inv, &f.product);
                 }
-                if f.product == "ai_firewall" {
-                    ui.horizontal(|ui| {
-                        ui.radio_value(&mut f.scope, "user".into(), "user");
-                        ui.radio_value(&mut f.scope, "project".into(), "project");
-                    });
+                let label = if f.ai() {
+                    "Clients covered"
                 } else {
-                    ui.checkbox(&mut f.purge, "purge");
+                    "Ecosystems covered"
+                };
+                let parts: Vec<(&str, &str)> = f
+                    .parts
+                    .iter()
+                    .map(|(id, name)| (id.as_str(), name.as_str()))
+                    .collect();
+                if parts.is_empty() {
+                    Field::new(label).read_only(ui, &format!("{host} has not reported any"));
+                } else {
+                    Field::new(label).choices(ui, &mut f.on, &parts);
                 }
-                ui.horizontal(|ui| {
-                    if primary_button(ui, &icons::label(icons::EYE, "Preview")).clicked() {
-                        let on: Vec<&str> = f
-                            .parts
-                            .iter()
-                            .filter(|(_, _, on)| *on)
-                            .map(|(id, _, _)| id.as_str())
-                            .collect();
-                        let on = on.join(",");
-                        let purge = if f.purge { "true" } else { "false" };
-                        let mut params = vec![("product", f.product.as_str()), ("on", on.as_str())];
-                        if f.product == "ai_firewall" {
-                            params.push(("scope", f.scope.as_str()));
-                        } else {
-                            params.push(("purge", purge));
-                        }
-                        self.preview(model, "product_configure", &params, title);
-                        keep = false;
-                    }
-                    if kit::ghost_button(ui, &icons::label(icons::X, "Cancel")).clicked() {
-                        keep = false;
-                    }
-                });
+                if !f.ai() {
+                    Field::new("Purge")
+                        .help("Also removes the shared credential. Works only with nothing covered.")
+                        .switch(ui, &mut f.purge);
+                    return;
+                }
+                let scopes = [("user", "This user"), ("project", "This project")];
+                Field::new("Applies to").segments(ui, &mut f.scope, &scopes);
+                if f.scope == "project" {
+                    let repos: Vec<(String, String)> = inv
+                        .repos
+                        .iter()
+                        .filter(|r| r.trusted)
+                        .map(|r| (r.path.clone(), repo_title(r)))
+                        .collect();
+                    Field::new("Repository")
+                        .hint("Choose a repository")
+                        .help("Trusted repositories on this host")
+                        .disabled_if(
+                            repos.is_empty(),
+                            "This host has no trusted repository. Trust one on the Repos tab first.",
+                        )
+                        .select(ui, &mut f.path, &repos);
+                }
             });
-        if keep {
-            self.parts = Some(f);
+            let (say, ready) = f.say(host);
+            d.foot(
+                Foot::new("Preview change")
+                    .icon(icons::EYE)
+                    .say(say)
+                    .ready(ready),
+            )
+        });
+        match act {
+            Act::Go => {
+                let title = format!("Change {} coverage", product_name(&f.product));
+                self.preview_form(model, "product_configure", f.params(), &title);
+            }
+            Act::Close => {}
+            _ => self.parts = Some(f),
         }
     }
 
@@ -1462,81 +1900,91 @@ impl HostScreen {
         let Some(mut pv) = self.preview.take() else {
             return;
         };
-        let row = view.actions.iter().find(|a| a.id == pv.action_id).cloned();
-        let mut keep = true;
-        egui::Window::new(icons::label(icons::EYE, &pv.title))
-            .collapsible(false)
-            .resizable(true)
-            .default_width(560.0)
-            .show(ctx, |ui| {
-                let p = palette(ui.ctx());
-                match &row {
-                    None => {
+        let row = view.actions.iter().find(|a| a.id == pv.action_id);
+        let title = format!("{} on {name}", pv.title);
+        let (verb, danger) = run_verb(row.map_or("", |r| r.kind.as_str()));
+        let mut dialog = Dialog::new("host_preview", icons::EYE, &title).width(640.0);
+        if danger {
+            dialog = dialog.danger();
+        }
+        let act = dialog.show(ctx, |d| {
+            let Some(r) = row.filter(|r| r.settled()) else {
+                let state = match row.map(|r| r.state.as_str()) {
+                    None | Some("queued") => format!("Waiting for {name}"),
+                    Some(s) => format!("{name}: {}", s.replace('_', " ")),
+                };
+                d.body(|ui| {
+                    ui.horizontal(|ui| {
                         ui.spinner();
-                    }
-                    Some(r) if !r.settled() => {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(RichText::new(&r.state).color(p.muted));
-                        });
-                    }
-                    Some(r) if r.state != "done" => {
-                        ui.colored_label(
-                            p.red,
-                            icons::label(icons::X_CIRCLE, &format!("{}: {}", r.state, r.error)),
-                        );
-                    }
-                    Some(r) => {
-                        egui::ScrollArea::vertical()
-                            .max_height(320.0)
-                            .show(ui, |ui| {
-                                ui.add(
-                                    egui::Label::new(kit::mono(
-                                        &pretty(&r.preview_json),
-                                        12.0,
-                                        p.text,
-                                    ))
+                        ui.label(state);
+                    });
+                });
+                return d.foot(Foot::new("").cancel("Close"));
+            };
+            if r.state != "done" {
+                d.body(|ui| {
+                    ui.label("The host did not make a preview, so nothing can run.");
+                    let state = r.state.replace('_', " ");
+                    field::facts(ui, &[("State", &state, false)]);
+                });
+                let why = if r.error.is_empty() {
+                    "No reason was given"
+                } else {
+                    r.error.as_str()
+                };
+                return d.foot(Foot::new("").error(why).cancel("Close"));
+            }
+            let ask = needs_name(r);
+            d.body(|ui| {
+                let p = palette(ui.ctx());
+                field::facts(
+                    ui,
+                    &[
+                        ("Action", pv.title.as_str(), false),
+                        ("Host", name, false),
+                        ("Preview SHA-256", short(&r.preview_sha256), true),
+                    ],
+                );
+                kit::inset(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("host_preview_json")
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(
+                                egui::Label::new(kit::mono(&pretty(&r.preview_json), 12.0, p.text))
                                     .wrap_mode(egui::TextWrapMode::Wrap)
                                     .selectable(true),
-                                );
-                            });
-                        ui.label(kit::mono(
-                            &format!("sha256 {}", short(&r.preview_sha256)),
-                            11.0,
-                            p.muted,
-                        ));
-                        let needs_name = r
-                            .class_enum()
-                            .is_some_and(|c| matches!(c, Class::Provision | Class::Shell));
-                        if needs_name {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut pv.typed)
-                                    .hint_text(format!("type {name}"))
-                                    .desired_width(240.0),
                             );
-                        }
-                        let ok = !needs_name || pv.typed.trim() == name;
-                        if ui
-                            .add_enabled(ok, egui::Button::new(icons::label(icons::CHECK, "Run")))
-                            .on_disabled_hover_text("Type the host name")
-                            .clicked()
-                        {
-                            let (id, typed, o) =
-                                (r.id.clone(), pv.typed.trim().to_string(), self.origin());
-                            model.act(move |m| async move {
-                                hosts::confirm(m.core(), &id, &typed, o).await?;
-                                Ok(Some(Notice::Info("Queued".into())))
-                            });
-                            keep = false;
-                        }
-                    }
-                }
-                if kit::ghost_button(ui, &icons::label(icons::X, "Close")).clicked() {
-                    keep = false;
+                        });
+                });
+                if ask {
+                    Field::new(&format!("Type {name} to confirm"))
+                        .salt("typed")
+                        .text(ui, &mut pv.typed);
                 }
             });
-        if keep {
-            self.preview = Some(pv);
+            let ok = !ask || pv.typed.trim() == name;
+            let mut foot = Foot::new(verb).icon(icons::CHECK).ready(ok).say(if ok {
+                "Runs exactly what the preview shows"
+            } else {
+                "Runs after you type the host name"
+            });
+            if danger {
+                foot = foot.danger();
+            }
+            d.foot(foot)
+        });
+        match act {
+            Act::Go => {
+                let (id, typed, o) = (pv.action_id, pv.typed.trim().to_string(), self.origin());
+                model.act(move |m| async move {
+                    hosts::confirm(m.core(), &id, &typed, o).await?;
+                    Ok(Some(Notice::Info("Queued".into())))
+                });
+            }
+            Act::Close => {}
+            _ => self.preview = Some(pv),
         }
     }
 
@@ -1549,21 +1997,19 @@ impl HostScreen {
             .as_ref()
             .map(|(_, i)| i.clone())
             .unwrap_or_default();
-        ui.horizontal(|ui| {
-            ui.label(icons::MAGNIFYING_GLASS);
-            ui.add(
-                egui::TextEdit::singleline(&mut self.repo_filter)
-                    .hint_text("filter")
-                    .desired_width(200.0),
-            );
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().interact_size.y = field::HEIGHT;
+            Field::search("Search name or path")
+                .width(240.0)
+                .text(ui, &mut self.repo_filter);
             if g.state("repo_trust") != GateState::Hidden {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.trust_dir)
-                        .hint_text("~/src/repo")
-                        .desired_width(180.0),
-                );
+                Field::bare("~/src/repo")
+                    .icon(icons::FOLDER_SIMPLE)
+                    .mono()
+                    .width(220.0)
+                    .text(ui, &mut self.trust_dir);
                 let dir = self.trust_dir.trim().to_string();
-                if self.gated(ui, g, "repo_trust", icons::FOLDER_PLUS, "Trust dir")
+                if self.gated(ui, g, "repo_trust", icons::FOLDER_PLUS, "Trust directory")
                     && !dir.is_empty()
                 {
                     self.request(model, "repo_trust", &[("path", &dir)]);
@@ -1611,7 +2057,7 @@ impl HostScreen {
                     ui.label(kit::mono(or_dash(&r.branch), 12.0, p.text));
                     let dirty = r.git.as_ref().is_some_and(|g| g.dirty);
                     ui.label(if r.git.is_none() {
-                        RichText::new("—").color(p.muted)
+                        RichText::new("-").color(p.muted)
                     } else if dirty {
                         RichText::new("! dirty").color(p.amber)
                     } else {
@@ -1690,60 +2136,38 @@ impl HostScreen {
         if !self.clone.open {
             return;
         }
-        let mut submit = false;
-        let mut close = false;
-        egui::Window::new(icons::label(icons::CLOUD_ARROW_DOWN, "Clone repo"))
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                for (cap, v, hint) in [
-                    ("Forge", &mut self.clone.forge_host, "github.com"),
-                    ("Owner", &mut self.clone.owner, "acme"),
-                    ("Name", &mut self.clone.name, "web"),
-                    ("Depth", &mut self.clone.depth, "optional"),
-                ] {
-                    kit::field(ui, cap, |ui| {
-                        ui.add(egui::TextEdit::singleline(v).hint_text(hint))
+        let f = &mut self.clone;
+        let act = Dialog::new("host_clone", icons::CLOUD_ARROW_DOWN, "Clone repository")
+            .width(480.0)
+            .show(ctx, |d| {
+                d.body(|ui| {
+                    Field::new("Forge")
+                        .optional()
+                        .hint("github.com")
+                        .text(ui, &mut f.forge_host);
+                    field::row(ui, 180.0, 2, |ui, i| {
+                        if i == 0 {
+                            Field::new("Owner").hint("acme").text(ui, &mut f.owner);
+                        } else {
+                            Field::new("Name").hint("web").text(ui, &mut f.name);
+                        }
                     });
-                }
-                ui.horizontal(|ui| {
-                    let ok =
-                        !self.clone.owner.trim().is_empty() && !self.clone.name.trim().is_empty();
-                    if ui
-                        .add_enabled(ok, egui::Button::new(icons::label(icons::EYE, "Preview")))
-                        .clicked()
-                    {
-                        submit = true;
-                    }
-                    if kit::ghost_button(ui, &icons::label(icons::X, "Cancel")).clicked() {
-                        close = true;
-                    }
+                    Field::new("Depth")
+                        .optional()
+                        .hint("Full history")
+                        .help("How many commits to fetch. Blank fetches the full history.")
+                        .number(ui, &mut f.depth, CloneForm::depth());
                 });
+                let (say, ready) = f.say();
+                d.foot(Foot::new("Preview").icon(icons::EYE).say(say).ready(ready))
             });
-        if submit {
+        if matches!(act, Act::Go | Act::Close) {
             self.clone.open = false;
-            let fh = if self.clone.forge_host.trim().is_empty() {
-                "github.com".to_string()
-            } else {
-                self.clone.forge_host.trim().to_string()
-            };
-            let (o, n, d) = (
-                self.clone.owner.trim().to_string(),
-                self.clone.name.trim().to_string(),
-                self.clone.depth.trim().to_string(),
-            );
-            let mut params = vec![
-                ("forge_host", fh.as_str()),
-                ("owner", o.as_str()),
-                ("name", n.as_str()),
-            ];
-            if !d.is_empty() {
-                params.push(("depth", d.as_str()));
-            }
-            self.preview(model, "repo_clone", &params, &format!("Clone {o}/{n}"));
         }
-        if close {
-            self.clone.open = false;
+        if act == Act::Go {
+            let (o, n) = (self.clone.owner.trim(), self.clone.name.trim());
+            let title = format!("Clone {o}/{n}");
+            self.preview_form(model, "repo_clone", self.clone.params(), &title);
         }
     }
 
@@ -1769,30 +2193,26 @@ impl HostScreen {
             })
             .cloned();
         ui.horizontal_wrapped(|ui| {
-            ui.label("Repo");
-            egui::ComboBox::from_id_salt("host-agents-repo")
-                .selected_text(repo.as_ref().map(repo_title).unwrap_or_else(|| "—".into()))
-                .show_ui(ui, |ui| {
-                    for r in &inv.repos {
-                        if ui
-                            .selectable_label(
-                                repo.as_ref().is_some_and(|x| x.path == r.path),
-                                repo_title(r),
-                            )
-                            .clicked()
-                        {
-                            self.agents_repo = Some(r.path.clone());
-                        }
-                    }
-                });
+            ui.spacing_mut().interact_size.y = field::HEIGHT;
+            let mut path = repo.as_ref().map(|r| r.path.clone()).unwrap_or_default();
+            let all: Vec<(String, String)> = inv
+                .repos
+                .iter()
+                .map(|r| (r.path.clone(), repo_title(r)))
+                .collect();
+            if Field::bare("Choose a repository")
+                .width(280.0)
+                .select(ui, &mut path, &all)
+                .changed()
+            {
+                self.agents_repo = Some(path);
+            }
             let on = inv.agents_enabled;
             let label = format!("agents.enabled {}", if on { "✓" } else { "✗" });
             if self.gated(ui, g, "config_set", icons::ROBOT, &label) {
                 self.edit = Some(ConfigEdit {
-                    key: "agents.enabled".into(),
-                    old: on.to_string(),
                     value: (!on).to_string(),
-                    path: None,
+                    ..ConfigEdit::new("agents.enabled", &on.to_string(), None)
                 });
             }
             let mw = inv.limits.max_workers.to_string();
@@ -1803,12 +2223,7 @@ impl HostScreen {
                 icons::USERS_THREE,
                 &format!("max workers {mw}"),
             ) {
-                self.edit = Some(ConfigEdit {
-                    key: "agents.max_workers".into(),
-                    old: mw.clone(),
-                    value: mw,
-                    path: None,
-                });
+                self.edit = Some(ConfigEdit::new("agents.max_workers", &mw, None));
             }
             if let Some(r) = &repo
                 && r.link().is_some()
@@ -1999,184 +2414,158 @@ impl HostScreen {
             "Node revoked"
         };
         // New schedule.
-        ui.horizontal_wrapped(|ui| {
-            let f = &mut self.sched_form;
-            egui::ComboBox::from_id_salt("host-sched-profile")
-                .selected_text(if f.profile.is_empty() {
-                    "Profile"
-                } else {
-                    f.profile.as_str()
-                })
-                .show_ui(ui, |ui| {
-                    for a in &node.host.agents {
-                        ui.selectable_value(&mut f.profile, a.clone(), a);
-                    }
-                });
-            egui::ComboBox::from_id_salt("host-sched-dir")
-                .selected_text(if f.dir.is_empty() {
-                    "Dir"
-                } else {
-                    f.dir.as_str()
-                })
-                .show_ui(ui, |ui| {
-                    for d in &node.host.trusted_dirs {
-                        ui.selectable_value(&mut f.dir, d.clone(), d);
-                    }
-                });
-            ui.add(
-                egui::TextEdit::singleline(&mut f.cron)
-                    .hint_text("0 3 * * *")
-                    .desired_width(120.0),
-            );
-            let ready = can_edit
-                && !f.profile.is_empty()
-                && !f.dir.is_empty()
-                && kls_core::belai::schedules::cron_shape(if f.cron.trim().is_empty() {
-                    "@daily"
-                } else {
-                    f.cron.trim()
-                });
-            if ui
-                .add_enabled(ready, egui::Button::new(icons::label(icons::PLUS, "New")))
-                .on_disabled_hover_text(if can_edit { "Profile, dir, cron" } else { why })
-                .clicked()
-            {
-                let s = kls_core::hosts::ScheduleRow {
-                    node_id: self.node_id.clone(),
-                    profile: f.profile.clone(),
-                    cron: if f.cron.trim().is_empty() {
-                        "@daily".into()
-                    } else {
-                        f.cron.trim().into()
-                    },
-                    cwd: f.dir.clone(),
-                    enabled: true,
-                    ..Default::default()
-                };
-                f.cron.clear();
-                self.save_schedule(model, s);
+        let add = icons::label(icons::PLUS, "New schedule");
+        if ui
+            .add_enabled_ui(can_edit, |ui| kit::ghost_button(ui, &add))
+            .inner
+            .on_disabled_hover_text(why)
+            .clicked()
+        {
+            self.sched_form = Some(ScheduleForm::new(&node.id));
+        }
+        if let Some(mut f) = self.sched_form.take() {
+            match f.show(ui.ctx(), &[&node]) {
+                Act::Go => self.save_schedule(model, f.schedule()),
+                Act::Close => {}
+                _ => self.sched_form = Some(f),
             }
-        });
+        }
         ui.add_space(6.0);
         if view.schedules.is_empty() && view.factory_schedules.is_empty() {
             kit::empty(ui, icons::CALENDAR, "No schedules");
         }
         let mut retime: Option<(kls_core::hosts::ScheduleRow, String)> = None;
-        egui::Grid::new("host-schedules")
-            .num_columns(8)
-            .striped(true)
-            .spacing([14.0, 6.0])
+        egui::ScrollArea::horizontal()
+            .id_salt("host_schedules")
             .show(ui, |ui| {
-                for h in [
-                    "Source",
-                    "Profile / crew",
-                    "Cron",
-                    "TZ",
-                    "Dir",
-                    "Enabled",
-                    "Last",
-                    "",
-                ] {
-                    kit::th(ui, h);
-                }
-                ui.end_row();
-                for s in &view.schedules {
-                    kit::tag(ui, "host");
-                    let target = if s.crew.is_empty() {
-                        s.profile.clone()
-                    } else {
-                        format!("crew:{}", s.crew)
-                    };
-                    ui.label(kit::mono(&target, 12.0, p.text));
-                    let mut cron = self
-                        .sched_cron
-                        .get(&s.id)
-                        .cloned()
-                        .unwrap_or_else(|| s.cron.clone());
-                    let r = ui.add_enabled(
-                        can_edit,
-                        egui::TextEdit::singleline(&mut cron).desired_width(110.0),
-                    );
-                    if r.changed() {
-                        self.sched_cron.insert(s.id.clone(), cron.clone());
-                    }
-                    if r.lost_focus() && cron.trim() != s.cron {
-                        retime = Some((s.clone(), cron.trim().to_string()));
-                    }
-                    ui.label(or_dash(&s.tz));
-                    ui.label(kit::mono(&s.cwd, 12.0, p.muted));
-                    let mut on = s.enabled;
-                    if ui
-                        .add_enabled(can_edit, egui::Checkbox::new(&mut on, ""))
-                        .on_disabled_hover_text(why)
-                        .changed()
-                    {
-                        let mut e = s.clone();
-                        e.enabled = on;
-                        self.save_schedule(model, e);
-                    }
-                    ui.label(if s.last_fired > 0 {
-                        RichText::new(format!(
-                            "{} {}",
-                            if s.last_status == "ok" { "✓" } else { "✗" },
-                            fmt::ago(now, s.last_fired)
-                        ))
-                        .color(state_color(&p, &s.last_status))
-                    } else {
-                        RichText::new("—").color(p.muted)
-                    });
-                    ui.horizontal(|ui| {
-                        let run_ok = g.online && !g.stopped && s.crew.is_empty();
-                        if ui
-                            .add_enabled(
-                                run_ok,
-                                egui::Button::new(icons::label(icons::PLAY, "Run now")),
-                            )
-                            .on_disabled_hover_text(if !g.online {
-                                "Offline"
-                            } else if g.stopped {
-                                "Factory stopped"
+                egui::Grid::new("host-schedules")
+                    .num_columns(8)
+                    .striped(true)
+                    .spacing([14.0, 6.0])
+                    .show(ui, |ui| {
+                        for h in [
+                            "Source",
+                            "Profile / crew",
+                            "Cron",
+                            "TZ",
+                            "Dir",
+                            "Enabled",
+                            "Last",
+                            "",
+                        ] {
+                            kit::th(ui, h);
+                        }
+                        ui.end_row();
+                        for s in &view.schedules {
+                            kit::tag(ui, "host");
+                            let target = if s.crew.is_empty() {
+                                s.profile.clone()
                             } else {
-                                "Crew schedules run on the host"
-                            })
-                            .clicked()
-                        {
-                            let (s, o) = (s.clone(), self.origin());
-                            model.act(move |m| async move {
-                                hosts::run_schedule_now(m.core(), &s, o).await?;
-                                Ok(Some(Notice::Info("Dispatched".into())))
+                                format!("crew:{}", s.crew)
+                            };
+                            ui.label(kit::mono(&target, 12.0, p.text));
+                            let mut cron = self
+                                .sched_cron
+                                .get(&s.id)
+                                .cloned()
+                                .unwrap_or_else(|| s.cron.clone());
+                            let r = ui
+                                .add_enabled_ui(can_edit, |ui| {
+                                    // A grid offers only its column's width so far.
+                                    ui.set_width(140.0);
+                                    Field::bare("Schedule")
+                                        .salt(&s.id)
+                                        .mono()
+                                        .width(140.0)
+                                        .text(ui, &mut cron)
+                                })
+                                .inner;
+                            if r.changed() {
+                                self.sched_cron.insert(s.id.clone(), cron.clone());
+                            }
+                            if r.lost_focus() && cron.trim() != s.cron {
+                                retime = Some((s.clone(), cron.trim().to_string()));
+                            }
+                            ui.label(or_dash(&s.tz));
+                            ui.label(kit::mono(&s.cwd, 12.0, p.muted));
+                            let mut on = s.enabled;
+                            if ui
+                                .add_enabled_ui(can_edit, |ui| {
+                                    Field::bare("Enabled")
+                                        .salt(&s.id)
+                                        .width(36.0)
+                                        .switch(ui, &mut on)
+                                })
+                                .inner
+                                .changed()
+                            {
+                                let mut e = s.clone();
+                                e.enabled = on;
+                                self.save_schedule(model, e);
+                            }
+                            ui.label(if s.last_fired > 0 {
+                                RichText::new(format!(
+                                    "{} {}",
+                                    if s.last_status == "ok" { "✓" } else { "✗" },
+                                    fmt::ago(now, s.last_fired)
+                                ))
+                                .color(state_color(&p, &s.last_status))
+                            } else {
+                                RichText::new("-").color(p.muted)
                             });
+                            ui.horizontal(|ui| {
+                                let run_ok = g.online && !g.stopped && s.crew.is_empty();
+                                if ui
+                                    .add_enabled(
+                                        run_ok,
+                                        egui::Button::new(icons::label(icons::PLAY, "Run now")),
+                                    )
+                                    .on_disabled_hover_text(if !g.online {
+                                        "Offline"
+                                    } else if g.stopped {
+                                        "Factory stopped"
+                                    } else {
+                                        "Crew schedules run on the host"
+                                    })
+                                    .clicked()
+                                {
+                                    let (s, o) = (s.clone(), self.origin());
+                                    model.act(move |m| async move {
+                                        hosts::run_schedule_now(m.core(), &s, o).await?;
+                                        Ok(Some(Notice::Info("Dispatched".into())))
+                                    });
+                                }
+                                if ui
+                                    .add_enabled(can_edit, egui::Button::new(icons::TRASH))
+                                    .on_hover_text("Delete")
+                                    .on_disabled_hover_text(why)
+                                    .clicked()
+                                {
+                                    let mut e = s.clone();
+                                    e.deleted = true;
+                                    self.save_schedule(model, e);
+                                }
+                            });
+                            ui.end_row();
                         }
-                        if ui
-                            .add_enabled(can_edit, egui::Button::new(icons::TRASH))
-                            .on_hover_text("Delete")
-                            .on_disabled_hover_text(why)
-                            .clicked()
-                        {
-                            let mut e = s.clone();
-                            e.deleted = true;
-                            self.save_schedule(model, e);
+                        for s in &view.factory_schedules {
+                            kit::tag(ui, "factory");
+                            if kit::link(ui, "workflow ↗", p.cyan).clicked() {
+                                model.go(crate::Screen::Workflows, Some(s.workflow_id.clone()));
+                            }
+                            ui.label(kit::mono(&s.cron, 12.0, p.text));
+                            ui.label(or_dash(&s.tz));
+                            ui.label(RichText::new("-").color(p.muted));
+                            ui.label(if s.enabled { "✓" } else { "✗" });
+                            ui.label(
+                                s.last_fired_at
+                                    .map(|t| fmt::ago(now, t))
+                                    .unwrap_or_else(|| "-".into()),
+                            );
+                            ui.label("");
+                            ui.end_row();
                         }
                     });
-                    ui.end_row();
-                }
-                for s in &view.factory_schedules {
-                    kit::tag(ui, "factory");
-                    if kit::link(ui, "workflow ↗", p.cyan).clicked() {
-                        model.go(crate::Screen::Workflows, Some(s.workflow_id.clone()));
-                    }
-                    ui.label(kit::mono(&s.cron, 12.0, p.text));
-                    ui.label(or_dash(&s.tz));
-                    ui.label(RichText::new("—").color(p.muted));
-                    ui.label(if s.enabled { "✓" } else { "✗" });
-                    ui.label(
-                        s.last_fired_at
-                            .map(|t| fmt::ago(now, t))
-                            .unwrap_or_else(|| "—".into()),
-                    );
-                    ui.label("");
-                    ui.end_row();
-                }
             });
         if let Some((mut s, cron)) = retime {
             self.sched_cron.remove(&s.id);
@@ -2348,7 +2737,7 @@ impl HostScreen {
                         for pl in &inv.plugins {
                             ui.label(RichText::new("plugin").color(p.muted));
                             ui.label(kit::mono(pl, 12.0, p.text));
-                            ui.label("—");
+                            ui.label("-");
                             ui.label(RichText::new("read only").color(p.muted));
                             ui.label("");
                             ui.end_row();
@@ -2405,6 +2794,7 @@ impl HostScreen {
                                         Some(crate::screens::library::FilesConfirm::open(
                                             model,
                                             &node.id,
+                                            vec![(node.id.clone(), node.name.clone())],
                                             it.clone(),
                                         ));
                                 } else {
@@ -2491,25 +2881,17 @@ impl HostScreen {
             .as_ref()
             .map(|(_, i)| i.clone())
             .unwrap_or_default();
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Scope");
-            let sel = match &self.config_scope {
-                None => "Global".to_string(),
-                Some(p) => format!("Project: {}", repo_label(&inv, p)),
-            };
-            egui::ComboBox::from_id_salt("host-config-scope")
-                .selected_text(icons::label(icons::SLIDERS, &sel))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.config_scope, None, "Global");
-                    for r in &inv.repos {
-                        ui.selectable_value(
-                            &mut self.config_scope,
-                            Some(r.path.clone()),
-                            icons::label(icons::FOLDER_SIMPLE, &repo_title(r)),
-                        );
-                    }
-                });
-        });
+        let mut scopes = vec![(None, "Global".to_string())];
+        scopes.extend(
+            inv.repos
+                .iter()
+                .map(|r| (Some(r.path.clone()), format!("Project {}", repo_title(r)))),
+        );
+        let gone = self.config_scope.clone().unwrap_or_default();
+        Field::new("Scope")
+            .fallback(gone)
+            .filter(ui, &mut self.config_scope, &None, &scopes);
+        ui.add_space(6.0);
         match self.config_scope.clone() {
             None => self.config_global(ui, model, view, g, &inv),
             Some(path) => self.config_project(ui, model, view, g, &inv, &path),
@@ -2574,12 +2956,7 @@ impl HostScreen {
                     ui.label(kit::mono(k, 12.0, p.text));
                     ui.label(kit::mono(or_dash(v), 12.0, p.text));
                     if self.gated(ui, g, "project_prefs_set", icons::PENCIL_SIMPLE, "edit") {
-                        self.edit = Some(ConfigEdit {
-                            key: k.clone(),
-                            old: v.clone(),
-                            value: v.clone(),
-                            path: Some(path.to_string()),
-                        });
+                        self.edit = Some(ConfigEdit::new(k, v, Some(path)));
                     }
                     ui.end_row();
                 }
@@ -2595,12 +2972,7 @@ impl HostScreen {
             kit::empty(ui, icons::SLIDERS, "No project settings");
         }
         if self.gated(ui, g, "project_prefs_set", icons::PLUS, "Pref") {
-            self.edit = Some(ConfigEdit {
-                key: String::new(),
-                old: String::new(),
-                value: String::new(),
-                path: Some(path.to_string()),
-            });
+            self.edit = Some(ConfigEdit::new("", "", Some(path)));
         }
     }
 
@@ -2655,12 +3027,7 @@ impl HostScreen {
                         "edit"
                     };
                     if self.gated(ui, g, "config_set", icons::PENCIL_SIMPLE, label) {
-                        self.edit = Some(ConfigEdit {
-                            key: key.to_string(),
-                            old: v.clone(),
-                            value: v,
-                            path: None,
-                        });
+                        self.edit = Some(ConfigEdit::new(key, &v, None));
                     }
                     ui.end_row();
                 }
@@ -2673,12 +3040,8 @@ impl HostScreen {
                     ));
                     ui.label(icons::label(icons::LOCK_SIMPLE, "present"));
                     if self.gated(ui, g, "config_set", icons::PENCIL_SIMPLE, "edit") {
-                        self.edit = Some(ConfigEdit {
-                            key: format!("{TELEMETRY_HEADER}{name}"),
-                            old: String::new(),
-                            value: String::new(),
-                            path: None,
-                        });
+                        let key = format!("{TELEMETRY_HEADER}{name}");
+                        self.edit = Some(ConfigEdit::new(&key, "", None));
                     }
                     ui.end_row();
                 }
@@ -2716,97 +3079,50 @@ impl HostScreen {
             });
         if self.gated(ui, g, "config_set", icons::PLUS, "Telemetry header") {
             self.edit = Some(ConfigEdit {
-                key: TELEMETRY_HEADER.into(),
-                old: String::new(),
                 value: "env:".into(),
-                path: None,
+                ..ConfigEdit::new(TELEMETRY_HEADER, "", None)
             });
         }
     }
 
-    fn edit_dialog(&mut self, ctx: &egui::Context, model: &Model, view: &HostView) {
+    fn edit_dialog(&mut self, ctx: &egui::Context, model: &Model, inv: &Inventory, host: &str) {
         let Some(mut e) = self.edit.take() else {
             return;
         };
-        let sha = view
-            .inventory
-            .as_ref()
-            .map(|(_, i)| i.settings_sha256.clone())
-            .unwrap_or_default();
-        let mut keep = true;
-        let title = if e.key.is_empty() { "Pref" } else { &e.key };
-        egui::Window::new(icons::label(icons::SLIDERS, title))
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                let p = palette(ui.ctx());
-                if let Some(path) = &e.path {
-                    ui.label(kit::mono(path, 12.0, p.muted));
-                    if e.old.is_empty() {
-                        ui.add(egui::TextEdit::singleline(&mut e.key).hint_text("key"));
-                    }
-                } else if e.key.starts_with(TELEMETRY_HEADER) && e.old.is_empty() {
-                    // A new OTLP header: its name, then env:NAME (or empty: remove).
-                    ui.add(egui::TextEdit::singleline(&mut e.key).hint_text("header"));
-                }
-                ui.label(kit::mono(&format!("{} → ", or_dash(&e.old)), 12.0, p.muted));
-                ui.add(
-                    egui::TextEdit::singleline(&mut e.value).hint_text(if e.path.is_some() {
-                        "empty clears"
-                    } else {
-                        ""
-                    }),
-                );
-                if e.path.is_none() {
-                    ui.label(kit::mono(&format!("if sha {}", short(&sha)), 11.0, p.muted));
-                }
-                ui.horizontal(|ui| {
-                    let ok = !e.key.trim().is_empty() && e.key.trim() != TELEMETRY_HEADER;
-                    if ui
-                        .add_enabled(ok, egui::Button::new(icons::label(icons::CHECK, "Save")))
-                        .clicked()
-                    {
-                        let kind = if e.path.is_some() {
-                            "project_prefs_set"
-                        } else {
-                            "config_set"
-                        };
-                        let mut req = ActionRequest::new(&self.node_id, kind, self.origin())
-                            .param("key", e.key.trim())
-                            .param("value", e.value.trim());
-                        match &e.path {
-                            Some(path) => req = req.param("path", path),
-                            None => req.if_match = sha.clone(),
-                        }
-                        model.act(move |m| async move {
-                            hosts::request_action(m.core(), req).await?;
-                            Ok(None)
-                        });
-                        keep = false;
-                    }
-                    // The factory-wide collector: the same config_set on every host.
-                    if e.key == "telemetry.otlp_endpoint"
-                        && kit::ghost_button(ui, &icons::label(icons::GLOBE, "All hosts")).clicked()
-                    {
-                        let value = e.value.trim().to_string();
-                        let origin = self.origin();
-                        model.act(move |m| async move {
-                            let res = hosts::telemetry_everywhere(m.core(), &value, origin).await?;
-                            let sent = res.iter().filter(|(_, r)| r.is_ok()).count();
-                            Ok(Some(Notice::Info(format!(
-                                "Telemetry {sent}/{}",
-                                res.len()
-                            ))))
-                        });
-                        keep = false;
-                    }
-                    if kit::ghost_button(ui, &icons::label(icons::X, "Cancel")).clicked() {
-                        keep = false;
-                    }
+        let sha = &inv.settings_sha256;
+        let act = Dialog::new("host_setting", icons::SLIDERS, e.title()).show(ctx, |d| {
+            d.body(|ui| e.fields(ui, sha, host));
+            let (say, ready) = e.say(host);
+            d.foot(
+                Foot::new("Save setting")
+                    .icon(icons::FLOPPY_DISK)
+                    .say(say)
+                    .ready(ready),
+            )
+        });
+        match act {
+            // The factory-wide collector: the same config_set on every host.
+            Act::Go if e.everywhere => {
+                let value = e.value.trim().to_string();
+                let origin = self.origin();
+                model.act(move |m| async move {
+                    let res = hosts::telemetry_everywhere(m.core(), &value, origin).await?;
+                    let sent = res.iter().filter(|(_, r)| r.is_ok()).count();
+                    Ok(Some(Notice::Info(format!(
+                        "Telemetry sent to {sent} of {} hosts",
+                        res.len()
+                    ))))
                 });
-            });
-        if keep {
-            self.edit = Some(e);
+            }
+            Act::Go => {
+                let req = e.request(&self.node_id, sha, self.origin());
+                model.act(move |m| async move {
+                    hosts::request_action(m.core(), req).await?;
+                    Ok(None)
+                });
+            }
+            Act::Close => {}
+            _ => self.edit = Some(e),
         }
     }
 
@@ -3021,24 +3337,19 @@ impl HostScreen {
             .map(|(_, i)| i.clone())
             .unwrap_or_default();
         ui.horizontal_wrapped(|ui| {
-            ui.label("Plan");
-            egui::ComboBox::from_id_salt("host-plan")
-                .selected_text(
-                    plan.as_ref()
-                        .map(|x| x.name.clone())
-                        .unwrap_or_else(|| "—".into()),
-                )
-                .show_ui(ui, |ui| {
-                    for x in &view.plans {
-                        if ui
-                            .selectable_label(Some(&x.id) == self.plan_sel.as_ref(), &x.name)
-                            .clicked()
-                        {
-                            self.plan_sel = Some(x.id.clone());
-                            self.plan_previews.clear();
-                        }
-                    }
-                });
+            ui.spacing_mut().interact_size.y = field::HEIGHT;
+            let plans: Vec<(Option<String>, &str)> = view
+                .plans
+                .iter()
+                .map(|x| (Some(x.id.clone()), x.name.as_str()))
+                .collect();
+            if Field::bare("Choose a plan")
+                .width(260.0)
+                .select(ui, &mut self.plan_sel, &plans)
+                .changed()
+            {
+                self.plan_previews.clear();
+            }
             if kit::ghost_button(ui, &icons::label(icons::PLUS, "Baseline plan")).clicked() {
                 model.act(|m| async move {
                     hosts::save_plan(m.core(), "", "Baseline dev host", &hosts::baseline_steps())
@@ -3079,7 +3390,7 @@ impl HostScreen {
                     model,
                     "belai_upgrade",
                     &[("version", &inv.belai.latest)],
-                    "belai upgrade",
+                    "Upgrade belai",
                 );
             }
             if self.gated(ui, g, "rc_restart", icons::ARROWS_CLOCKWISE, "Restart rc") {
@@ -3090,7 +3401,7 @@ impl HostScreen {
                 if let Some(v) = expect.as_deref() {
                     params.push(("expect_version", v));
                 }
-                self.preview(model, "rc_restart", &params, "Restart rc");
+                self.preview(model, "rc_restart", &params, "Restart remote control");
             }
         });
         let Some(plan) = plan else {
@@ -3133,7 +3444,7 @@ impl HostScreen {
                                 .on_hover_text(&r.error);
                         }
                         None => {
-                            ui.label(RichText::new("—").color(p.muted));
+                            ui.label(RichText::new("-").color(p.muted));
                         }
                     }
                     if kit::ghost_button(ui, icons::X)
@@ -3151,19 +3462,18 @@ impl HostScreen {
             self.save_steps(model, &plan.id, &plan.name, steps);
         }
         ui.horizontal_wrapped(|ui| {
-            egui::ComboBox::from_id_salt("host-step-kind")
-                .selected_text(&self.new_step_kind)
-                .show_ui(ui, |ui| {
-                    for (k, _) in hosts::KINDS {
-                        ui.selectable_value(&mut self.new_step_kind, k.to_string(), k);
-                    }
-                });
-            ui.add(
-                egui::TextEdit::singleline(&mut self.new_step_params)
-                    .hint_text("key=value, key=value")
-                    .desired_width(260.0),
+            ui.spacing_mut().interact_size.y = field::HEIGHT;
+            let kinds = hosts::KINDS.map(|(k, _)| (k, k));
+            Field::bare("Choose a step").mono().width(220.0).select(
+                ui,
+                &mut self.new_step_kind,
+                &kinds,
             );
-            if kit::ghost_button(ui, &icons::label(icons::PLUS, "Step")).clicked() {
+            Field::bare("key=value, key=value")
+                .mono()
+                .width(280.0)
+                .text(ui, &mut self.new_step_params);
+            if kit::ghost_button(ui, &icons::label(icons::PLUS, "Add step")).clicked() {
                 let mut steps = plan.steps.clone();
                 steps.push(PlanStep {
                     kind: self.new_step_kind.clone(),
@@ -3181,6 +3491,7 @@ impl HostScreen {
                 .iter()
                 .all(|r| r.as_ref().is_some_and(|r| r.state == "done"));
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().interact_size.y = field::HEIGHT;
             let can = g.online && !g.stopped && !plan.steps.is_empty();
             if ui
                 .add_enabled(
@@ -3210,11 +3521,10 @@ impl HostScreen {
                     Ok(None)
                 });
             }
-            ui.add(
-                egui::TextEdit::singleline(&mut self.plan_typed)
-                    .hint_text(format!("type {name}"))
-                    .desired_width(200.0),
-            );
+            Field::bare(format!("Type {name} to confirm"))
+                .salt("plan_typed")
+                .width(260.0)
+                .text(ui, &mut self.plan_typed);
             let ok = all_done && can && self.plan_typed.trim() == name;
             if ui
                 .add_enabled(ok, egui::Button::new(icons::label(icons::CHECK, "Run")))
@@ -3348,7 +3658,7 @@ impl HostScreen {
                                     }
                                 }
                                 None => {
-                                    ui.label(RichText::new("—").color(p.muted));
+                                    ui.label(RichText::new("-").color(p.muted));
                                     ui.label("");
                                 }
                             }
@@ -3475,7 +3785,7 @@ impl HostScreen {
                         let mark = match c.status.as_str() {
                             "ok" => "✓",
                             "warn" => "!",
-                            "skip" => "—",
+                            "skip" => "-",
                             _ => "✗",
                         };
                         ui.label(
@@ -3507,7 +3817,7 @@ impl HostScreen {
                         Some(ms) => ui
                             .label(format!("rtt ≤{ms}ms"))
                             .on_hover_text("Fastest recent action round trip"),
-                        None => ui.label(RichText::new("rtt —").color(p.muted)),
+                        None => ui.label(RichText::new("rtt unknown").color(p.muted)),
                     };
                     ui.label(format!("resume_after {}", node.server_acked));
                     match inv.cert_left_ms(now) {
@@ -3524,7 +3834,7 @@ impl HostScreen {
                             .on_hover_text(fmt::when(inv.link.cert_not_after_ms));
                         }
                         None => {
-                            ui.label(RichText::new("cert —").color(p.muted));
+                            ui.label(RichText::new("cert unknown").color(p.muted));
                         }
                     }
                     match inv.clock_skew_ms() {
@@ -3540,7 +3850,7 @@ impl HostScreen {
                                 );
                         }
                         None => {
-                            ui.label(RichText::new("clock skew —").color(p.muted));
+                            ui.label(RichText::new("clock skew unknown").color(p.muted));
                         }
                     }
                 });
@@ -3604,7 +3914,7 @@ impl HostScreen {
                 ui.horizontal_wrapped(|ui| {
                     for t in &inv.tools {
                         let v = if t.version.is_empty() {
-                            "—"
+                            "-"
                         } else {
                             &t.version
                         };
@@ -3634,14 +3944,12 @@ impl HostScreen {
             |_| {},
             |ui| {
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().interact_size.y = field::HEIGHT;
                     ui.label("rc.log");
-                    egui::ComboBox::from_id_salt("host-log-lines")
-                        .selected_text(format!("lines {}", self.log_lines))
-                        .show_ui(ui, |ui| {
-                            for n in [200, 500, 1000] {
-                                ui.selectable_value(&mut self.log_lines, n, n.to_string());
-                            }
-                        });
+                    let lines = [200u32, 500, 1000].map(|n| (n, format!("Last {n} lines")));
+                    Field::bare("Lines")
+                        .width(160.0)
+                        .select(ui, &mut self.log_lines, &lines);
                     if self.gated(ui, g, "log_tail", icons::ARROW_CLOCKWISE, "Fetch") {
                         let n = self.log_lines.to_string();
                         self.request(model, "log_tail", &[("lines", &n)]);
@@ -3696,15 +4004,21 @@ impl HostScreen {
             |_| {},
             |ui| {
                 ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.shell_argv)
-                            .hint_text("program arg arg")
-                            .desired_width(360.0),
-                    );
+                    ui.spacing_mut().interact_size.y = field::HEIGHT;
+                    Field::bare("program arg arg")
+                        .icon(icons::TERMINAL)
+                        .mono()
+                        .width(380.0)
+                        .text(ui, &mut self.shell_argv);
                     let argv: Vec<&str> = self.shell_argv.split_whitespace().collect();
                     if !argv.is_empty() && self.gated(ui, g, "shell_exec", icons::EYE, "Preview") {
                         let json = serde_json::to_string(&argv).unwrap_or_default();
-                        self.preview(model, "shell_exec", &[("argv_json", &json)], "Shell");
+                        self.preview(
+                            model,
+                            "shell_exec",
+                            &[("argv_json", &json)],
+                            "Run a command",
+                        );
                     }
                 });
             },
@@ -3914,7 +4228,7 @@ fn auth_mode(s: &hosts::ProductStatus) -> String {
             s.mode,
             if s.running { "running" } else { "stopped" }
         ),
-        _ => "—".into(),
+        _ => "-".into(),
     }
 }
 
@@ -3923,7 +4237,7 @@ fn state_color(p: &crate::theme::Palette, state: &str) -> egui::Color32 {
         "active" | "configured" | "installed" | "ok" | "done" | "accepted" => p.green,
         "degraded" | "warn" | "needs_human" | "running" | "queued" => p.amber,
         "error" | "failed" | "refused" => p.red,
-        "absent" | "unsupported" | "skip" | "cancelled" | "—" | "" => p.muted,
+        "absent" | "unsupported" | "skip" | "cancelled" | "-" | "" => p.muted,
         s => kit::status_color(p, s),
     }
 }
@@ -3935,7 +4249,7 @@ fn status_line(ui: &mut egui::Ui, ok: bool, text: &str) {
 }
 
 fn or_dash(s: &str) -> &str {
-    if s.is_empty() { "—" } else { s }
+    if s.is_empty() { "-" } else { s }
 }
 
 fn short(s: &str) -> &str {
@@ -3957,7 +4271,7 @@ fn repo_title(r: &hosts::HostRepo) -> String {
 fn bytes(n: i64) -> String {
     let f = n as f64;
     if n <= 0 {
-        "—".into()
+        "-".into()
     } else if f >= 1e9 {
         format!("{:.1}G", f / 1e9)
     } else if f >= 1e6 {
@@ -4108,14 +4422,6 @@ pub fn cwd_matches(cwd: &str, path: &str) -> bool {
         }
         _ => under(path),
     }
-}
-
-fn repo_label(inv: &Inventory, path: &str) -> String {
-    inv.repos
-        .iter()
-        .find(|r| r.path == path)
-        .map(repo_title)
-        .unwrap_or_else(|| path.to_string())
 }
 
 /// Dotted keys for a JSON object (`{"a":{"b":1}}` → `a.b = 1`).
@@ -4403,5 +4709,274 @@ mod tests {
         assert!(locked(&st));
         st.product = "cli".into();
         assert!(!locked(&st));
+    }
+
+    fn part(id: &str, label: &str, on: bool) -> hosts::Toggle {
+        hosts::Toggle {
+            id: id.into(),
+            label: label.into(),
+            on,
+            ..Default::default()
+        }
+    }
+
+    fn product(id: &str, state: &str) -> hosts::ProductStatus {
+        hosts::ProductStatus {
+            product: id.into(),
+            state: state.into(),
+            ..Default::default()
+        }
+    }
+
+    fn inventory(products: Vec<hosts::ProductStatus>) -> Inventory {
+        Inventory {
+            products,
+            ..Default::default()
+        }
+    }
+
+    fn sent(p: &Params) -> Vec<(&str, &str)> {
+        p.iter().map(|(k, v)| (*k, v.as_str())).collect()
+    }
+
+    #[test]
+    fn an_install_sends_what_it_did_before() {
+        let mut cli = product("cli", "absent");
+        cli.latest = "v1.2.3".into();
+        let inv = inventory(vec![cli, product("sensor", "active")]);
+        let mut f = InstallForm::new(&inv, "cli");
+        assert_eq!(
+            sent(&f.params()),
+            [
+                ("product", "cli"),
+                ("method", "brew"),
+                ("version", "v1.2.3")
+            ]
+        );
+        // Installed products are not offered; one not reported yet is.
+        assert_eq!(
+            f.offered(&inv),
+            [("cli", "CLI"), ("broker", "Model broker")]
+        );
+        f.version = " ".into();
+        assert!(f.say().1);
+        assert_eq!(sent(&f.params()), [("product", "cli"), ("method", "brew")]);
+        f.method = "direct".into();
+        assert!(!f.say().1, "a direct download is pinned to a version");
+
+        let own = format!("v{}", env!("CARGO_PKG_VERSION"));
+        let f = InstallForm::new(&inv, "broker");
+        assert_eq!(
+            sent(&f.params()),
+            [("product", "broker"), ("version", own.as_str())]
+        );
+
+        let mut f = InstallForm::new(&inv, "sensor");
+        assert!(!f.say().1, "the host always refuses one without a profile");
+        f.profile = " p-1 ".into();
+        assert!(f.say().1);
+        assert_eq!(
+            sent(&f.params()),
+            [("product", "sensor"), ("profile", "p-1")]
+        );
+    }
+
+    #[test]
+    fn only_a_broker_upgrade_names_its_version() {
+        let mut b = product("broker", "active");
+        b.latest = "v9.0.0".into();
+        assert_eq!(
+            sent(&upgrade_params("broker", &b)),
+            [("product", "broker"), ("version", "v9.0.0")]
+        );
+        b.latest.clear();
+        assert_eq!(
+            upgrade_params("broker", &b)[1].1,
+            format!("v{}", env!("CARGO_PKG_VERSION"))
+        );
+        let c = product("cli", "active");
+        assert_eq!(sent(&upgrade_params("cli", &c)), [("product", "cli")]);
+    }
+
+    #[test]
+    fn an_uninstall_sends_the_trimmed_code() {
+        let f = UninstallForm {
+            product: "sensor".into(),
+            code: " ABCD-EFGH-JKLM ".into(),
+        };
+        assert_eq!(
+            sent(&f.params()),
+            [("product", "sensor"), ("code", "ABCD-EFGH-JKLM")]
+        );
+    }
+
+    #[test]
+    fn firewall_coverage_left_alone_sends_what_is_covered_now() {
+        let mut pkg = product("package_firewall", "active");
+        pkg.parts = vec![
+            part("npm", "npm", true),
+            part("pypi", "", false),
+            part("go", "Go", true),
+        ];
+        let mut ai = product("ai_firewall", "active");
+        ai.parts = vec![part("codex", "Codex", true)];
+        let inv = inventory(vec![pkg, ai]);
+
+        let mut f = PartsForm::new(&inv, "package_firewall");
+        assert_eq!(
+            sent(&f.params()),
+            [
+                ("product", "package_firewall"),
+                ("on", "npm,go"),
+                ("purge", "false")
+            ]
+        );
+        assert_eq!(f.say("box"), ("2 covered on box".into(), true));
+        assert_eq!(f.parts[1].1, "pypi", "a part without a name shows its id");
+        // Picked last, sent in the host's order.
+        f.on.push("pypi".into());
+        assert_eq!(f.params()[1].1, "npm,pypi,go");
+        f.purge = true;
+        assert!(!f.say("box").1, "the host refuses a purge that keeps some");
+        f.on.clear();
+        assert_eq!(
+            f.say("box"),
+            ("Nothing will be covered on box".into(), true)
+        );
+        assert_eq!(f.params()[2].1, "true");
+
+        let mut f = PartsForm::new(&inv, "ai_firewall");
+        assert_eq!(
+            sent(&f.params()),
+            [
+                ("product", "ai_firewall"),
+                ("on", "codex"),
+                ("scope", "user")
+            ]
+        );
+        // A project scope was always refused: it named no repository.
+        f.scope = "project".into();
+        assert!(!f.say("box").1);
+        f.path = "~/src/api".into();
+        assert!(f.say("box").1);
+        assert_eq!(f.params()[3], ("path", "~/src/api".to_string()));
+    }
+
+    #[test]
+    fn a_clone_defaults_to_github_and_full_history() {
+        let mut f = CloneForm::default();
+        assert_eq!(f.say(), ("Enter an owner and a name".into(), false));
+        (f.owner, f.name) = (" acme ".into(), "web".into());
+        assert_eq!(f.say(), ("github.com/acme/web".into(), true));
+        assert_eq!(
+            sent(&f.params()),
+            [
+                ("forge_host", "github.com"),
+                ("owner", "acme"),
+                ("name", "web")
+            ]
+        );
+        f.depth = "0".into();
+        assert!(!f.say().1);
+        (f.depth, f.forge_host) = ("5".into(), "git.example.com".into());
+        assert_eq!(f.params()[0].1, "git.example.com");
+        assert_eq!(f.params()[3], ("depth", "5".to_string()));
+    }
+
+    #[test]
+    fn a_setting_opened_and_saved_is_sent_as_it_was() {
+        for (_, key, _) in REMOTE_KEYS {
+            for old in ["", "true", "7", "0", "odd value"] {
+                let e = ConfigEdit::new(key, old, None);
+                let (say, ready) = e.say("box");
+                assert!(ready, "{key} {old}: {say}");
+                let r = e.request("n1", "abc", Origin::owner("config"));
+                assert_eq!(r.kind, "config_set");
+                assert_eq!(r.if_match, "abc");
+                assert_eq!(r.params["key"], *key);
+                assert_eq!(r.params["value"], old);
+                assert_eq!(r.params.len(), 2);
+            }
+        }
+        let e = ConfigEdit::new("vulnetix.sweep", "true", Some("~/src/api"));
+        let r = e.request("n1", "abc", Origin::owner("config"));
+        assert_eq!(r.kind, "project_prefs_set");
+        assert_eq!(r.if_match, "");
+        assert_eq!(r.params["path"], "~/src/api");
+        assert_eq!(r.params["value"], "true");
+    }
+
+    #[test]
+    fn a_setting_says_what_saving_does() {
+        let mut e = ConfigEdit::new("agents.max_workers", "4", None);
+        assert_eq!(e.say("box").0, "Same as now");
+        e.value = "8".into();
+        assert_eq!(e.say("box"), ("Changes box only".into(), true));
+        e.value = "65".into();
+        assert!(!e.say("box").1);
+
+        let mut e = ConfigEdit::new("telemetry.otlp_endpoint", "", None);
+        e.value = "ftp://x".into();
+        assert!(!e.say("box").1);
+        e.value = "http://localhost:4318".into();
+        e.everywhere = true;
+        assert!(e.say("box").0.contains("every host"));
+
+        let mut e = ConfigEdit::new("vulnetix.sweep", "true", Some("~/a"));
+        e.value.clear();
+        assert_eq!(e.say("box"), ("Clears this setting on box".into(), true));
+        assert!(!ConfigEdit::new("", "", Some("~/a")).say("box").1);
+
+        let mut e = ConfigEdit::new(TELEMETRY_HEADER, "", None);
+        assert_eq!(e.title(), "Add telemetry header");
+        assert!(!e.say("box").1);
+        e.key.push_str("x-api-key");
+        e.value = "env:".into();
+        assert!(!e.say("box").1);
+        e.value = "env:OTEL_KEY".into();
+        assert_eq!(e.say("box"), ("Changes box only".into(), true));
+        assert_eq!(e.title(), "Add telemetry header", "typing keeps the title");
+        e.value = "secret".into();
+        assert!(!e.say("box").1);
+    }
+
+    #[test]
+    fn a_dispatch_sends_what_the_window_did() {
+        let mut f = DispatchForm {
+            kind: "session".into(),
+            ..Default::default()
+        };
+        assert_eq!(f.say("box"), ("Choose a directory".into(), false));
+        (f.cwd, f.prompt) = ("/w".into(), " go \n".into());
+        assert!(f.say("box").1);
+        f.kind = "worker".into();
+        assert!(!f.say("box").1, "a worker names its agent");
+        f.agent = "belai:scout".into();
+        assert!(f.say("box").1);
+        let s = f.spec("fleet.host/repos".into());
+        assert_eq!(
+            (s.kind.as_str(), s.cwd.as_str(), s.agent.as_str()),
+            ("worker", "/w", "belai:scout")
+        );
+        assert_eq!(s.prompt, "go");
+        let t = s.trigger.unwrap();
+        assert_eq!(
+            (t.source.as_str(), t.subject.as_str()),
+            ("console", "fleet.host/repos")
+        );
+    }
+
+    #[test]
+    fn the_host_name_is_typed_for_provision_and_shell_only() {
+        let row = |kind: &str| HostActionRow {
+            kind: kind.into(),
+            ..Default::default()
+        };
+        assert!(needs_name(&row("product_install")));
+        assert!(needs_name(&row("shell_exec")));
+        assert!(!needs_name(&row("config_set")));
+        assert!(!needs_name(&row("preflight")));
+        assert_eq!(run_verb("product_uninstall"), ("Run uninstall", true));
+        assert_eq!(run_verb("repo_clone"), ("Clone", false));
     }
 }

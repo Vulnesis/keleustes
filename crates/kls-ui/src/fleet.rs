@@ -4,24 +4,27 @@
 use crate::fmt;
 use crate::icons;
 use crate::kit;
+use crate::kit::dialog::{self, Act, Dialog, Foot};
+use crate::kit::field::{self, Field, Num};
 use crate::model::{Model, Notice, Snapshot};
 use crate::theme::{palette, primary_button};
 use egui::RichText;
 use egui_extras::{Column, TableBuilder};
+use kls_core::belai::{self, schedules::cron_shape};
 use kls_node::token::DEFAULT_TTL_MS;
+use kls_store::belai::HostSchedule;
 
 #[derive(Default)]
 pub struct Fleet {
     add_open: bool,
     label: String,
-    ttl_minutes: u32,
+    ttl_minutes: String,
     pub minted: Option<(String, i64)>,
     confirm_revoke: Option<(String, String)>,
     rename: Option<(String, String)>,
     /// Node policy and requests waiting for approval (WP-I); built on first draw.
     cross: Option<crate::loader::Loader<CrossHost>>,
-    /// The schedule being added: (node, profile, cron, directory).
-    new_schedule: (String, String, String, String),
+    new_schedule: Option<ScheduleForm>,
     /// The library install being prepared: (node, item id), and a pending
     /// confirm for a hook or MCP server.
     lib_install: (String, String),
@@ -51,6 +54,243 @@ struct CrossHost {
     plan: Vec<(String, Vec<kls_core::belai::plan::PlanLimit>)>,
 }
 
+/// How long a join token may last.
+fn ttl_num() -> Num<'static> {
+    Num::whole(5, 1440).unit("minutes").step(5.0)
+}
+
+/// A join token's lifetime in milliseconds, when the box holds one.
+fn ttl_ms(minutes: &str) -> Option<i64> {
+    let m = ttl_num().read(minutes).ok()??;
+    Some(m as i64 * 60_000)
+}
+
+/// "Rename node", shared with the host view.
+pub(crate) fn rename_dialog(ctx: &egui::Context, now: &str, name: &mut String) -> Act {
+    Dialog::new("rename_node", icons::PENCIL_SIMPLE, "Rename node")
+        .width(480.0)
+        .show(ctx, |d| {
+            let first = d.opened;
+            d.body(|ui| {
+                Field::new("Name")
+                    .max_chars(kls_core::hosts::NODE_NAME_MAX)
+                    .focus(first)
+                    .text(ui, name);
+            });
+            let (say, ready) = rename_say(now, name);
+            d.foot(
+                Foot::new("Save name")
+                    .icon(icons::FLOPPY_DISK)
+                    .say(say)
+                    .ready(ready),
+            )
+        })
+}
+
+fn rename_say(now: &str, name: &str) -> (String, bool) {
+    let n = name.trim();
+    if n.is_empty() {
+        ("Enter a name".into(), false)
+    } else if n == now {
+        (format!("Named {now} now"), false)
+    } else {
+        (format!("{now} becomes {n}"), true)
+    }
+}
+
+/// "Revoke this node?", shared with the host view.
+pub(crate) fn revoke_dialog(ctx: &egui::Context, name: &str) -> Act {
+    let title = format!("Revoke {name}?");
+    dialog::confirm(
+        ctx,
+        "revoke_node",
+        icons::PROHIBIT,
+        &title,
+        "Revoke node",
+        |ui| {
+            ui.label(
+                "Its certificate stops working at once. To rejoin, the node needs a new token.",
+            );
+        },
+    )
+}
+
+/// The "Runs" choices; blank is a schedule typed by hand.
+const RUNS: [(&str, &str); 5] = [
+    ("@hourly", "Hourly"),
+    ("@daily", "Daily"),
+    ("@weekly", "Weekly"),
+    ("@monthly", "Monthly"),
+    ("", "Custom"),
+];
+
+/// A new host schedule, from Fleet (any node) or from one host's view.
+pub(crate) struct ScheduleForm {
+    node: String,
+    agent: String,
+    dir: String,
+    runs: String,
+    cron: String,
+}
+
+impl ScheduleForm {
+    pub(crate) fn new(node: &str) -> Self {
+        Self {
+            node: node.into(),
+            agent: String::new(),
+            dir: String::new(),
+            runs: "@daily".into(),
+            cron: String::new(),
+        }
+    }
+
+    fn cron(&self) -> &str {
+        if self.runs.is_empty() {
+            self.cron.trim()
+        } else {
+            &self.runs
+        }
+    }
+
+    pub(crate) fn schedule(&self) -> HostSchedule {
+        HostSchedule {
+            node_id: self.node.clone(),
+            profile: self.agent.trim().into(),
+            cron: self.cron().into(),
+            cwd: self.dir.clone(),
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    /// Drops what another node does not have.
+    fn fit(&mut self, host: &kls_store::HostInfo) {
+        if belai::advertises_agents(host) && !belai::offers_agent(host, self.agent.trim()) {
+            self.agent.clear();
+        }
+        if !host.trusted_dirs.contains(&self.dir) {
+            self.dir.clear();
+        }
+    }
+
+    /// The node has no such agent, so saving would be refused.
+    fn unknown_agent(&self, node: &kls_store::Node) -> bool {
+        let a = self.agent.trim();
+        !a.is_empty() && belai::advertises_agents(&node.host) && !belai::offers_agent(&node.host, a)
+    }
+
+    fn say(&self, node: Option<&kls_store::Node>) -> (String, bool) {
+        let no = |s: &str| (s.to_string(), false);
+        let Some(node) = node else {
+            return no("Choose a node");
+        };
+        if self.agent.trim().is_empty() || self.unknown_agent(node) {
+            no("Choose an agent")
+        } else if self.dir.is_empty() {
+            no("Choose a directory")
+        } else if self.cron().is_empty() {
+            no("Enter a schedule")
+        } else if !cron_shape(self.cron()) {
+            no("Change the schedule to continue")
+        } else {
+            let runs = RUNS
+                .iter()
+                .find(|(v, _)| *v == self.runs && !v.is_empty())
+                .map_or(self.cron().to_string(), |(_, l)| l.to_lowercase());
+            (format!("{}, {runs}", self.agent.trim()), true)
+        }
+    }
+
+    /// `nodes` are those it may go to; one fixes the node.
+    pub(crate) fn show(&mut self, ctx: &egui::Context, nodes: &[&kls_store::Node]) -> Act {
+        Dialog::new("host_schedule", icons::CALENDAR, "New host schedule")
+            .width(560.0)
+            .show(ctx, |d| {
+                d.body(|ui| self.fields(ui, nodes));
+                let (say, ready) = self.say(nodes.iter().find(|n| n.id == self.node).copied());
+                d.foot(
+                    Foot::new("Add schedule")
+                        .icon(icons::PLUS)
+                        .say(say)
+                        .ready(ready),
+                )
+            })
+    }
+
+    fn fields(&mut self, ui: &mut egui::Ui, nodes: &[&kls_store::Node]) {
+        field::row(ui, 220.0, 2, |ui, i| {
+            let node = nodes.iter().find(|n| n.id == self.node).copied();
+            if i == 0 {
+                if let [only] = nodes {
+                    self.node = only.id.clone();
+                    Field::new("Node").read_only(ui, &only.name);
+                    return;
+                }
+                let all: Vec<(String, &str)> = nodes
+                    .iter()
+                    .map(|n| (n.id.clone(), n.name.as_str()))
+                    .collect();
+                if Field::new("Node")
+                    .hint("Choose a node")
+                    .select(ui, &mut self.node, &all)
+                    .changed()
+                    && let Some(n) = nodes.iter().find(|n| n.id == self.node)
+                {
+                    self.fit(&n.host);
+                }
+                return;
+            }
+            let mut agents: Vec<&str> = Vec::new();
+            if let Some(n) = node {
+                let routes = n.host.capabilities.agent_routes.iter().map(|r| &r.name);
+                for a in n.host.agents.iter().chain(routes) {
+                    if !agents.contains(&a.as_str()) {
+                        agents.push(a);
+                    }
+                }
+            }
+            let bad = node.filter(|n| self.unknown_agent(n));
+            Field::new("Agent")
+                .hint("Choose an agent")
+                .error(
+                    bad.map(|n| format!("{} has no agent with this name.", n.name))
+                        .unwrap_or_default(),
+                )
+                .suggest(ui, &mut self.agent, &agents);
+        });
+        let node = nodes.iter().find(|n| n.id == self.node);
+        let dirs: Vec<(String, &str)> = node
+            .map(|n| n.host.trusted_dirs.iter())
+            .into_iter()
+            .flatten()
+            .map(|d| (d.clone(), d.as_str()))
+            .collect();
+        Field::new("Directory")
+            .mono()
+            .hint("Choose a directory")
+            .help("Trusted directories on this node")
+            .disabled_if(
+                node.is_some() && dirs.is_empty(),
+                "This node has no trusted directory. Trust one on its Repos tab first.",
+            )
+            .select(ui, &mut self.dir, &dirs);
+        Field::new("Runs").segments(ui, &mut self.runs, &RUNS);
+        if self.runs.is_empty() {
+            let bad = !self.cron.trim().is_empty() && !cron_shape(&self.cron);
+            Field::new("Schedule")
+                .mono()
+                .hint("0 3 * * *")
+                .help("Five cron fields: minute, hour, day, month and weekday.")
+                .error(if bad {
+                    "Use five cron fields made of digits and * / , -"
+                } else {
+                    ""
+                })
+                .text(ui, &mut self.cron);
+        }
+    }
+}
+
 /// The capability tags a node shows.
 fn capability_tags(c: &kls_store::Capabilities) -> Vec<String> {
     let mut out = Vec::new();
@@ -70,7 +310,7 @@ fn capability_tags(c: &kls_store::Capabilities) -> Vec<String> {
 impl Fleet {
     pub fn new() -> Self {
         Self {
-            ttl_minutes: (DEFAULT_TTL_MS / 60_000) as u32,
+            ttl_minutes: (DEFAULT_TTL_MS / 60_000).to_string(),
             ..Default::default()
         }
     }
@@ -87,7 +327,9 @@ impl Fleet {
         }
         let p = palette(ui.ctx());
         kit::page_header(ui, icons::HARD_DRIVES, "Fleet", |ui| {
-            if primary_button(ui, &icons::label(icons::PLUS, "Add node")).clicked() {
+            // The open form has its own gold button.
+            let open = self.add_open && self.minted.is_none();
+            if !open && primary_button(ui, &icons::label(icons::PLUS, "Add node")).clicked() {
                 self.open_add();
             }
         });
@@ -117,7 +359,9 @@ impl Fleet {
                     });
                 });
         } else {
-            self.table(ui, model, snap);
+            egui::ScrollArea::horizontal()
+                .id_salt("fleet_nodes")
+                .show(ui, |ui| self.table(ui, model, snap));
         }
 
         // "Last seen" labels age without any event.
@@ -125,7 +369,7 @@ impl Fleet {
             .request_repaint_after(std::time::Duration::from_secs(5));
 
         self.revoke_dialog(ui.ctx(), model);
-        self.rename_dialog(ui.ctx(), model);
+        self.rename_dialog(ui.ctx(), model, snap);
     }
 
     fn table(&mut self, ui: &mut egui::Ui, _model: &Model, snap: &Snapshot) {
@@ -146,8 +390,14 @@ impl Fleet {
                         .column(Column::auto().at_least(160.0))
                         .column(Column::auto().at_least(70.0))
                         .column(Column::auto().at_least(80.0))
-                        .column(Column::remainder().at_least(140.0).clip(true))
-                        .column(Column::auto().at_least(80.0))
+                        // Only a column that cannot be dragged follows the page width.
+                        .column(
+                            Column::remainder()
+                                .at_least(140.0)
+                                .clip(true)
+                                .resizable(false),
+                        )
+                        .column(Column::auto().at_least(112.0))
                         .header(30.0, |mut h| {
                             for t in [
                                 "Status",
@@ -352,43 +602,37 @@ impl Fleet {
                     )
                     .on_hover_text("Shown once");
                 } else {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 14.0;
-                        kit::field(ui, "Name", |ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.label)
-                                    .hint_text("optional")
-                                    .desired_width(220.0),
+                    field::row(ui, 220.0, 2, |ui, i| {
+                        if i == 0 {
+                            Field::new("Name").optional().text(ui, &mut self.label);
+                        } else {
+                            Field::new("Token expires after").number(
+                                ui,
+                                &mut self.ttl_minutes,
+                                ttl_num(),
                             );
-                        });
-                        kit::field(ui, "Expires", |ui| {
-                            ui.add(
-                                egui::Slider::new(&mut self.ttl_minutes, 5..=1440).suffix(" min"),
-                            );
-                        });
-                        kit::field(ui, " ", |ui| {
-                            if primary_button(ui, &icons::label(icons::KEY, "Create token"))
-                                .clicked()
-                            {
-                                let label = self.label.trim().to_string();
-                                let ttl = self.ttl_minutes as i64 * 60_000;
-                                model.act(move |m| async move {
-                                    let t = m.hub.mint_token(&label, ttl).await?;
-                                    Ok(Some(Notice::Token {
-                                        token: t.token,
-                                        expires_at: t.expires_at,
-                                    }))
-                                });
-                                self.label.clear();
-                            }
-                        });
+                        }
                     });
-                    ui.label(
-                        RichText::new(icons::label(icons::BROADCAST, &snap.listen_addr))
-                            .size(12.0)
-                            .color(p.muted),
-                    )
-                    .on_hover_text("Listening on");
+                    let ttl = ttl_ms(&self.ttl_minutes);
+                    let create = icons::label(icons::KEY, "Create token");
+                    if dialog::go_button(ui, &create, ttl.is_some()).clicked()
+                        && let Some(ttl) = ttl
+                    {
+                        let label = self.label.trim().to_string();
+                        model.act(move |m| async move {
+                            let t = m.hub.mint_token(&label, ttl).await?;
+                            Ok(Some(Notice::Token {
+                                token: t.token,
+                                expires_at: t.expires_at,
+                            }))
+                        });
+                        self.label.clear();
+                    }
+                    field::help_line(
+                        ui,
+                        &format!("Nodes connect to {}", snap.listen_addr),
+                        p.muted,
+                    );
                 }
             },
         );
@@ -402,66 +646,41 @@ impl Fleet {
         let Some((id, name)) = self.confirm_revoke.clone() else {
             return;
         };
-        egui::Window::new(icons::label(icons::PROHIBIT, "Revoke node"))
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                let p = palette(ui.ctx());
-                ui.colored_label(
-                    p.amber,
-                    icons::label(icons::WARNING, &format!("Revoke {name}?")),
-                )
-                .on_hover_text("Certificate stops at once; rejoin needs a new token");
-                ui.horizontal(|ui| {
-                    if kit::danger_button(ui, &icons::label(icons::PROHIBIT, "Revoke")).clicked() {
-                        let id = id.clone();
-                        model.act(move |m| async move {
-                            m.hub.revoke(&id, "revoked from Fleet").await?;
-                            Ok(Some(Notice::Info("Node revoked".into())))
-                        });
-                        self.confirm_revoke = None;
-                    }
-                    if kit::ghost_button(ui, &icons::label(icons::X, "Cancel")).clicked() {
-                        self.confirm_revoke = None;
-                    }
-                });
+        let act = revoke_dialog(ctx, &name);
+        if act == Act::Go {
+            model.act(move |m| async move {
+                m.hub.revoke(&id, "revoked from Fleet").await?;
+                Ok(Some(Notice::Info("Node revoked".into())))
             });
+        }
+        if matches!(act, Act::Go | Act::Close) {
+            self.confirm_revoke = None;
+        }
     }
 
-    fn rename_dialog(&mut self, ctx: &egui::Context, model: &Model) {
-        let Some((id, mut name)) = self.rename.clone() else {
+    fn rename_dialog(&mut self, ctx: &egui::Context, model: &Model, snap: &Snapshot) {
+        let Some((id, mut name)) = self.rename.take() else {
             return;
         };
-        let mut done = false;
-        egui::Window::new(icons::label(icons::PENCIL_SIMPLE, "Rename node"))
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.text_edit_singleline(&mut name);
-                ui.horizontal(|ui| {
-                    if primary_button(ui, &icons::label(icons::FLOPPY_DISK, "Save")).clicked()
-                        && !name.trim().is_empty()
-                    {
-                        let (id, n) = (id.clone(), name.trim().to_string());
-                        model.act(move |m| async move {
-                            m.core().store().rename_node(&id, &n).await?;
-                            m.core()
-                                .emit(
-                                    kls_core::kinds::NODE_UPDATED,
-                                    &id,
-                                    &serde_json::json!({ "name": n }),
-                                )
-                                .await?;
-                            Ok(None)
-                        });
-                        done = true;
-                    }
-                    if kit::ghost_button(ui, &icons::label(icons::X, "Cancel")).clicked() {
-                        done = true;
-                    }
+        let now = snap.nodes.iter().find(|n| n.id == id);
+        match rename_dialog(ctx, now.map_or("", |n| n.name.as_str()), &mut name) {
+            Act::Go => {
+                let n = name.trim().to_string();
+                model.act(move |m| async move {
+                    m.core().store().rename_node(&id, &n).await?;
+                    m.core()
+                        .emit(
+                            kls_core::kinds::NODE_UPDATED,
+                            &id,
+                            &serde_json::json!({ "name": n }),
+                        )
+                        .await?;
+                    Ok(None)
                 });
-            });
-        self.rename = if done { None } else { Some((id, name)) };
+            }
+            Act::Close => {}
+            _ => self.rename = Some((id, name)),
+        }
     }
 }
 
@@ -525,41 +744,44 @@ impl Fleet {
             .inner_margin(egui::Margin::symmetric(14, 10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(kit::caps(
-                        &icons::label(icons::TREE_STRUCTURE, "Cross-host"),
-                        p.muted,
-                    ));
-                    let mut pol = c.policy.clone();
-                    let mut changed = false;
-                    changed |= ui.checkbox(&mut pol.enabled, "Requests").changed();
-                    changed |= ui
-                        .checkbox(&mut pol.share_dirs, "Share directories")
-                        .changed();
-                    changed |= ui.checkbox(&mut pol.prompts, "Prompts").changed();
-                    let auto = pol.rules.iter().any(|r| r.action == Action::Auto);
-                    let mut want_auto = auto;
-                    changed |= ui
-                        .checkbox(&mut want_auto, "Auto-approve people")
-                        .on_hover_text("Agent requests always wait")
-                        .changed();
-                    if want_auto != auto {
-                        pol.rules = if want_auto {
-                            vec![Rule {
-                                action: Action::Auto,
-                                ..Default::default()
-                            }]
-                        } else {
-                            Vec::new()
-                        };
-                    }
-                    if changed {
-                        model.act(move |m| async move {
-                            m.core().set_fleet_policy(&pol).await?;
-                            Ok(None)
-                        });
-                    }
+                ui.label(kit::caps(
+                    &icons::label(icons::TREE_STRUCTURE, "Cross-host"),
+                    p.muted,
+                ));
+                ui.add_space(6.0);
+                let mut pol = c.policy.clone();
+                let mut changed = false;
+                let auto = pol.rules.iter().any(|r| r.action == Action::Auto);
+                let mut want_auto = auto;
+                field::row(ui, 200.0, 4, |ui, i| {
+                    let (label, help, on) = match i {
+                        0 => ("Requests", "", &mut pol.enabled),
+                        1 => ("Share directories", "", &mut pol.share_dirs),
+                        2 => ("Prompts", "", &mut pol.prompts),
+                        _ => (
+                            "Auto-approve people",
+                            "Agent requests always wait",
+                            &mut want_auto,
+                        ),
+                    };
+                    changed |= Field::new(label).help(help).switch(ui, on).changed();
                 });
+                if want_auto != auto {
+                    pol.rules = if want_auto {
+                        vec![Rule {
+                            action: Action::Auto,
+                            ..Default::default()
+                        }]
+                    } else {
+                        Vec::new()
+                    };
+                }
+                if changed {
+                    model.act(move |m| async move {
+                        m.core().set_fleet_policy(&pol).await?;
+                        Ok(None)
+                    });
+                }
                 for a in &c.attention {
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
@@ -840,10 +1062,30 @@ impl Fleet {
     fn schedules_ui(&mut self, ui: &mut egui::Ui, model: &Model, snap: &Snapshot, c: &CrossHost) {
         let p = palette(ui.ctx());
         ui.add_space(8.0);
-        ui.label(kit::caps(
-            &icons::label(icons::CALENDAR, "Schedules"),
-            p.muted,
-        ));
+        let rc: Vec<&kls_store::Node> = snap
+            .nodes
+            .iter()
+            .filter(|n| n.revoked_at.is_none() && n.host.capabilities.remote_control)
+            .collect();
+        ui.horizontal(|ui| {
+            ui.label(kit::caps(
+                &icons::label(icons::CALENDAR, "Schedules"),
+                p.muted,
+            ));
+            if !rc.is_empty()
+                && kit::ghost_button(ui, &icons::label(icons::PLUS, "New schedule")).clicked()
+            {
+                let only = if let [n] = rc[..] { n.id.as_str() } else { "" };
+                self.new_schedule = Some(ScheduleForm::new(only));
+            }
+        });
+        let save = |s: HostSchedule, said: Option<&'static str>| {
+            model.act(move |m| async move {
+                let origin = kls_core::hosts::Origin::fleet("schedules");
+                kls_core::hosts::save_schedule(m.core(), s, origin).await?;
+                Ok(said.map(|t| Notice::Info(t.into())))
+            });
+        };
         let name = |id: &str| {
             snap.nodes
                 .iter()
@@ -854,18 +1096,15 @@ impl Fleet {
         for s in &c.schedules {
             ui.horizontal(|ui| {
                 let mut on = s.enabled;
-                if ui.checkbox(&mut on, "").on_hover_text("Enabled").changed() {
+                if Field::bare("Enabled")
+                    .salt((&s.node_id, &s.id))
+                    .width(36.0)
+                    .switch(ui, &mut on)
+                    .changed()
+                {
                     let mut e = s.clone();
                     e.enabled = on;
-                    model.act(move |m| async move {
-                        kls_core::hosts::save_schedule(
-                            m.core(),
-                            e,
-                            kls_core::hosts::Origin::fleet("schedules"),
-                        )
-                        .await?;
-                        Ok(None)
-                    });
+                    save(e, None);
                 }
                 ui.label(RichText::new(&s.profile).strong());
                 ui.label(kit::mono(
@@ -882,98 +1121,19 @@ impl Fleet {
                 {
                     let mut e = s.clone();
                     e.deleted = true;
-                    model.act(move |m| async move {
-                        kls_core::hosts::save_schedule(
-                            m.core(),
-                            e,
-                            kls_core::hosts::Origin::fleet("schedules"),
-                        )
-                        .await?;
-                        Ok(None)
-                    });
+                    save(e, None);
                 }
             });
         }
-        let rc: Vec<&kls_store::Node> = snap
-            .nodes
-            .iter()
-            .filter(|n| n.revoked_at.is_none() && n.host.capabilities.remote_control)
-            .collect();
-        if rc.is_empty() {
-            return;
-        }
-        let (node, profile, cron, dir) = &mut self.new_schedule;
-        ui.horizontal(|ui| {
-            let chosen = rc.iter().find(|n| &n.id == node).copied();
-            egui::ComboBox::from_id_salt("schedule_node")
-                .selected_text(chosen.map(|n| n.name.as_str()).unwrap_or("Node"))
-                .show_ui(ui, |ui| {
-                    for n in &rc {
-                        ui.selectable_value(node, n.id.clone(), &n.name);
-                    }
-                });
-            egui::ComboBox::from_id_salt("schedule_profile")
-                .selected_text(if profile.is_empty() {
-                    "Profile"
-                } else {
-                    profile.as_str()
-                })
-                .show_ui(ui, |ui| {
-                    for a in chosen.map(|n| n.host.agents.clone()).unwrap_or_default() {
-                        ui.selectable_value(profile, a.clone(), a);
-                    }
-                });
-            egui::ComboBox::from_id_salt("schedule_dir")
-                .selected_text(if dir.is_empty() {
-                    "Directory"
-                } else {
-                    dir.as_str()
-                })
-                .show_ui(ui, |ui| {
-                    for d in chosen
-                        .map(|n| n.host.trusted_dirs.clone())
-                        .unwrap_or_default()
-                    {
-                        ui.selectable_value(dir, d.clone(), d);
-                    }
-                });
-            ui.add(
-                egui::TextEdit::singleline(cron)
-                    .hint_text("@daily")
-                    .desired_width(110.0),
-            );
-            let ready = chosen.is_some() && !profile.is_empty() && !dir.is_empty();
-            if ui
-                .add_enabled_ui(ready, |ui| {
-                    primary_button(ui, &icons::label(icons::PLUS, "Add"))
-                })
-                .inner
-                .clicked()
-            {
-                let s = kls_store::belai::HostSchedule {
-                    node_id: node.clone(),
-                    profile: profile.clone(),
-                    cron: if cron.trim().is_empty() {
-                        "@daily".into()
-                    } else {
-                        cron.trim().into()
-                    },
-                    cwd: dir.clone(),
-                    enabled: true,
-                    ..Default::default()
-                };
-                model.act(move |m| async move {
-                    kls_core::hosts::save_schedule(
-                        m.core(),
-                        s,
-                        kls_core::hosts::Origin::fleet("schedules"),
-                    )
-                    .await?;
-                    Ok(Some(Notice::Info("Schedule saved".into())))
-                });
-                cron.clear();
+        if let Some(f) = &mut self.new_schedule {
+            let act = f.show(ui.ctx(), &rc);
+            if act == Act::Go {
+                save(f.schedule(), Some("Schedule saved"));
             }
-        });
+            if matches!(act, Act::Go | Act::Close) {
+                self.new_schedule = None;
+            }
+        }
     }
 }
 
@@ -993,44 +1153,48 @@ impl Fleet {
             return;
         }
         ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.label(kit::caps(&icons::label(icons::BOOKS, "Library"), p.muted));
-            let mut on = c.auto_sync;
-            if ui
-                .checkbox(&mut on, icons::label(icons::ARROWS_CLOCKWISE, "Auto sync"))
-                .on_hover_text("Never hooks or MCP")
-                .changed()
-            {
-                model.act(move |m| async move {
-                    m.core()
-                        .set_library_auto_sync(on, "owner", "fleet/library")
-                        .await?;
-                    Ok(None)
-                });
-            }
-        });
+        ui.label(kit::caps(&icons::label(icons::BOOKS, "Library"), p.muted));
+        ui.add_space(6.0);
+        let mut on = c.auto_sync;
+        if Field::new("Auto sync")
+            .help("Backs up and installs items by itself, never hooks or MCP servers.")
+            .width(420.0)
+            .switch(ui, &mut on)
+            .changed()
+        {
+            model.act(move |m| async move {
+                m.core()
+                    .set_library_auto_sync(on, "owner", "fleet/library")
+                    .await?;
+                Ok(None)
+            });
+        }
+        ui.add_space(6.0);
         let (node, item) = &mut self.lib_install;
+        let nodes: Vec<(String, String)> =
+            rc.iter().map(|n| (n.id.clone(), n.name.clone())).collect();
         let chosen_id = node.clone();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().interact_size.y = field::HEIGHT;
+            let items: Vec<(String, String)> = c
+                .library
+                .iter()
+                .map(|i| (i.id.clone(), format!("{} {}", i.kind, i.name)))
+                .collect();
+            let moved = Field::bare("Choose a node")
+                .width(200.0)
+                .select(ui, node, &nodes)
+                .changed()
+                | Field::bare("Choose an item")
+                    .width(260.0)
+                    .select(ui, item, &items)
+                    .changed();
+            if moved {
+                // The first click was for another item or node.
+                self.lib_confirm = false;
+            }
             let chosen = rc.iter().find(|n| &n.id == node).copied();
-            egui::ComboBox::from_id_salt("lib_node")
-                .selected_text(chosen.map(|n| n.name.as_str()).unwrap_or("Node"))
-                .show_ui(ui, |ui| {
-                    for n in &rc {
-                        ui.selectable_value(node, n.id.clone(), &n.name);
-                    }
-                });
             let it = c.library.iter().find(|i| &i.id == item);
-            egui::ComboBox::from_id_salt("lib_item")
-                .selected_text(
-                    it.map(|i| format!("{} {}", i.kind, i.name))
-                        .unwrap_or("Item".into()),
-                )
-                .show_ui(ui, |ui| {
-                    for i in &c.library {
-                        ui.selectable_value(item, i.id.clone(), format!("{} {}", i.kind, i.name));
-                    }
-                });
             if let Some(n) = chosen {
                 let held = n.host.capabilities.inventory.len();
                 kit::chip(ui, &icons::label(icons::BOOKS, &held.to_string()), p.muted)
@@ -1063,11 +1227,7 @@ impl Fleet {
             } else {
                 icons::label(icons::DOWNLOAD_SIMPLE, "Install")
             };
-            if ui
-                .add_enabled_ui(ready, |ui| primary_button(ui, &label))
-                .inner
-                .clicked()
-            {
+            if dialog::plain_button(ui, &label, ready).clicked() {
                 if risky && !self.lib_confirm {
                     self.lib_confirm = true;
                     return;
@@ -1076,8 +1236,12 @@ impl Fleet {
                 let it = it.cloned().unwrap();
                 if it.kind == "hook" {
                     // A hook's bundle files get their own window.
-                    self.lib_files =
-                        Some(crate::screens::library::FilesConfirm::open(model, node, it));
+                    self.lib_files = Some(crate::screens::library::FilesConfirm::open(
+                        model,
+                        node,
+                        nodes.clone(),
+                        it,
+                    ));
                 } else {
                     // The second click above is the MCP confirmation.
                     crate::screens::library::send_install(
@@ -1148,6 +1312,106 @@ mod tests {
         assert_eq!(plan_row(&l(0.42), 0.9), ("anthropic 5h 42%".to_string(), 0));
         assert_eq!(plan_row(&l(0.75), 0.9).1, 1);
         assert_eq!(plan_row(&l(0.95), 0.9).1, 2, "routing skips the node");
+    }
+
+    fn node(id: &str, agents: &[&str], routes: &[&str], dirs: &[&str]) -> kls_store::Node {
+        let strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
+        let mut host = kls_store::HostInfo {
+            agents: strings(agents),
+            trusted_dirs: strings(dirs),
+            ..Default::default()
+        };
+        host.capabilities.agent_routes = routes
+            .iter()
+            .map(|r| kls_store::AgentRoute {
+                name: r.to_string(),
+                ..Default::default()
+            })
+            .collect();
+        kls_store::Node {
+            id: id.into(),
+            kind: "node".into(),
+            name: id.into(),
+            host,
+            cert_serial: String::new(),
+            created_at: 0,
+            last_seen_at: None,
+            revoked_at: None,
+            revoked_reason: None,
+            node_seq: 0,
+            server_acked: 0,
+        }
+    }
+
+    #[test]
+    fn a_new_schedule_saves_what_the_inline_form_did() {
+        let n = node("n1", &["belai:scout"], &["belai:fixer"], &["/w"]);
+        let mut f = ScheduleForm::new("n1");
+        assert_eq!(f.say(None), ("Choose a node".into(), false));
+        assert_eq!(f.say(Some(&n)), ("Choose an agent".into(), false));
+        f.agent = "belai:scout".into();
+        assert_eq!(f.say(Some(&n)), ("Choose a directory".into(), false));
+        f.dir = "/w".into();
+        assert_eq!(f.say(Some(&n)), ("belai:scout, daily".into(), true));
+        let s = f.schedule();
+        assert_eq!(
+            (s.node_id.as_str(), s.profile.as_str(), s.cwd.as_str()),
+            ("n1", "belai:scout", "/w")
+        );
+        assert_eq!(
+            (s.cron.as_str(), s.enabled, s.deleted),
+            ("@daily", true, false)
+        );
+        assert!(s.id.is_empty() && s.crew.is_empty() && s.tz.is_empty());
+        // A worker profile is offered through its route only.
+        f.agent = "belai:fixer".into();
+        assert!(f.say(Some(&n)).1);
+        f.agent = "nobody".into();
+        assert!(!f.say(Some(&n)).1);
+    }
+
+    #[test]
+    fn a_typed_schedule_is_checked_like_the_host_does() {
+        let n = node("n1", &[], &[], &["/w"]);
+        let mut f = ScheduleForm::new("n1");
+        // A node that lists no agents takes any name.
+        (f.agent, f.dir, f.runs) = ("mine".into(), "/w".into(), String::new());
+        assert_eq!(f.say(Some(&n)), ("Enter a schedule".into(), false));
+        f.cron = "0 3 * *".into();
+        assert!(!f.say(Some(&n)).1);
+        f.cron = " 0 3 * * 1-5 ".into();
+        assert_eq!(f.say(Some(&n)), ("mine, 0 3 * * 1-5".into(), true));
+        assert_eq!(f.schedule().cron, "0 3 * * 1-5");
+        for (v, _) in RUNS.iter().filter(|(v, _)| !v.is_empty()) {
+            assert!(cron_shape(v), "{v}");
+        }
+    }
+
+    #[test]
+    fn another_node_drops_what_it_does_not_have() {
+        let mut f = ScheduleForm::new("n1");
+        (f.agent, f.dir) = ("a".into(), "/w".into());
+        f.fit(&node("n2", &["a"], &[], &["/x"]).host);
+        assert_eq!((f.agent.as_str(), f.dir.as_str()), ("a", ""));
+        f.fit(&node("n3", &["b"], &[], &[]).host);
+        assert_eq!(f.agent, "");
+    }
+
+    #[test]
+    fn a_token_keeps_the_sliders_range_and_default() {
+        assert_eq!(ttl_ms(&Fleet::new().ttl_minutes), Some(DEFAULT_TTL_MS));
+        assert_eq!(ttl_ms("5"), Some(300_000));
+        assert_eq!(ttl_ms("1440"), Some(86_400_000));
+        for bad in ["", "4", "1441", "x"] {
+            assert_eq!(ttl_ms(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_rename_needs_another_name() {
+        assert!(!rename_say("box", " ").1);
+        assert!(!rename_say("box", "box ").1);
+        assert_eq!(rename_say("box", " gpu "), ("box becomes gpu".into(), true));
     }
 
     #[test]

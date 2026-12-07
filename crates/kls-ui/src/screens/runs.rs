@@ -2,6 +2,7 @@
 //! steps, decisions, approvals; pause, resume, cancel, retry). Owner: M3.
 
 use crate::fmt;
+use crate::kit::field::Field;
 use crate::loader::Loader;
 use crate::model::{Model, Notice};
 use crate::screens::workflows::{self, status_color};
@@ -112,6 +113,25 @@ fn status_filters() -> Vec<(&'static str, Vec<String>)> {
         ("Failed", one("failed")),
         ("Cancelled", one("cancelled")),
     ]
+}
+
+/// How many filters narrow the list, and what the search looks at.
+fn filters_line(f: &RunFilter) -> String {
+    let on = [
+        !f.statuses.is_empty(),
+        f.workflow_id.is_some(),
+        f.trigger_kind.is_some(),
+        f.q.is_some(),
+    ]
+    .into_iter()
+    .filter(|x| *x)
+    .count();
+    let n = match on {
+        0 => "No filters on".to_string(),
+        1 => "1 filter on".to_string(),
+        n => format!("{n} filters on"),
+    };
+    format!("{n}. Search looks at the run id, repository, card and reason.")
 }
 
 /// The reason shown on a list row: a held run's window (`held: ` dropped,
@@ -325,69 +345,44 @@ impl Screen {
                     changed = true;
                 }
             }
-            ui.add_space(10.0);
-            let wf = f.workflow_id.clone();
-            let wf_name = wf
-                .as_ref()
-                .and_then(|w| data.names.get(w))
-                .cloned()
-                .unwrap_or_else(|| "Any workflow".into());
-            egui::ComboBox::from_id_salt("runs-wf")
-                .selected_text(icons::label(icons::TREE_STRUCTURE, &wf_name))
-                .show_ui(ui, |ui| {
-                    if ui.selectable_label(wf.is_none(), "Any workflow").clicked() {
-                        f.workflow_id = None;
-                        changed = true;
-                    }
-                    let mut names: Vec<(&String, &String)> = data.names.iter().collect();
-                    names.sort_by(|a, b| a.1.cmp(b.1));
-                    for (id, name) in names {
-                        if ui
-                            .selectable_label(wf.as_deref() == Some(id), name)
-                            .clicked()
-                        {
-                            f.workflow_id = Some(id.clone());
-                            changed = true;
-                        }
-                    }
-                });
-            let trig = f.trigger_kind.clone().unwrap_or_default();
-            egui::ComboBox::from_id_salt("runs-trigger")
-                .selected_text(icons::label(
-                    icons::LIGHTNING,
-                    if trig.is_empty() {
-                        "Any trigger"
-                    } else {
-                        trig.as_str()
-                    },
-                ))
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(trig.is_empty(), "Any trigger")
-                        .clicked()
-                    {
-                        f.trigger_kind = None;
-                        changed = true;
-                    }
-                    for t in TRIGGERS {
-                        if ui.selectable_label(trig == t, t).clicked() {
-                            f.trigger_kind = Some(t.to_string());
-                            changed = true;
-                        }
-                    }
-                });
-            let r = ui
-                .add(
-                    egui::TextEdit::singleline(&mut self.q)
-                        .hint_text(icons::label(icons::MAGNIFYING_GLASS, "Search"))
-                        .desired_width(200.0),
-                )
-                .on_hover_text("Run id, repo, card, reason");
+        });
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+            // The search box takes what the two filters leave.
+            let w = (ui.available_width() - 460.0).clamp(220.0, 560.0);
+            let r = Field::search("Search runs").width(w).text(ui, &mut self.q);
             if r.changed() {
                 f.q = Some(self.q.trim().to_string()).filter(|s| !s.is_empty());
                 changed = true;
             }
+            let mut names: Vec<(&String, &String)> = data.names.iter().collect();
+            names.sort_by(|a, b| a.1.cmp(b.1));
+            let mut flows = vec![(None, "All".to_string())];
+            flows.extend(
+                names
+                    .into_iter()
+                    .map(|(id, n)| (Some(id.clone()), n.clone())),
+            );
+            let gone = f.workflow_id.clone().unwrap_or_default();
+            changed |= Field::new("Workflow")
+                .fallback(gone)
+                .filter(ui, &mut f.workflow_id, &None, &flows)
+                .changed();
+            let mut by = vec![(None, "Anything")];
+            by.extend(TRIGGERS.map(|t| (Some(t.to_string()), t)));
+            let other = f.trigger_kind.clone().unwrap_or_default();
+            changed |= Field::new("Started by")
+                .fallback(other)
+                .filter(ui, &mut f.trigger_kind, &None, &by)
+                .changed();
         });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(filters_line(&f))
+                .size(12.5)
+                .color(palette(ui.ctx()).muted),
+        );
         drop(f);
         if changed {
             self.list.reload();
@@ -465,7 +460,7 @@ impl Screen {
                     });
                     row.col(|ui| {
                         let card = if r.card_id.is_empty() {
-                            "—"
+                            "-"
                         } else {
                             r.card_id.as_str()
                         };
@@ -485,11 +480,11 @@ impl Screen {
                         ui.label(RichText::new(r.tokens.to_string()).monospace());
                     });
                     row.col(|ui| {
-                        let repo = if r.repo.is_empty() { "—" } else { &r.repo };
+                        let repo = if r.repo.is_empty() { "-" } else { &r.repo };
                         ui.label(RichText::new(repo).color(p.muted));
                     });
                     row.col(|ui| {
-                        let m = data.models.get(&r.id).map(String::as_str).unwrap_or("—");
+                        let m = data.models.get(&r.id).map(String::as_str).unwrap_or("-");
                         ui.label(RichText::new(m).monospace().size(12.0).color(p.muted))
                             .on_hover_text(m);
                     });
@@ -736,12 +731,7 @@ impl Screen {
                         &icons::label(icons::SEAL_CHECK, "Approval"),
                         p.gold_text,
                     ));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.note)
-                            .hint_text(icons::label(icons::NOTE, "Note"))
-                            .desired_width(f32::INFINITY),
-                    )
-                    .on_hover_text("Optional decision note");
+                    Field::new("Note").optional().text(ui, &mut self.note);
                     for a in pending {
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
@@ -1212,6 +1202,17 @@ mod tests {
         assert!(f.iter().any(|(l, v)| *l == "All" && v.is_empty()));
         assert!(ACTIVE.contains(&"held"));
         assert_eq!(status_icon("held"), icons::HOURGLASS);
+    }
+
+    #[test]
+    fn the_filter_line_counts_what_narrows_the_list() {
+        let mut f = RunFilter::default();
+        assert!(filters_line(&f).starts_with("No filters on."));
+        f.q = Some("api".into());
+        assert!(filters_line(&f).starts_with("1 filter on."));
+        f.workflow_id = Some("w".into());
+        f.statuses = vec!["held".into()];
+        assert!(filters_line(&f).starts_with("3 filters on."));
     }
 
     #[test]
