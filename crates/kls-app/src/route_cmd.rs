@@ -147,7 +147,7 @@ fn item_json(i: &RouteItem) -> Value {
     })
 }
 
-fn ago(ms: i64) -> String {
+pub(crate) fn ago(ms: i64) -> String {
     let s = ((kls_store::now_ms() - ms) / 1000).max(0);
     match s {
         0..=59 => format!("{s}s"),

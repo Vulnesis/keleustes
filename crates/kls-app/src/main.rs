@@ -126,8 +126,8 @@ enum Cmd {
         #[command(subcommand)]
         cmd: checkpoint_cmd::CheckpointCmd,
     },
-    /// Webhooks: `webhooks show <repo>` prints what to enter on the forge so
-    /// it tells Keleustes about changes at once.
+    /// Webhooks, so a forge tells Keleustes about changes at once: plan and
+    /// apply them, see their status, or show what to enter by hand.
     Webhooks {
         #[command(subcommand)]
         cmd: webhooks_cmd::WebhooksCmd,

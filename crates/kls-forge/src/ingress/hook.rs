@@ -1,7 +1,7 @@
 //! The webhook a repository should have on its forge.
 
 use super::{Config, hook_path, secret};
-use crate::forge::{Dialect, guard};
+use crate::forge::{Connection, Dialect, guard};
 use crate::service::Service;
 use anyhow::{Result, bail};
 use kls_core::Core;
@@ -63,9 +63,9 @@ pub struct Hook {
     /// Whether Keleustes takes deliveries now.
     pub on: bool,
     #[serde(skip)]
-    path: String,
+    pub(super) path: String,
     #[serde(skip)]
-    connection: String,
+    pub(super) conn: Connection,
     #[serde(skip)]
     generation: i64,
 }
@@ -115,20 +115,28 @@ impl Hook {
             on: cfg.on,
             repo: key,
             path,
-            connection: conn.id,
+            conn,
             generation: cfg.generation,
         })
     }
 
+    pub(super) async fn secret(&self, core: &Core) -> Result<Zeroizing<String>> {
+        Ok(secret::derive(
+            &secret::master(core).await?,
+            &self.path,
+            self.generation,
+        ))
+    }
+
     /// The secret, for a person to enter on the forge. Audited.
     pub async fn reveal(&self, core: &Core, caller: &str) -> Result<Zeroizing<String>> {
-        let s = secret::derive(&secret::master(core).await?, &self.path, self.generation);
+        let s = self.secret(core).await?;
         guard::audit(
             core,
             caller,
             "webhook.reveal_secret",
             &self.repo,
-            &self.connection,
+            &self.conn.id,
             "ok",
             json!({ "generation": self.generation }),
         )

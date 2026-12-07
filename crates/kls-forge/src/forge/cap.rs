@@ -42,7 +42,7 @@ pub const TABLE: &[Row] = &[
     Row {
         id: "webhooks",
         levels: [N, N, E, E, E],
-        note: "not used on desktop: polling on every kind",
+        note: "optional, beside polling (docs/webhooks.md)",
     },
     Row {
         id: "repos",

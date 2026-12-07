@@ -493,3 +493,324 @@ async fn the_hook_to_add_by_hand_matches_what_is_accepted() {
     let gl = Hook::of(&svc, "gitlab.acme.dev/team/api").await;
     assert!(why(gl.unwrap_err()).contains("https"));
 }
+
+mod reconciling {
+    use super::*;
+    use crate::fake::FakeGateway;
+    use crate::ingress::reconcile::{Action, apply, last_taken, plan, remove};
+    use crate::{CliKind, Route};
+
+    const HOOKS: &str = "/repos/acme/api/hooks";
+    const LIST: &str = "/repos/acme/api/hooks?per_page=100";
+    const URL: &str = "http://203.0.113.7:7480/hooks/github/github.com/acme/api";
+
+    async fn set(core: &Core, k: &str, v: &str) {
+        core.store().set_setting(k, v).await.unwrap();
+    }
+
+    async fn ready() -> (Core, tempfile::TempDir) {
+        let (core, dir) = core().await;
+        kls_core::vault::install_vault(
+            &core,
+            kls_vault::KeyBackend::File(dir.path().join("vault.key")),
+        )
+        .await
+        .unwrap();
+        managed(&core, "acme/api").await;
+        set(&core, settings::INGRESS_PUBLIC, "http://203.0.113.7:7480").await;
+        set(&core, settings::INGRESS, "on").await;
+        (core, dir)
+    }
+
+    /// The hook GitHub reports: no secret, events in its own order.
+    fn github(id: i64, url: &str) -> Value {
+        let mut events = hook::events(crate::forge::Dialect::GitHub).to_vec();
+        events.reverse();
+        json!({ "id": id, "name": "web", "active": true, "events": events,
+                "config": { "url": url, "content_type": "json", "insecure_ssl": "0",
+                            "secret": "********" },
+                "last_response": { "code": 202, "status": "active", "message": "OK" } })
+    }
+
+    fn writes(gh: &FakeGh) -> Vec<(String, String)> {
+        gh.calls()
+            .into_iter()
+            .filter(|c| !matches!(c.method.as_str(), "" | "GET"))
+            .map(|c| (c.method, c.path))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_hook_is_added_once_and_then_edited() {
+        let (core, _dir) = ready().await;
+        let gh = FakeGh::new();
+        let svc = service(&core, &gh);
+        let foreign = github(1, "https://ci.example/hooks");
+        gh.on("GET", LIST, 200, json!([foreign]));
+        gh.on("POST", HOOKS, 201, github(9, URL));
+
+        assert_eq!(plan(&svc, "acme/api", "cli").await.action, Action::Add);
+        assert!(writes(&gh).is_empty());
+        assert_eq!(
+            apply(&svc, "acme/api", false, "cli").await.action,
+            Action::Add
+        );
+        assert_eq!(writes(&gh), [("POST".into(), HOOKS.into())]);
+        let call = gh.calls().into_iter().find(|c| c.method == "POST").unwrap();
+        let sent: Value = serde_json::from_str(call.stdin.as_deref().unwrap()).unwrap();
+        let k = secret::master(&core).await.unwrap();
+        let s = secret::derive(&k, "/hooks/github/github.com/acme/api", 1);
+        assert_eq!(sent["config"]["secret"], s.as_str());
+        assert_eq!(sent["config"]["url"], URL);
+        // The secret is on stdin only: not in argv, the ledger or the settings.
+        assert!(call.args.iter().all(|a| !a.contains(s.as_str())));
+        let ledger = core.audit_entries(&LedgerQuery::default()).await.unwrap();
+        assert!(ledger.iter().any(|e| e.msg.contains(HOOKS)));
+        assert!(!format!("{ledger:?}").contains(s.as_str()));
+        let kept = core.store().setting(reconcile::APPLIED).await.unwrap();
+        assert!(!kept.unwrap().contains(s.as_str()));
+
+        // Applied again, nothing is sent.
+        gh.on("GET", LIST, 200, json!([foreign, github(9, URL)]));
+        gh.clear_calls();
+        let again = apply(&svc, "acme/api", false, "cli").await;
+        assert_eq!(again.action, Action::Nothing { id: 9 });
+        assert_eq!(again.forge_says, "202 OK");
+        assert!(writes(&gh).is_empty());
+
+        // A new address and a new secret edit the same hook.
+        let one = format!("{HOOKS}/9");
+        for (k, v, why) in [
+            (
+                settings::INGRESS_PUBLIC,
+                "http://198.51.100.1:7480",
+                "delivers to http://203.0.113.7:7480",
+            ),
+            (settings::INGRESS_GENERATION, "2", "older secret"),
+        ] {
+            set(&core, k, v).await;
+            let now = "http://198.51.100.1:7480/hooks/github/github.com/acme/api";
+            gh.on("PATCH", &one, 200, github(9, now));
+            gh.clear_calls();
+            let Action::Update { id: 9, why: got } =
+                apply(&svc, "acme/api", false, "cli").await.action
+            else {
+                panic!("{k}");
+            };
+            assert!(got[0].contains(why), "{got:?}");
+            let ping = ("POST".to_string(), format!("{one}/pings"));
+            assert_eq!(writes(&gh), [("PATCH".into(), one.clone()), ping]);
+            gh.on("GET", LIST, 200, json!([foreign, github(9, now)]));
+        }
+
+        // So does an edit someone made on the forge.
+        let now = "http://198.51.100.1:7480/hooks/github/github.com/acme/api";
+        let mut off = github(9, now);
+        off["active"] = json!(false);
+        gh.on("GET", LIST, 200, json!([foreign, off]));
+        let Action::Update { why, .. } = plan(&svc, "acme/api", "cli").await.action else {
+            panic!()
+        };
+        assert_eq!(why, ["is switched off"]);
+
+        gh.on("DELETE", &one, 204, Value::Null);
+        gh.clear_calls();
+        assert!(remove(&svc, "acme/api", "cli").await.unwrap());
+        assert_eq!(writes(&gh), [("DELETE".into(), one)]);
+        gh.on("GET", LIST, 200, json!([foreign]));
+        assert!(!remove(&svc, "acme/api", "cli").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_hook_we_did_not_write_is_taken_over_only_when_asked() {
+        let (core, _dir) = ready().await;
+        let gh = FakeGh::new();
+        let svc = service(&core, &gh);
+        // Entered by hand from `webhooks show`: ours, its secret unknown.
+        gh.on("GET", LIST, 200, json!([github(4, URL)]));
+        let Action::Update { id: 4, why } = plan(&svc, "acme/api", "cli").await.action else {
+            panic!()
+        };
+        assert_eq!(why, ["may have another secret"]);
+
+        let theirs = "http://192.0.2.9:7480/hooks/github/github.com/acme/api";
+        gh.on("GET", LIST, 200, json!([github(5, theirs)]));
+        gh.on("PATCH", &format!("{HOOKS}/5"), 200, github(5, URL));
+        let s = apply(&svc, "acme/api", false, "cli").await;
+        assert!(matches!(s.action, Action::Elsewhere { id: 5, .. }));
+        assert!(!remove(&svc, "acme/api", "cli").await.unwrap());
+        assert!(writes(&gh).is_empty());
+        let s = apply(&svc, "acme/api", true, "cli").await;
+        assert!(matches!(s.action, Action::Update { id: 5, .. }));
+        assert_eq!(gh.count("PATCH", &format!("{HOOKS}/5")), 1);
+    }
+
+    #[tokio::test]
+    async fn what_stops_a_change_is_said() {
+        let (core, _dir) = ready().await;
+        let gh = FakeGh::new();
+        let svc = service(&core, &gh);
+        let why = async |caller: &str| match apply(&svc, "acme/api", false, caller).await.action {
+            Action::Blocked { why } => why,
+            a => panic!("{a:?}"),
+        };
+        // GitHub answers 404 to someone who is not an administrator.
+        assert!(why("cli").await.contains("administrator"));
+        gh.on("GET", LIST, 200, json!([]));
+        gh.on("POST", HOOKS, 403, json!({ "message": "Forbidden" }));
+        assert!(why("cli").await.contains("webhooks show acme/api"));
+
+        // A stopped factory lets a person through, not automation.
+        core.set_factory_stopped(true, "test").await.unwrap();
+        gh.clear_calls();
+        why("engine").await;
+        assert!(writes(&gh).is_empty());
+
+        set(&core, settings::INGRESS, "off").await;
+        assert!(why("cli").await.contains("deliveries are off"));
+        assert!(writes(&gh).is_empty());
+        assert_eq!(last_taken(&core, "acme/api").await.unwrap(), None);
+        core.emit(kinds::WEBHOOK, "acme/api", &json!({}))
+            .await
+            .unwrap();
+        assert!(last_taken(&core, "Acme/api").await.unwrap().is_some());
+    }
+
+    async fn on_forge(svc: &Service, kind: ForgeKind, key: &str) {
+        let (host, name) = key.split_once('/').unwrap();
+        let conn = svc.add_connection(kind, host, "", "cli").await.unwrap();
+        managed(svc.core(), key).await;
+        let of = kls_store::github::RepoForge {
+            connection: conn.id,
+            forge_full_name: name.into(),
+            ..Default::default()
+        };
+        svc.core()
+            .store()
+            .gh_set_repo_forge(key, &of)
+            .await
+            .unwrap();
+    }
+
+    /// Gitea and Forgejo ignore the secret in an edit.
+    #[tokio::test]
+    async fn gitea_hooks_are_replaced_not_edited() {
+        let (core, _dir) = ready().await;
+        let tea = FakeGh::with_cli(Route::Local, CliKind::Tea);
+        tea.set_tea_hosts(&["codeberg.org"]);
+        let svc = service(&core, &tea);
+        let key = "codeberg.org/ana/app";
+        on_forge(&svc, ForgeKind::Forgejo, key).await;
+        let hooks = "/repos/ana/app/hooks";
+        let list = format!("{hooks}?limit=50");
+        let of = |id: i64| {
+            json!({ "id": id, "type": "gitea", "active": true, "events": ["push"],
+                    "config": { "content_type": "json",
+                        "url": "http://203.0.113.7:7480/hooks/forgejo/codeberg.org/ana/app" } })
+        };
+        tea.on("GET", &list, 200, json!([]));
+        tea.on("POST", hooks, 201, of(3));
+        assert_eq!(apply(&svc, key, false, "cli").await.action, Action::Add);
+        // The forge kept fewer events than asked: that is its answer, not drift.
+        tea.on("GET", &list, 200, json!([of(3)]));
+        let s = plan(&svc, key, "cli").await;
+        assert_eq!(s.action, Action::Nothing { id: 3 });
+
+        set(&core, settings::INGRESS_GENERATION, "2").await;
+        let old = format!("{hooks}/3");
+        tea.clear_calls();
+        let s = apply(&svc, key, false, "cli").await;
+        assert!(matches!(s.action, Action::Blocked { .. }));
+        assert_eq!(writes(&tea), [("DELETE".to_string(), old.clone())]);
+        tea.on("DELETE", &old, 204, Value::Null);
+        tea.on("POST", hooks, 201, of(4));
+        tea.clear_calls();
+        apply(&svc, key, false, "cli").await;
+        assert_eq!(
+            writes(&tea),
+            [("DELETE".into(), old), ("POST".into(), hooks.to_string())]
+        );
+        tea.on("GET", &list, 200, json!([of(4)]));
+        let s = plan(&svc, key, "cli").await;
+        assert_eq!(s.action, Action::Nothing { id: 4 });
+
+        set(&core, settings::INGRESS_PUBLIC, "https://203.0.113.7:7480").await;
+        set(&core, settings::INGRESS_TLS, "insecure_ssl").await;
+        let Action::Blocked { why } = plan(&svc, key, "cli").await.action else {
+            panic!()
+        };
+        assert!(why.contains("always check certificates"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn gitlab_hooks_carry_a_token_and_event_switches() {
+        let (core, _dir) = ready().await;
+        let glab = FakeGh::with_cli(Route::Local, CliKind::Glab);
+        let svc = service(&core, &glab);
+        let key = "gitlab.acme.dev/team/api";
+        on_forge(&svc, ForgeKind::Gitlab, key).await;
+        set(&core, settings::INGRESS_PUBLIC, "https://hooks.acme.dev").await;
+        let hooks = "projects/team%2Fapi/hooks";
+        let of = |alert: &str| {
+            let mut v = json!({ "id": 6, "enable_ssl_verification": true, "alert_status": alert,
+                "tag_push_events": false,
+                "url": "https://hooks.acme.dev/hooks/gitlab/gitlab.acme.dev/team/api" });
+            for e in hook::events(crate::forge::Dialect::GitLab) {
+                v[*e] = json!(true);
+            }
+            v
+        };
+        let list = format!("{hooks}?per_page=100");
+        glab.on("GET", &list, 200, json!([]));
+        glab.on("POST", hooks, 201, of("executable"));
+        assert_eq!(apply(&svc, key, false, "cli").await.action, Action::Add);
+        let call = glab.calls().into_iter().find(|c| c.method == "POST");
+        let sent: Value = serde_json::from_str(&call.unwrap().stdin.unwrap()).unwrap();
+        assert_eq!(sent["token"].as_str().unwrap().len(), 64);
+        assert_eq!(sent["merge_requests_events"], true);
+
+        glab.on("GET", &list, 200, json!([of("executable")]));
+        let s = plan(&svc, key, "cli").await;
+        assert_eq!(s.action, Action::Nothing { id: 6 });
+        glab.on("GET", &list, 200, json!([of("disabled")]));
+        glab.on("PUT", &format!("{hooks}/6"), 200, of("executable"));
+        let s = apply(&svc, key, false, "cli").await;
+        assert_eq!(s.forge_says, "disabled");
+        assert_eq!(glab.count("PUT", &format!("{hooks}/6")), 1);
+    }
+
+    /// A node keeps a record of its jobs, so a secret is never sent through one.
+    #[tokio::test]
+    async fn a_secret_never_goes_through_a_node() {
+        let (core, _dir) = ready().await;
+        let host = kls_store::HostInfo {
+            hostname: "h".into(),
+            capabilities: kls_store::Capabilities {
+                gh_authenticated: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        core.store()
+            .insert_node("n1", "builder", &host, "s1", "t")
+            .await
+            .unwrap();
+        let remote = FakeGh::new();
+        remote.on("GET", LIST, 200, json!([]));
+        remote.on("POST", HOOKS, 201, github(9, URL));
+        core.set_gateway(FakeGateway::new(&["n1"], remote.clone()));
+        let svc = Service::new(
+            core.clone(),
+            LocalGh::new(Arc::new(FakeExec {
+                auth: Some(false),
+                gh: FakeGh::new(),
+            })),
+        );
+        assert_eq!(plan(&svc, "acme/api", "cli").await.action, Action::Add);
+        let Action::Blocked { why } = apply(&svc, "acme/api", false, "cli").await.action else {
+            panic!()
+        };
+        assert!(why.contains("only sent from this machine"), "{why}");
+        assert!(writes(&remote).is_empty());
+    }
+}
