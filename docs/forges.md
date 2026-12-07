@@ -642,7 +642,7 @@ URL-encoded; `{r}` is `owner/name`.
 | Conflict commit | git data API, two parents | git push (§3.6) | git push (§3.6) |
 | Permission / association | payload `author_association` | `projects/{p}/members/all/{uid}` access level | `/collaborators/{login}/permission`; 403 → teams (as `permissionFromTeams`) |
 | Rate budget | headers + `rate_limit` | `RateLimit-*` headers | counted window |
-| Polling (no webhooks) | ETag 304s make idle polls free | `updated_after` cursor per repo | `since` cursor per repo (issues); pulls by `recentupdate` until older than cursor |
+| Polling | ETag 304s make idle polls free | `updated_after` cursor per repo | `since` cursor per repo (issues); pulls by `recentupdate` until older than cursor |
 
 Polling: the poller gets one cursor per `(connection, repo, list)` in
 `gh_etags` (key `cursor|<route>|<path>`, body = last `updated_at`). Webhooks

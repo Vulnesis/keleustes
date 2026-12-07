@@ -25,7 +25,7 @@ use kls_store::github::{
 use kls_store::now_ms;
 use serde::Serialize;
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -36,6 +36,12 @@ pub struct Service {
     core: Core,
     selector: Selector,
     kick: tokio::sync::Notify,
+    /// A person asked for a full pass now.
+    full: AtomicBool,
+    /// Repositories a webhook delivery said changed, not read yet.
+    woken: Mutex<BTreeSet<String>>,
+    /// One pass at a time: two would read the same cursor and emit twice.
+    pass: tokio::sync::Mutex<()>,
     last: Mutex<Option<PollReport>>,
     started: AtomicBool,
     /// The last `gh auth status` (github.com) and when it ran.
@@ -81,6 +87,8 @@ pub fn service(core: &Core) -> Arc<Service> {
 pub fn start(core: &Core) -> Arc<Service> {
     let s = service(core);
     s.spawn_poller();
+    // Webhook deliveries, when Settings turns them on (docs/webhooks.md).
+    crate::ingress::start(&s);
     // The external kanban binding: forge providers and its tick.
     crate::kanban::start(&s);
     // The roll-up re-captures missed merged pulls through this plane.
@@ -94,6 +102,9 @@ impl Service {
             selector: Selector::new(core.clone(), local),
             core,
             kick: tokio::sync::Notify::new(),
+            full: AtomicBool::new(false),
+            woken: Mutex::new(BTreeSet::new()),
+            pass: tokio::sync::Mutex::new(()),
             last: Mutex::new(None),
             started: AtomicBool::new(false),
             local_auth: Mutex::new(None),
@@ -621,11 +632,34 @@ impl Service {
 
     /// Wakes the poller for a pass now.
     pub fn poll_now(&self) {
+        self.full.store(true, Ordering::SeqCst);
         self.kick.notify_one();
+    }
+
+    /// A webhook delivery said `key` changed: the poller reads it next.
+    pub fn wake_repo(&self, key: &str) {
+        self.woken.lock().unwrap().insert(key.to_string());
+        self.kick.notify_one();
+    }
+
+    /// Reads the repositories deliveries named since the last call. A
+    /// refused pass (rate limit, stopped factory) keeps them for later.
+    pub async fn poll_woken(&self) -> Result<Option<PollReport>> {
+        let only = std::mem::take(&mut *self.woken.lock().unwrap());
+        if only.is_empty() {
+            return Ok(None);
+        }
+        let _one = self.pass.lock().await;
+        let r = poller::poll_repos(&self.core, &self.selector, &only).await;
+        if r.as_ref().map_or(true, |rep| rep.refused.is_some()) {
+            self.woken.lock().unwrap().extend(only);
+        }
+        r.map(Some)
     }
 
     /// Runs one pass (also what the poller does).
     pub async fn poll_once(&self) -> Result<PollReport> {
+        let _one = self.pass.lock().await;
         let rep = poller::poll_once(&self.core, &self.selector).await?;
         if !rep.errors.is_empty() {
             self.selector.invalidate();
@@ -641,23 +675,48 @@ impl Service {
         }
         let me = self.clone();
         tokio::spawn(async move {
+            let mut next = 0;
+            // Deliveries wait until then after a refused pass.
+            let mut hold = 0;
             loop {
                 let interval = poller::interval_ms(&me.core).await;
-                let next = if poller::enabled(&me.core).await {
-                    match me.poll_once().await {
-                        Ok(rep) => poller::next_at(&rep, interval),
+                if now_ms() >= hold {
+                    match me.poll_woken().await {
+                        Ok(Some(rep)) if rep.refused.is_some() => {
+                            hold = poller::next_at(&rep, interval);
+                        }
+                        Ok(_) => {}
                         Err(e) => {
-                            tracing::warn!("forge poll: {e:#}");
-                            now_ms() + interval
+                            tracing::warn!("forge poll after a webhook: {e:#}");
+                            hold = now_ms() + interval;
                         }
                     }
-                } else {
-                    now_ms() + interval
-                };
-                let wait = (next - now_ms()).max(1000) as u64;
+                }
+                if me.full.swap(false, Ordering::SeqCst) || now_ms() >= next {
+                    next = if poller::enabled(&me.core).await {
+                        match me.poll_once().await {
+                            Ok(rep) => poller::next_at(&rep, interval),
+                            Err(e) => {
+                                tracing::warn!("forge poll: {e:#}");
+                                now_ms() + interval
+                            }
+                        }
+                    } else {
+                        now_ms() + interval
+                    };
+                }
+                let waiting = !me.woken.lock().unwrap().is_empty();
+                let until = if waiting { next.min(hold) } else { next };
+                let wait = (until - now_ms()).max(1000) as u64;
                 tokio::select! {
                     _ = tokio::time::sleep(std::time::Duration::from_millis(wait)) => {}
-                    _ = me.kick.notified() => {}
+                    _ = me.kick.notified() => {
+                        // A push sends several deliveries at once, and the
+                        // forge's lists can trail them: read once, after.
+                        if !me.full.load(Ordering::SeqCst) {
+                            tokio::time::sleep(crate::ingress::SETTLE).await;
+                        }
+                    }
                 }
             }
         });

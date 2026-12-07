@@ -13,8 +13,9 @@
 //! ([`budget`]); [`forge::api::ForgeApi`] translates GitLab and Gitea into
 //! the GitHub shapes the store holds; [`sync`] mirrors orgs, repos, pulls,
 //! checks, reviews, issues and labels; [`poller`] runs sync on a timer
-//! within the budget (there are no webhooks) and synthesises push, CI,
-//! release and alert events ([`events`]); [`conflicts`] loads the three
+//! within the budget and synthesises push, CI, release and alert events
+//! ([`events`]); [`ingress`] takes signed webhook deliveries and runs that
+//! pass at once for their repository; [`conflicts`] loads the three
 //! versions of a pull request's conflicting files and commits a resolution
 //! (GitHub's git data API, or a merge commit pushed over git elsewhere).
 //!
@@ -30,6 +31,7 @@ pub mod exec;
 pub mod fake;
 pub mod forge;
 pub mod http;
+pub mod ingress;
 pub mod kanban;
 pub mod labels;
 pub mod local;

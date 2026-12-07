@@ -1491,6 +1491,7 @@ fn section_icon(id: &str) -> &'static str {
         "defaults" => icons::SLIDERS,
         "models" => icons::CPU,
         "github" => icons::GITHUB_LOGO,
+        "ingress" => icons::PLUGS_CONNECTED,
         "signing" => icons::FINGERPRINT,
         "notifications" => icons::BELL,
         "schedules" => icons::CALENDAR,
