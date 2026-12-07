@@ -9,17 +9,19 @@
 use crate::fmt;
 use crate::icons;
 use crate::kit;
+use crate::kit::dialog::{self, Act, Dialog, Foot};
+use crate::kit::field::{self, Field};
 use crate::loader::Loader;
 use crate::model::{Model, Notice};
 use crate::theme;
 use egui_extras::{Column, TableBuilder};
+use forms::{BudgetForm, RuleForm};
 use kls_core::estimates::{Estimate, PerfRow};
-use kls_core::vault::{
-    self as v, BUDGET_ACTIONS, BUDGET_PERIODS, BUDGET_SCOPES, Budget, BudgetStatus, BudgetsView,
-    RoutingRule, UsageTotal,
-};
+use kls_core::vault::{self as v, Budget, BudgetStatus, BudgetsView, RoutingRule, UsageTotal};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+
+mod forms;
 
 pub const READY: bool = true;
 
@@ -32,32 +34,24 @@ enum Tab {
     Usage,
 }
 
-struct BudgetForm {
-    b: Budget,
-    tokens: String,
-    usd: String,
-    alerts: String,
-}
-
-impl BudgetForm {
-    fn new(b: Budget) -> Self {
-        Self {
-            tokens: b.limit_tokens.map(|t| t.to_string()).unwrap_or_default(),
-            usd: b.limit_usd.map(|u| u.to_string()).unwrap_or_default(),
-            alerts: b
-                .alert_at
-                .iter()
-                .map(|a| a.to_string())
-                .collect::<Vec<_>>()
-                .join(", "),
-            b,
-        }
-    }
-}
-
+/// A delete to confirm: the id and what names it.
+#[derive(Clone)]
 enum Confirm {
     Budget(String, String),
-    Rule(String),
+    Rule(String, String),
+}
+
+impl Confirm {
+    fn rule(r: &RoutingRule) -> Self {
+        Confirm::Rule(r.id.clone(), forms::rule_sentence(r))
+    }
+
+    async fn delete(self, core: &kls_core::Core) -> anyhow::Result<bool> {
+        match self {
+            Confirm::Budget(id, _) => v::delete_budget(core, &id).await,
+            Confirm::Rule(id, _) => v::delete_rule(core, &id).await,
+        }
+    }
 }
 
 pub struct Screen {
@@ -67,7 +61,7 @@ pub struct Screen {
     range_days: Arc<AtomicI64>,
     tab: Tab,
     budget_form: Option<BudgetForm>,
-    rule_form: Option<RoutingRule>,
+    rule_form: Option<RuleForm>,
     confirm: Option<Confirm>,
     default_model: Option<(String, String)>,
     /// A focus that belongs on the Vault screen (old `key:` links).
@@ -329,14 +323,10 @@ impl Screen {
             },
         );
         if new_rule {
-            self.rule_form = Some(RoutingRule {
-                priority: (view.rules.iter().map(|r| r.priority).max().unwrap_or(0) + 10),
-                enabled: true,
-                ..Default::default()
-            });
+            self.rule_form = Some(next_rule(view));
         }
         if let Some(r) = edit {
-            self.rule_form = Some(r);
+            self.rule_form = Some(RuleForm::new(r));
         }
     }
 
@@ -354,37 +344,51 @@ impl Screen {
             false,
             |_| {},
             |ui| {
-                egui::Grid::new("defaults")
-                    .num_columns(3)
-                    .spacing([12.0, 8.0])
-                    .show(ui, |ui| {
-                        ui.label(icons::label(icons::CPU, "Default model"));
-                        ui.add(egui::TextEdit::singleline(dm).hint_text("provider/model"));
-                        if kit::ghost_button(ui, &icons::label(icons::FLOPPY_DISK, "Save"))
-                            .clicked()
-                        {
-                            let val = dm.clone();
-                            model.act(move |m| async move {
-                                v::set_default_model(m.core(), v::settings::MODELS_DEFAULT, &val)
-                                    .await?;
-                                Ok(Some(Notice::Info("Default model saved".into())))
-                            });
+                let known = forms::models(view);
+                field::row(ui, 320.0, 2, |ui, i| {
+                    let (label, value, saved, key, done) = if i == 0 {
+                        (
+                            "Default model",
+                            &mut *dm,
+                            &view.default_model,
+                            v::settings::MODELS_DEFAULT,
+                            "Default model saved",
+                        )
+                    } else {
+                        (
+                            "Fast model",
+                            &mut *fm,
+                            &view.fast_model,
+                            v::settings::MODELS_FAST,
+                            "Fast model saved",
+                        )
+                    };
+                    ui.horizontal_top(|ui| {
+                        let w = (ui.available_width() - 90.0).max(120.0);
+                        let out = Field::new(label)
+                            .mono()
+                            .hint("provider/model")
+                            .changed(value != saved)
+                            .width(w)
+                            .suggest(ui, value, &known);
+                        if out.undo {
+                            value.clone_from(saved);
                         }
-                        ui.end_row();
-                        ui.label(icons::label(icons::LIGHTNING, "Fast model"));
-                        ui.add(egui::TextEdit::singleline(fm).hint_text("provider/model"));
-                        if kit::ghost_button(ui, &icons::label(icons::FLOPPY_DISK, "Save"))
-                            .clicked()
-                        {
-                            let val = fm.clone();
-                            model.act(move |m| async move {
-                                v::set_default_model(m.core(), v::settings::MODELS_FAST, &val)
-                                    .await?;
-                                Ok(Some(Notice::Info("Fast model saved".into())))
-                            });
-                        }
-                        ui.end_row();
+                        ui.vertical(|ui| {
+                            // Level with the box, below its label.
+                            ui.add_space(24.0);
+                            let b = egui::Button::new(icons::label(icons::FLOPPY_DISK, "Save"))
+                                .min_size(egui::vec2(0.0, field::HEIGHT));
+                            if ui.add(b).clicked() {
+                                let val = value.clone();
+                                model.act(move |m| async move {
+                                    v::set_default_model(m.core(), key, &val).await?;
+                                    Ok(Some(Notice::Info(done.into())))
+                                });
+                            }
+                        });
                     });
+                });
             },
         );
         ui.add_space(14.0);
@@ -484,15 +488,11 @@ impl Screen {
             },
         );
         if new_rule {
-            self.rule_form = Some(RoutingRule {
-                priority: (view.rules.iter().map(|r| r.priority).max().unwrap_or(0) + 10),
-                enabled: true,
-                ..Default::default()
-            });
+            self.rule_form = Some(next_rule(view));
         }
         match act {
-            Some((true, r)) => self.confirm = Some(Confirm::Rule(r.id)),
-            Some((false, r)) => self.rule_form = Some(r),
+            Some((true, r)) => self.confirm = Some(Confirm::rule(&r)),
+            Some((false, r)) => self.rule_form = Some(RuleForm::new(r)),
             None => {}
         }
     }
@@ -754,44 +754,34 @@ impl Screen {
     // ---- confirm -------------------------------------------------------------------
 
     fn confirm_dialog(&mut self, ctx: &egui::Context, model: &Model) {
-        let Some(c) = &self.confirm else {
+        let Some(c) = self.confirm.clone() else {
             return;
         };
-        let text = match c {
-            Confirm::Budget(_, name) => format!("Delete budget {name}?"),
-            Confirm::Rule(_) => "Delete rule?".to_string(),
+        let (title, verb, name, lost) = match &c {
+            Confirm::Budget(_, name) => (
+                "Delete this budget?",
+                "Delete budget",
+                name,
+                "It stops limiting work and no longer alerts. Recorded usage stays.",
+            ),
+            Confirm::Rule(_, what) => (
+                "Delete this rule?",
+                "Delete rule",
+                what,
+                "Work it matched goes to the next rule that matches, then to the default model.",
+            ),
         };
-        let mut done = false;
-        egui::Window::new(icons::label(icons::WARNING, "Confirm"))
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.label(text);
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if kit::danger_button(ui, &icons::label(icons::TRASH, "Delete")).clicked() {
-                        let c = self.confirm.take();
-                        model.act(move |m| async move {
-                            let core = m.core();
-                            match c {
-                                Some(Confirm::Budget(id, _)) => {
-                                    v::delete_budget(core, &id).await?;
-                                }
-                                Some(Confirm::Rule(id)) => {
-                                    v::delete_rule(core, &id).await?;
-                                }
-                                None => {}
-                            }
-                            Ok(None)
-                        });
-                        done = true;
-                    }
-                    if kit::ghost_button(ui, &icons::label(icons::X, "Cancel")).clicked() {
-                        done = true;
-                    }
-                });
+        let act = dialog::confirm(ctx, "budgets_delete", icons::TRASH, title, verb, |ui| {
+            ui.add(egui::Label::new(field::weight(name, 600.0)).wrap());
+            ui.label(lost);
+        });
+        if act == Act::Go {
+            model.act(move |m| async move {
+                c.delete(m.core()).await?;
+                Ok(None)
             });
-        if done {
+        }
+        if act != Act::None {
             self.confirm = None;
         }
     }
@@ -800,174 +790,69 @@ impl Screen {
         let Some(form) = &mut self.budget_form else {
             return;
         };
-        let mut open = true;
-        let mut save = false;
-        let title = if form.b.id.is_empty() {
-            icons::label(icons::PLUS, "New budget")
-        } else {
-            icons::label(icons::PENCIL_SIMPLE, "Edit budget")
-        };
-        egui::Window::new(title)
-            .collapsible(false)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                egui::Grid::new("budget_form")
-                    .num_columns(2)
-                    .show(ui, |ui| {
-                        ui.label("Name");
-                        ui.text_edit_singleline(&mut form.b.name);
-                        ui.end_row();
-                        ui.label("Scope");
-                        combo(ui, "scope", &mut form.b.applies_to, &BUDGET_SCOPES);
-                        ui.end_row();
-                        if form.b.applies_to == "org" {
-                            ui.label("");
-                            ui.label(
-                                egui::RichText::new(icons::label(
-                                    icons::BUILDINGS,
-                                    "The whole factory, every provider",
-                                ))
-                                .size(12.0)
-                                .color(theme::palette(ui.ctx()).muted),
-                            );
-                            ui.end_row();
-                        }
-                        if form.b.applies_to != "all" && form.b.applies_to != "org" {
-                            let (label, hint) = match form.b.applies_to.as_str() {
-                                "provider" => ("Provider", ""),
-                                "model" => ("Model", "provider/model"),
-                                "agent" => ("Agent", ""),
-                                "workflow" => ("Workflow", "workflow id"),
-                                "node" => ("Node", "node id"),
-                                _ => ("Repository", "owner/name or owner/*"),
-                            };
-                            ui.label(label);
-                            ui.add(egui::TextEdit::singleline(&mut form.b.subject).hint_text(hint));
-                            ui.end_row();
-                        }
-                        ui.label("Providers");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut form.b.provider)
-                                .hint_text("all, or a, b"),
-                        );
-                        ui.end_row();
-                        ui.label("Period");
-                        combo(ui, "period", &mut form.b.period, &BUDGET_PERIODS);
-                        ui.end_row();
-                        ui.label("Token limit");
-                        ui.add(egui::TextEdit::singleline(&mut form.tokens).hint_text("none"));
-                        ui.end_row();
-                        ui.label("USD limit");
-                        ui.add(egui::TextEdit::singleline(&mut form.usd).hint_text("none"));
-                        ui.end_row();
-                        ui.label("Alert at %");
-                        ui.text_edit_singleline(&mut form.alerts);
-                        ui.end_row();
-                        ui.label("At limit");
-                        combo(ui, "action", &mut form.b.action_at_limit, &BUDGET_ACTIONS);
-                        ui.end_row();
-                    });
-                if !view.providers.is_empty() {
-                    ui.weak(format!(
-                        "{}  {}",
-                        icons::PLUGS_CONNECTED,
-                        view.providers
-                            .iter()
-                            .map(|p| p.id.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ));
-                }
-                if crate::theme::primary_button(ui, &icons::label(icons::FLOPPY_DISK, "Save"))
-                    .clicked()
-                {
-                    save = true;
-                }
-            });
-        if save {
-            let mut b = form.b.clone();
-            b.limit_tokens = form.tokens.trim().replace([',', '_'], "").parse().ok();
-            b.limit_usd = form.usd.trim().trim_start_matches('$').parse().ok();
-            b.alert_at = form
-                .alerts
-                .split([',', ' '])
-                .filter_map(|s| s.trim().trim_end_matches('%').parse().ok())
-                .collect();
+        let act = Dialog::new("budget", icons::WALLET, form.title()).show(ctx, |d| {
+            let first = d.opened;
+            d.body(|ui| form.ui(ui, view, first));
+            let r = form.request();
+            let say = r.as_ref().map_or_else(Clone::clone, forms::budget_sentence);
+            d.foot(
+                Foot::new("Save budget")
+                    .icon(icons::FLOPPY_DISK)
+                    .say(say)
+                    .ready(r.is_ok()),
+            )
+        });
+        if act == Act::Go
+            && let Ok(b) = form.request()
+        {
             model.act(move |m| async move {
                 v::save_budget(m.core(), &b).await?;
                 Ok(Some(Notice::Info("Budget saved".into())))
             });
-            open = false;
         }
-        if !open {
+        if act != Act::None {
             self.budget_form = None;
         }
     }
 
     fn rule_dialog(&mut self, ctx: &egui::Context, model: &Model, view: &BudgetsView) {
-        let Some(r) = &mut self.rule_form else {
+        let Some(form) = &mut self.rule_form else {
             return;
         };
-        let mut open = true;
-        let mut save = false;
-        egui::Window::new(icons::label(icons::FLOW_ARROW, "Routing rule"))
-            .collapsible(false)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                egui::Grid::new("rule_form").num_columns(2).show(ui, |ui| {
-                    ui.label("Priority");
-                    ui.add(egui::DragValue::new(&mut r.priority));
-                    ui.end_row();
-                    ui.label("Repository");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut r.match_repo)
-                            .hint_text("owner/name or owner/*"),
-                    );
-                    ui.end_row();
-                    ui.label("Agent");
-                    ui.text_edit_singleline(&mut r.match_agent);
-                    ui.end_row();
-                    ui.label("Card label");
-                    ui.text_edit_singleline(&mut r.match_label);
-                    ui.end_row();
-                    ui.label("Kind");
-                    ui.add(egui::TextEdit::singleline(&mut r.match_kind).hint_text("code_smart"))
-                        .on_hover_text("code_smart, code_fast, planner_reviewer, images");
-                    ui.end_row();
-                    ui.label("Provider");
-                    egui::ComboBox::from_id_salt("rule_provider")
-                        .selected_text(or_dash(&r.provider))
-                        .show_ui(ui, |ui| {
-                            for p in &view.providers {
-                                ui.selectable_value(&mut r.provider, p.id.clone(), &p.name);
-                            }
-                        });
-                    ui.end_row();
-                    ui.label("Model");
-                    ui.add(egui::TextEdit::singleline(&mut r.model).hint_text("provider default"));
-                    ui.end_row();
-                    ui.label("Enabled");
-                    ui.checkbox(&mut r.enabled, "");
-                    ui.end_row();
-                });
-                if crate::theme::primary_button(ui, &icons::label(icons::FLOPPY_DISK, "Save"))
-                    .clicked()
-                {
-                    save = true;
-                }
-            });
-        if save {
-            let r = r.clone();
+        let act = Dialog::new("rule", icons::FLOW_ARROW, "Routing rule").show(ctx, |d| {
+            let first = d.opened;
+            d.body(|ui| form.ui(ui, view, first));
+            let r = form.request();
+            let say = r.as_ref().map_or_else(Clone::clone, forms::rule_sentence);
+            d.foot(
+                Foot::new("Save rule")
+                    .icon(icons::FLOPPY_DISK)
+                    .say(say)
+                    .ready(r.is_ok()),
+            )
+        });
+        if act == Act::Go
+            && let Ok(r) = form.request()
+        {
             model.act(move |m| async move {
                 v::save_rule(m.core(), &r).await?;
                 Ok(None)
             });
-            open = false;
         }
-        if !open {
+        if act != Act::None {
             self.rule_form = None;
         }
     }
+}
+
+/// A new rule, tried after the ones there are.
+fn next_rule(view: &BudgetsView) -> RuleForm {
+    let last = view.rules.iter().map(|r| r.priority).max().unwrap_or(0);
+    RuleForm::new(RoutingRule {
+        priority: last.saturating_add(10),
+        enabled: true,
+        ..Default::default()
+    })
 }
 
 /// One budget: name and period, spend against the limit, a meter and the
@@ -1152,21 +1037,11 @@ fn route_to(r: &RoutingRule) -> String {
     format!("{} · {}", or_dash(&r.provider), or_dash(&r.model))
 }
 
-fn combo(ui: &mut egui::Ui, id: &str, value: &mut String, options: &[&str]) {
-    egui::ComboBox::from_id_salt(id)
-        .selected_text(value.replace('_', " "))
-        .show_ui(ui, |ui| {
-            for o in options {
-                ui.selectable_value(value, o.to_string(), o.replace('_', " "));
-            }
-        });
-}
-
 /// Labelled bars, longest first: (label, value, hover).
 fn bars(ui: &mut egui::Ui, rows: &[(String, i64, String)], color: egui::Color32) {
     let p = theme::palette(ui.ctx());
     if rows.is_empty() {
-        ui.label(egui::RichText::new("—").color(p.muted));
+        ui.label(egui::RichText::new("-").color(p.muted));
     }
     let max = rows.iter().map(|r| r.1).max().unwrap_or(1).max(1);
     for (label, n, hover) in rows.iter().take(12) {
@@ -1190,7 +1065,7 @@ fn bars(ui: &mut egui::Ui, rows: &[(String, i64, String)], color: egui::Color32)
 fn totals(ui: &mut egui::Ui, rows: &[UsageTotal]) {
     let p = theme::palette(ui.ctx());
     if rows.is_empty() {
-        ui.label(egui::RichText::new("—").color(p.muted));
+        ui.label(egui::RichText::new("-").color(p.muted));
     }
     let max = rows.iter().map(|r| r.tokens).max().unwrap_or(1).max(1);
     for r in rows.iter().take(10) {
@@ -1227,7 +1102,7 @@ fn gauge_color(ui: &egui::Ui, pct: f64, alerts: &[i64]) -> egui::Color32 {
 }
 
 fn or_dash(s: &str) -> &str {
-    if s.is_empty() { "—" } else { s }
+    if s.is_empty() { "-" } else { s }
 }
 
 /// 1234567 -> "1.2M".
@@ -1327,7 +1202,7 @@ fn estimate_panel(ui: &mut egui::Ui, e: &Estimate, days: i64) {
                     e.factory_cost
                         .or(e.model_cost)
                         .map(usd)
-                        .unwrap_or_else(|| "—".into()),
+                        .unwrap_or_else(|| "-".into()),
                     "model use + people".into(),
                 ),
                 (
@@ -1336,7 +1211,7 @@ fn estimate_panel(ui: &mut egui::Ui, e: &Estimate, days: i64) {
                     e.return_on_total
                         .or(e.return_on_model)
                         .map(|r| format!("{r:.1}×"))
-                        .unwrap_or_else(|| "—".into()),
+                        .unwrap_or_else(|| "-".into()),
                     format!("conservative {}", usd(e.conservative.value)),
                 ),
                 (
@@ -1462,21 +1337,21 @@ fn perf_table(ui: &mut egui::Ui, rows: &[PerfRow]) {
                                     ));
                                 }
                                 None => {
-                                    ui.label(egui::RichText::new("—").color(p.muted));
+                                    ui.label(egui::RichText::new("-").color(p.muted));
                                 }
                             });
                             row.col(|ui| {
                                 ui.label(
                                     r.cost_per_item
                                         .map(|c| format!("${c:.2}"))
-                                        .unwrap_or_else(|| "—".into()),
+                                        .unwrap_or_else(|| "-".into()),
                                 );
                             });
                             row.col(|ui| {
                                 ui.label(
                                     r.median_cycle_ms
                                         .map(|ms| format!("{} min", ms / 60_000))
-                                        .unwrap_or_else(|| "—".into()),
+                                        .unwrap_or_else(|| "-".into()),
                                 );
                             });
                             row.col(|ui| {
@@ -1495,6 +1370,28 @@ fn perf_table(ui: &mut egui::Ui, rows: &[PerfRow]) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_confirmed_delete_removes_the_one_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = kls_core::Core::open(dir.path(), None).await.unwrap();
+        let rule = RoutingRule {
+            match_repo: "acme/api".into(),
+            provider: "openai".into(),
+            ..Default::default()
+        };
+        let gone = v::save_rule(&core, &rule).await.unwrap();
+        let kept = v::save_rule(&core, &rule).await.unwrap();
+        assert!(Confirm::rule(&gone).delete(&core).await.unwrap());
+        let left = core.store().routing_rules().await.unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, kept.id);
+        // A budget's confirm never reaches a rule.
+        let c = Confirm::Budget(kept.id, String::new());
+        assert!(!c.delete(&core).await.unwrap());
+    }
+
     #[test]
     fn token_format() {
         assert_eq!(super::tokens(950), "950");

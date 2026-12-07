@@ -16,7 +16,7 @@ use crate::theme::palette;
 use egui::{
     Align, Align2, Color32, CursorIcon, FontId, Frame, Id, Key, Layout, Margin, Modifiers, Popup,
     PopupCloseBehavior, Rect, Response, RichText, Role, Sense, Stroke, StrokeKind, TextEdit, Ui,
-    WidgetInfo, pos2, vec2,
+    Vec2, WidgetInfo, pos2, vec2,
 };
 use std::ops::Deref;
 
@@ -258,6 +258,7 @@ pub struct Field<'a> {
     width: Option<f32>,
     fallback: String,
     limit: Option<Limit>,
+    max_chars: Option<usize>,
     focus: bool,
     masked: bool,
 }
@@ -359,6 +360,11 @@ impl<'a> Field<'a> {
     /// bar with `area_with`.
     pub fn masked(mut self, masked: bool) -> Self {
         self.masked = masked;
+        self
+    }
+    /// Stops a one-line box taking more than this many characters.
+    pub fn max_chars(mut self, max: usize) -> Self {
+        self.max_chars = Some(max);
         self
     }
     /// Puts the cursor in the box this frame (a dialog's first frame).
@@ -1169,6 +1175,25 @@ pub fn row(ui: &mut Ui, min_w: f32, n: usize, mut cell: impl FnMut(&mut Ui, usiz
     });
 }
 
+/// A wrapping line of fields without labels above them, such as filters.
+pub fn bar<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    // From the top: a field in a centred line moves with the line's height.
+    let size = vec2(ui.available_width(), HEIGHT);
+    let layout = Layout::left_to_right(Align::Min).with_main_wrap(true);
+    ui.allocate_ui_with_layout(size, layout, add).inner
+}
+
+/// Something `size` large in a [`bar`], level with the fields beside it.
+pub fn level<R>(ui: &mut Ui, size: Vec2, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let cell = vec2(size.x, HEIGHT);
+    ui.allocate_ui_with_layout(cell, Layout::top_down(Align::Min), |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.add_space((HEIGHT - size.y) / 2.0);
+        add(ui)
+    })
+    .inner
+}
+
 /// The small muted line under a field.
 pub fn help_line(ui: &mut Ui, text: &str, color: Color32) {
     if !text.is_empty() {
@@ -1276,6 +1301,7 @@ fn line_edit(
             .font(font)
             .hint_text(hint)
             .password(hide)
+            .char_limit(f.max_chars.unwrap_or(usize::MAX))
             .frame(Frame::new().inner_margin(Margin::symmetric(12, 0)))
             .align(Align2::LEFT_CENTER)
             .min_size(rect.size())

@@ -1,9 +1,11 @@
 //! Board: claims, held cards, notes, send to workflow, and the Triage tab
 //! (blocked cards by cause).
 
+use super::form;
 use crate::fmt;
 use crate::icons;
 use crate::kit;
+use crate::kit::field::Field;
 use crate::model::{Model, Notice};
 use crate::theme::{self, palette};
 use egui::RichText;
@@ -86,61 +88,117 @@ macro_rules! card_act {
     }};
 }
 
-/// The drawer's sections: waiting on you, claim, notes, send to workflow.
-pub fn drawer_sections(
+/// A held card's decision, above its fields.
+pub fn held(ui: &mut egui::Ui, model: &Model, s: &mut ClaimUi, card: &Card) {
+    if !cards::is_held(card) {
+        return;
+    }
+    let p = palette(ui.ctx());
+    let reason = cards::checkpoint_reason(card).unwrap_or_default();
+    kit::glow(ui).inner_margin(14).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 10.0;
+        ui.label(
+            RichText::new(icons::label(icons::HAND_PALM, "Waiting on you"))
+                .strong()
+                .color(p.gold_text),
+        );
+        ui.label(kit::mono(&reason, 12.0, p.muted));
+        Field::new("Reason")
+            .help("Needed to reject.")
+            .max_chars(cards::NOTE_MAX)
+            .text(ui, &mut s.why);
+        ui.horizontal(|ui| {
+            if kit::ghost_button(ui, &icons::label(icons::CHECK, "Approve")).clicked() {
+                let why = std::mem::take(&mut s.why);
+                card_act!(model, "Approved", card, |core, id, v| core
+                    .decide_held_card(&id, v, true, &why, OWNER));
+            }
+            let can_reject = !s.why.trim().is_empty();
+            if ui
+                .add_enabled_ui(can_reject, |ui| {
+                    kit::danger_button(ui, &icons::label(icons::X, "Reject"))
+                })
+                .inner
+                .clicked()
+            {
+                let why = std::mem::take(&mut s.why);
+                card_act!(model, "Rejected", card, |core, id, v| core
+                    .decide_held_card(&id, v, false, &why, OWNER));
+            }
+        });
+    });
+}
+
+/// A run of `workflow` for the card as it is saved.
+fn run_for(workflow: &str, card: &Card) -> kls_engine::ops::StartRun {
+    kls_engine::ops::StartRun {
+        workflow_id: workflow.into(),
+        trigger: kls_engine::ops::TriggerInfo {
+            kind: "manual".into(),
+            label: "from the board".into(),
+            ..Default::default()
+        },
+        repo: card.repo.clone(),
+        card_id: card.id.clone(),
+        ..Default::default()
+    }
+}
+
+pub fn send_to_workflow(
     ui: &mut egui::Ui,
     model: &Model,
     s: &mut ClaimUi,
     card: &Card,
     workflows: &[Workflow],
 ) {
+    let live: Vec<(&str, &str)> = workflows
+        .iter()
+        .filter(|w| w.status == "published" && w.enabled)
+        .map(|w| (w.id.as_str(), w.name.as_str()))
+        .collect();
+    let why_not = if live.is_empty() {
+        "No workflow is published and turned on."
+    } else if card.repo.is_empty() {
+        "Save a repository on the card first."
+    } else {
+        ""
+    };
+    let sent = form::block(ui, "Send to a workflow", |ui| {
+        let label = icons::label(icons::PAPER_PLANE_TILT, "Send");
+        form::with_button(ui, &label, 136.0, |ui, w| {
+            Field::new("Workflow")
+                .width(w)
+                .hint("Choose a workflow")
+                .disabled_if(!why_not.is_empty(), why_not)
+                .select(ui, &mut s.workflow, &live);
+            // One picked earlier may have been turned off since.
+            why_not.is_empty() && live.iter().any(|(id, _)| *id == s.workflow)
+        })
+    });
+    if sent {
+        let run = run_for(&s.workflow, card);
+        model.act(move |m| async move {
+            let out = kls_engine::ops::start_run(m.core(), run).await?;
+            Ok(Some(match out {
+                kls_engine::ops::StartOutcome::Skipped(why) => {
+                    Notice::Info(format!("Skipped: {why}"))
+                }
+                _ => Notice::Info("Run queued".into()),
+            }))
+        });
+    }
+}
+
+/// The drawer's other sections: claim, conflicts, blocking and notes.
+pub fn drawer_sections(ui: &mut egui::Ui, model: &Model, s: &mut ClaimUi, card: &Card) {
     let p = palette(ui.ctx());
     let now = kls_store::now_ms();
     let cl = cards::claim(card);
-
-    if cards::is_held(card) {
-        let reason = cards::checkpoint_reason(card).unwrap_or_default();
-        kit::glow(ui).inner_margin(12).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new(icons::label(icons::HAND_PALM, "Waiting on you"))
-                    .strong()
-                    .color(p.gold_text),
-            );
-            ui.label(kit::mono(&reason, 12.0, p.muted));
-            ui.add(
-                egui::TextEdit::singleline(&mut s.why)
-                    .hint_text("Why (required to reject)")
-                    .char_limit(cards::NOTE_MAX)
-                    .desired_width(f32::INFINITY),
-            );
-            ui.horizontal(|ui| {
-                if theme::primary_button(ui, &icons::label(icons::CHECK, "Approve")).clicked() {
-                    let why = std::mem::take(&mut s.why);
-                    card_act!(model, "Approved", card, |core, id, v| core
-                        .decide_held_card(&id, v, true, &why, OWNER));
-                }
-                let can_reject = !s.why.trim().is_empty();
-                if ui
-                    .add_enabled_ui(can_reject, |ui| {
-                        kit::danger_button(ui, &icons::label(icons::X, "Reject"))
-                    })
-                    .inner
-                    .clicked()
-                {
-                    let why = std::mem::take(&mut s.why);
-                    card_act!(model, "Rejected", card, |core, id, v| core
-                        .decide_held_card(&id, v, false, &why, OWNER));
-                }
-            });
-        });
-    }
+    ui.spacing_mut().item_spacing.y = 10.0;
 
     if cl.is_claimed() || cl.attempts > 0 || !cl.depends_on.is_empty() || !cl.parent.is_empty() {
-        ui.label(kit::caps(
-            &icons::label(icons::LOCK_SIMPLE, "Claim"),
-            p.muted,
-        ));
+        form::heading(ui, "Claim");
         egui::Grid::new("card-claim")
             .num_columns(2)
             .spacing([12.0, 4.0])
@@ -187,13 +245,7 @@ pub fn drawer_sections(
 
     let ledger = cards::conflict_ledger(card);
     if !ledger.attempts.is_empty() || !ledger.final_note.is_empty() {
-        ui.label(kit::caps(
-            &icons::label(
-                icons::GIT_MERGE,
-                &format!("Conflict attempts · round {}", ledger.round),
-            ),
-            p.muted,
-        ));
+        form::heading(ui, &format!("Conflict attempts, round {}", ledger.round));
         for a in &ledger.attempts {
             let ok = a.result == "passed";
             ui.horizontal_wrapped(|ui| {
@@ -215,7 +267,7 @@ pub fn drawer_sections(
             ui.label(RichText::new(format!("{} earlier", ledger.earlier)).color(p.muted));
         }
         if card.labels.iter().any(|l| l == cards::CONFLICTS_UNRESOLVED)
-            && theme::primary_button(ui, &icons::label(icons::ARROW_CLOCKWISE, "Retry")).clicked()
+            && kit::ghost_button(ui, &icons::label(icons::ARROW_CLOCKWISE, "Retry")).clicked()
         {
             card_act!(model, "Retrying", card, |core, id, v| core.retry_card(
                 &id,
@@ -226,9 +278,34 @@ pub fn drawer_sections(
         }
     }
 
+    form::heading(ui, "Notes");
+    let blockable = !cards::is_blocked(card) && card.status != "done";
+    let add = form::with_button(
+        ui,
+        &icons::label(icons::PLUS, "Add note"),
+        136.0,
+        |ui, w| {
+            Field::new("New note")
+                .width(w)
+                .help(if blockable {
+                    "Block records it as the reason."
+                } else {
+                    ""
+                })
+                .max_chars(cards::NOTE_MAX)
+                .text(ui, &mut s.note);
+            !s.note.trim().is_empty()
+        },
+    );
+    if add {
+        let note = std::mem::take(&mut s.note);
+        card_act!(model, "Note added", card, |core, id, v| core
+            .add_card_note(&id, v, &note, OWNER));
+    }
+
     if cards::is_blocked(card) {
         ui.horizontal_wrapped(|ui| {
-            if theme::primary_button(ui, &icons::label(icons::ARROW_CLOCKWISE, "Retry")).clicked() {
+            if kit::ghost_button(ui, &icons::label(icons::ARROW_CLOCKWISE, "Retry")).clicked() {
                 card_act!(model, "Back to backlog", card, |core, id, v| core
                     .retry_card(&id, v, "", OWNER));
             }
@@ -241,36 +318,13 @@ pub fn drawer_sections(
                 ));
             }
         });
-    } else if card.status != "done"
-        && kit::ghost_button(ui, &icons::label(icons::PROHIBIT, "Block")).clicked()
+    } else if blockable && kit::ghost_button(ui, &icons::label(icons::PROHIBIT, "Block")).clicked()
     {
         let note = s.note.trim().to_string();
         card_act!(model, "Blocked", card, |core, id, v| core
             .block_card(&id, v, &note, OWNER));
     }
 
-    ui.label(kit::caps(&icons::label(icons::NOTE, "Notes"), p.muted));
-    ui.horizontal(|ui| {
-        let w = (ui.available_width() - 40.0).max(80.0);
-        ui.add(
-            egui::TextEdit::singleline(&mut s.note)
-                .hint_text("Add a note")
-                .char_limit(cards::NOTE_MAX)
-                .desired_width(w),
-        );
-        if ui
-            .add_enabled(
-                !s.note.trim().is_empty(),
-                egui::Button::new(icons::PAPER_PLANE_TILT),
-            )
-            .on_hover_text("Add note")
-            .clicked()
-        {
-            let note = std::mem::take(&mut s.note);
-            card_act!(model, "Note added", card, |core, id, v| core
-                .add_card_note(&id, v, &note, OWNER));
-        }
-    });
     for h in cards::history(card).iter().rev().take(20) {
         if h.note.trim().is_empty() {
             continue;
@@ -279,65 +333,6 @@ pub fn drawer_sections(
             ui.label(kit::mono(&fmt::ago(now, h.at), 11.0, p.muted))
                 .on_hover_text(fmt::when(h.at));
             ui.label(RichText::new(&h.note).size(13.0));
-        });
-    }
-
-    let live: Vec<&Workflow> = workflows
-        .iter()
-        .filter(|w| w.status == "published" && w.enabled)
-        .collect();
-    if !live.is_empty() {
-        ui.label(kit::caps(
-            &icons::label(icons::FLOW_ARROW, "Send to workflow"),
-            p.muted,
-        ));
-        ui.horizontal(|ui| {
-            let name = live
-                .iter()
-                .find(|w| w.id == s.workflow)
-                .map(|w| w.name.clone())
-                .unwrap_or_else(|| "Workflow".into());
-            egui::ComboBox::from_id_salt("card-send-wf")
-                .selected_text(name)
-                .show_ui(ui, |ui| {
-                    for w in &live {
-                        ui.selectable_value(&mut s.workflow, w.id.clone(), &w.name);
-                    }
-                });
-            let can = !s.workflow.is_empty() && !card.repo.is_empty();
-            if ui
-                .add_enabled_ui(can, |ui| {
-                    theme::primary_button(ui, &icons::label(icons::PLAY, "Run"))
-                })
-                .inner
-                .on_disabled_hover_text("Pick a workflow; the card needs a repository")
-                .clicked()
-            {
-                let (wf, card_id, repo) = (s.workflow.clone(), card.id.clone(), card.repo.clone());
-                model.act(move |m| async move {
-                    let out = kls_engine::ops::start_run(
-                        m.core(),
-                        kls_engine::ops::StartRun {
-                            workflow_id: wf,
-                            trigger: kls_engine::ops::TriggerInfo {
-                                kind: "manual".into(),
-                                label: "from the board".into(),
-                                ..Default::default()
-                            },
-                            repo,
-                            card_id,
-                            ..Default::default()
-                        },
-                    )
-                    .await?;
-                    Ok(Some(match out {
-                        kls_engine::ops::StartOutcome::Skipped(why) => {
-                            Notice::Info(format!("Skipped: {why}"))
-                        }
-                        _ => Notice::Info("Run queued".into()),
-                    }))
-                });
-            }
         });
     }
 }
@@ -465,6 +460,22 @@ pub fn triage_tab(ui: &mut egui::Ui, model: &Model, rows: &[&Card], open: &mut O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_is_for_the_saved_card() {
+        let c = Card {
+            id: "c1".into(),
+            repo: "acme/api".into(),
+            ..Default::default()
+        };
+        let r = run_for("w1", &c);
+        assert_eq!((r.workflow_id.as_str(), r.card_id.as_str()), ("w1", "c1"));
+        assert_eq!(r.repo, "acme/api");
+        assert_eq!(
+            (r.trigger.kind.as_str(), r.trigger.label.as_str()),
+            ("manual", "from the board")
+        );
+    }
 
     #[test]
     fn claim_ui_defaults_empty() {

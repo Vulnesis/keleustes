@@ -5,6 +5,8 @@ use crate::events::{clock, kind_color};
 use crate::fmt;
 use crate::icons;
 use crate::kit;
+use crate::kit::dialog::{self, Act};
+use crate::kit::field::Field;
 use crate::loader::Loader;
 use crate::model::{Model, Notice};
 use crate::screens::checkpoints::{kind_color as need_color, kind_icon as need_icon};
@@ -383,7 +385,7 @@ impl Screen {
                 kn(|k| {
                     k.free_slots
                         .map(|n| n.to_string())
-                        .unwrap_or_else(|| "—".into())
+                        .unwrap_or_else(|| "-".into())
                 }),
                 "on online nodes".into(),
                 None,
@@ -394,7 +396,7 @@ impl Screen {
                 "GitHub quota",
                 kn(|k| match k.quota {
                     Some((r, l)) => format!("{:.0}%", r as f64 * 100.0 / l.max(1) as f64),
-                    None => "—".into(),
+                    None => "-".into(),
                 }),
                 kn(|k| match k.quota {
                     Some((r, l)) => format!("{r} of {l} left"),
@@ -409,7 +411,7 @@ impl Screen {
                 kn(|k| {
                     k.cache_hit
                         .map(|c| format!("{:.0}%", c * 100.0))
-                        .unwrap_or_else(|| "—".into())
+                        .unwrap_or_else(|| "-".into())
                 }),
                 "GitHub reads this hour".into(),
                 None,
@@ -789,52 +791,51 @@ impl Screen {
         let Some((which, mut reason)) = self.confirm.take() else {
             return;
         };
-        let (title, text) = match which {
+        let (icon, title, text, verb) = match which {
             Switch::Pause => (
-                "Pause all automations",
-                "Holds triggers and new steps. Sessions unaffected.",
+                icons::PAUSE,
+                "Pause all automations?",
+                "Triggers and new steps are held. Sessions keep running.",
+                "Pause all",
             ),
             Switch::Blackout => (
-                "A2A blackout",
-                "Stops agent relay. Local talk and memory continue.",
+                icons::BROADCAST,
+                "Black out A2A?",
+                "Agents stop sending and reading messages across nodes. Talk on one node and memory go on.",
+                "Black out",
             ),
         };
-        let mut keep = true;
-        egui::Window::new(title)
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.label(text);
-                ui.add(
-                    egui::TextEdit::singleline(&mut reason)
-                        .hint_text("reason (optional)")
-                        .char_limit(REASON_MAX),
-                );
-                ui.horizontal(|ui| {
-                    if kit::danger_button(ui, &icons::label(icons::POWER, "Turn on")).clicked() {
-                        let r = reason.trim().to_string();
-                        model.act(move |m| async move {
-                            match which {
-                                Switch::Pause => {
-                                    kls_core::control::pause(m.core(), &r).await?;
-                                }
-                                Switch::Blackout => {
-                                    m.core().set_a2a_blackout(true, &r).await?;
-                                }
-                            };
-                            Ok(None)
-                        });
-                        keep = false;
-                    }
-                    if kit::ghost_button(ui, &icons::label(icons::X, "Cancel")).clicked() {
-                        keep = false;
-                    }
+        let act = dialog::confirm(ctx, "cockpit_switch", icon, title, verb, |ui| {
+            ui.label(text);
+            Field::new("Reason")
+                .optional()
+                .max_chars(REASON_MAX)
+                .text(ui, &mut reason);
+        });
+        match act {
+            Act::Go => {
+                let r = reason.trim().to_string();
+                model.act(move |m| async move {
+                    turn_on(m.core(), which, &r).await?;
+                    Ok(None)
                 });
-            });
-        if keep {
-            self.confirm = Some((which, reason));
+            }
+            Act::None => self.confirm = Some((which, reason)),
+            _ => {}
         }
     }
+}
+
+async fn turn_on(core: &kls_core::Core, which: Switch, reason: &str) -> anyhow::Result<()> {
+    match which {
+        Switch::Pause => {
+            kls_core::control::pause(core, reason).await?;
+        }
+        Switch::Blackout => {
+            core.set_a2a_blackout(true, reason).await?;
+        }
+    }
+    Ok(())
 }
 
 fn need_row(ui: &mut egui::Ui, model: &Model, c: &Checkpoint, now: i64) {
@@ -1538,7 +1539,7 @@ impl Screen {
                         "avg confidence".into(),
                         h.s1.avg_confidence
                             .map(|c| format!("{:.0}%", c * 100.0))
-                            .unwrap_or_else(|| "—".into()),
+                            .unwrap_or_else(|| "-".into()),
                     ),
                 ],
                 crate::Screen::Events,
@@ -1562,7 +1563,7 @@ impl Screen {
                         "per done card".into(),
                         k.filter(|_| k_done > 0)
                             .map(|k| format!("${:.2}", k.spend_usd / k_done as f64))
-                            .unwrap_or_else(|| "—".into()),
+                            .unwrap_or_else(|| "-".into()),
                     ),
                     (
                         "by hand".into(),
@@ -1676,7 +1677,7 @@ impl Screen {
                             ui.label(kit::mono(v, 12.0, p.text));
                         }
                         None => {
-                            ui.label(RichText::new("—").color(p.muted));
+                            ui.label(RichText::new("-").color(p.muted));
                         }
                     }
                     if h.behind.is_empty() {
@@ -1770,11 +1771,7 @@ fn run_graph(ui: &mut egui::Ui, model: &Model, h: &Hud, show: &mut GraphShow, fi
         },
         |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(find)
-                        .desired_width(200.0)
-                        .hint_text(icons::label(icons::MAGNIFYING_GLASS, "Find")),
-                );
+                Field::search("Find a run").width(220.0).text(ui, find);
                 for s in GraphShow::ALL {
                     if kit::pick_chip(ui, s.label(), *show == s, p.cyan).clicked() {
                         *show = s;
@@ -1829,24 +1826,19 @@ fn eligibility(ui: &mut egui::Ui, h: &Hud, repo: &mut String) {
         icons::HARD_DRIVES,
         "Who can run",
         false,
+        |_| {},
         |ui| {
-            egui::ComboBox::from_id_salt("cockpit-elig-repo")
-                .selected_text(icons::label(
-                    icons::GIT_BRANCH,
-                    if repo.is_empty() {
-                        "any repository"
-                    } else {
-                        repo.as_str()
-                    },
-                ))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(repo, String::new(), "any repository");
-                    for r in &h.repos {
-                        ui.selectable_value(repo, r.clone(), r);
-                    }
-                });
-        },
-        |ui| {
+            let any = (String::new(), "Any".to_string());
+            let options: Vec<(String, String)> = std::iter::once(any)
+                .chain(h.repos.iter().map(|r| (r.clone(), r.clone())))
+                .collect();
+            Field::new("Repository").fallback(repo.clone()).filter(
+                ui,
+                repo,
+                &String::new(),
+                &options,
+            );
+            ui.add_space(6.0);
             if rows.is_empty() {
                 ui.label(
                     RichText::new(icons::label(icons::HARD_DRIVES, "No nodes")).color(p.muted),
@@ -1894,6 +1886,24 @@ mod tests {
             node_id: String::new(),
             conflict: false,
         }
+    }
+
+    #[tokio::test]
+    async fn switches_turn_on_with_their_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = kls_core::Core::open(dir.path(), None).await.unwrap();
+        turn_on(&core, Switch::Pause, "incident").await.unwrap();
+        let c = core.store().factory_control().await.unwrap();
+        assert!(c.stopped && !c.a2a_blackout);
+        assert_eq!(c.stopped_reason, "incident");
+        assert_eq!(
+            kls_core::control::state(&core).await.unwrap().mode,
+            kls_core::control::Mode::Pause
+        );
+        turn_on(&core, Switch::Blackout, "").await.unwrap();
+        let c = core.store().factory_control().await.unwrap();
+        assert!(c.a2a_blackout);
+        assert_eq!(c.a2a_reason, "");
     }
 
     #[test]

@@ -5,6 +5,8 @@
 use crate::fmt;
 use crate::icons;
 use crate::kit;
+use crate::kit::dialog::{Act, Dialog, Foot};
+use crate::kit::field::{Field, HEIGHT, help_line};
 use crate::loader::Loader;
 use crate::model::{Model, Notice};
 use crate::theme;
@@ -12,8 +14,10 @@ use kls_core::audit::overrides::{self as ov, ProjectRow};
 use std::collections::BTreeMap;
 
 /// One project being edited: (node, path) and the draft prefs.
+#[derive(Default)]
 struct Edit {
     node_id: String,
+    node_name: String,
     path: String,
     /// Rows of (key, value); an emptied value clears the key.
     rows: Vec<(String, String)>,
@@ -26,6 +30,56 @@ pub struct Projects {
     data: Loader<Vec<ProjectRow>>,
     edit: Option<Edit>,
     filter: String,
+}
+
+impl Edit {
+    fn of(r: &ProjectRow) -> Self {
+        Self {
+            node_id: r.node_id.clone(),
+            node_name: r.node_name.clone(),
+            path: r.path.clone(),
+            rows: r
+                .prefs
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            original: r.prefs.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// What is wrong with the new key and its value, if anything.
+    fn new_key_issue(&self) -> &'static str {
+        let (k, v) = (self.new_key.trim(), self.new_value.trim());
+        if k.is_empty() && v.is_empty() {
+            ""
+        } else if k.is_empty() {
+            "Name the new key."
+        } else if v.is_empty() {
+            "Give the new key a value."
+        } else if self.original.contains_key(k) {
+            "That key is already in the list."
+        } else {
+            ""
+        }
+    }
+
+    /// The footer: what will be sent, and whether it can be.
+    fn summary(&self) -> (String, bool) {
+        let issue = self.new_key_issue();
+        if !issue.is_empty() {
+            return (issue.into(), false);
+        }
+        let (set, unset) = diff(self);
+        match set.len() + unset.len() {
+            0 => ("No changes".into(), false),
+            1 => ("1 change, applied when the node reports back".into(), true),
+            n => (
+                format!("{n} changes, applied when the node reports back"),
+                true,
+            ),
+        }
+    }
 }
 
 impl Projects {
@@ -63,11 +117,10 @@ impl Projects {
             kit::empty(ui, icons::FOLDER, "No projects reported by any node");
             return;
         }
-        ui.add(
-            egui::TextEdit::singleline(&mut self.filter)
-                .hint_text(icons::label(icons::FUNNEL, "Filter"))
-                .desired_width(240.0),
-        );
+        Field::search("Filter by node, path or repository")
+            .width(320.0)
+            .text(ui, &mut self.filter);
+        ui.add_space(6.0);
         let f = self.filter.to_lowercase();
         for r in rows.iter().filter(|r| {
             f.is_empty()
@@ -122,18 +175,7 @@ impl Projects {
                             })
                             .clicked()
                         {
-                            self.edit = Some(Edit {
-                                node_id: r.node_id.clone(),
-                                path: r.path.clone(),
-                                rows: r
-                                    .prefs
-                                    .iter()
-                                    .map(|(k, v)| (k.clone(), v.clone()))
-                                    .collect(),
-                                original: r.prefs.clone(),
-                                new_key: String::new(),
-                                new_value: String::new(),
-                            });
+                            self.edit = Some(Edit::of(r));
                         }
                     });
                 });
@@ -146,56 +188,78 @@ impl Projects {
         let Some(e) = &mut self.edit else {
             return;
         };
-        let p = theme::palette(ctx);
-        let mut open = true;
-        let mut send = false;
-        egui::Window::new(icons::label(icons::SLIDERS, "Project overrides"))
-            .collapsible(false)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.label(kit::mono(&e.path, 12.0, p.muted));
-                egui::Grid::new("project_prefs")
-                    .num_columns(2)
-                    .show(ui, |ui| {
-                        for (k, v) in e.rows.iter_mut() {
-                            ui.label(kit::mono(k, 12.0, p.text));
-                            ui.add(egui::TextEdit::singleline(v).hint_text("cleared"));
-                            ui.end_row();
-                        }
-                        ui.add(egui::TextEdit::singleline(&mut e.new_key).hint_text("new.key"));
-                        ui.add(egui::TextEdit::singleline(&mut e.new_value).hint_text("value"));
-                        ui.end_row();
-                    });
-                ui.weak(icons::label(icons::INFO, "An empty value clears the key"));
-                let (set, unset) = diff(e);
-                ui.add_enabled_ui(!(set.is_empty() && unset.is_empty()), |ui| {
-                    if theme::primary_button(
-                        ui,
-                        &icons::label(
-                            icons::PAPER_PLANE_TILT,
-                            &format!("Send {}", set.len() + unset.len()),
-                        ),
-                    )
-                    .on_hover_text("Sent to the node; applied when it reports back")
-                    .clicked()
-                    {
-                        send = true;
-                    }
-                });
-            });
-        if send {
+        let dialog = Dialog::new("project_overrides", icons::SLIDERS, "Project overrides");
+        let act = dialog.show(ctx, |d| {
+            let first = d.opened;
+            d.body(|ui| fields(ui, e, first));
+            let (say, ready) = e.summary();
+            d.foot(
+                Foot::new("Send to node")
+                    .icon(icons::PAPER_PLANE_TILT)
+                    .say(say)
+                    .ready(ready),
+            )
+        });
+        if act == Act::Go {
             let (set, unset) = diff(e);
             let (node, path) = (e.node_id.clone(), e.path.clone());
             model.act(move |m| async move {
                 ov::set_project_prefs(m.core(), &node, &path, &set, &unset, "owner").await?;
                 Ok(Some(Notice::Info("Sent; waiting for the node".into())))
             });
-            open = false;
         }
-        if !open {
+        if act != Act::None {
             self.edit = None;
         }
     }
+}
+
+/// Each key beside its value, then a row for a new one.
+fn fields(ui: &mut egui::Ui, e: &mut Edit, first: bool) {
+    let p = theme::palette(ui.ctx());
+    ui.spacing_mut().item_spacing.y = 10.0;
+    let place = format!("{} · {}", e.node_name, e.path);
+    ui.add(egui::Label::new(kit::mono(&place, 12.0, p.muted)).wrap());
+    let half = ((ui.available_width() - 12.0) / 2.0).floor();
+    let pair = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui, usize)| {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            for side in 0..2 {
+                let layout = egui::Layout::top_down(egui::Align::Min);
+                ui.allocate_ui_with_layout(egui::vec2(half, HEIGHT), layout, |ui| {
+                    ui.set_width(half);
+                    add(ui, side)
+                });
+            }
+        });
+    };
+    for (i, (k, v)) in e.rows.iter_mut().enumerate() {
+        let mut name = None;
+        pair(ui, &mut |ui, side| {
+            if side == 0 {
+                ui.add_space(9.0);
+                let l = ui.add(egui::Label::new(kit::mono(k, 13.0, p.text)).wrap());
+                name = Some(l.id);
+                return;
+            }
+            let out = Field::bare("Cleared")
+                .salt(&*k)
+                .mono()
+                .focus(first && i == 0)
+                .text(ui, v);
+            if let Some(id) = name {
+                out.response.labelled_by(id);
+            }
+        });
+    }
+    pair(ui, &mut |ui, side| {
+        if side == 0 {
+            Field::bare("new.key").mono().text(ui, &mut e.new_key);
+        } else {
+            Field::bare("Value").mono().text(ui, &mut e.new_value);
+        }
+    });
+    help_line(ui, "An empty value clears the key.", p.muted);
 }
 
 /// What the draft changes: keys to set and keys to clear.
@@ -203,10 +267,16 @@ fn diff(e: &Edit) -> (BTreeMap<String, String>, Vec<String>) {
     let mut set = BTreeMap::new();
     let mut unset = Vec::new();
     for (k, v) in &e.rows {
+        // Compared before trimming: a stored blank or padded value nobody
+        // touched is not a change.
+        let was = e.original.get(k).map(String::as_str);
+        if was == Some(v.as_str()) {
+            continue;
+        }
         let v = v.trim();
         if v.is_empty() {
             unset.push(k.clone());
-        } else if e.original.get(k).map(String::as_str) != Some(v) {
+        } else if was != Some(v) {
             set.insert(k.clone(), v.to_string());
         }
     }
@@ -223,22 +293,54 @@ mod tests {
 
     #[test]
     fn diff_sets_changed_and_clears_emptied() {
-        let original: BTreeMap<String, String> = [
-            ("a".to_string(), "1".to_string()),
-            ("b".to_string(), "2".to_string()),
-        ]
-        .into();
-        let e = Edit {
-            node_id: "n".into(),
-            path: "p".into(),
-            rows: vec![("a".into(), "1".into()), ("b".into(), "".into())],
-            original,
-            new_key: "c".into(),
-            new_value: "3".into(),
-        };
+        let mut e = Edit::of(&row(&[("a", "1"), ("b", "2")]));
+        e.rows[1].1.clear();
+        e.new_key = "c".into();
+        e.new_value = " 3 ".into();
         let (set, unset) = diff(&e);
-        assert_eq!(set.len(), 1);
-        assert_eq!(set.get("c").map(String::as_str), Some("3"));
+        assert_eq!(set, BTreeMap::from([("c".to_string(), "3".to_string())]));
         assert_eq!(unset, vec!["b".to_string()]);
+        let (say, ready) = e.summary();
+        assert_eq!(say, "2 changes, applied when the node reports back");
+        assert!(ready);
+    }
+
+    fn row(prefs: &[(&str, &str)]) -> ProjectRow {
+        ProjectRow {
+            node_id: "n".into(),
+            node_name: "build-box".into(),
+            path: "/srv/app".into(),
+            prefs: prefs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            online: true,
+            editable: true,
+            repo: String::new(),
+            reported_at: 0,
+            last_change: None,
+        }
+    }
+
+    #[test]
+    fn opening_and_sending_changes_nothing() {
+        let e = Edit::of(&row(&[("a", "1"), ("blank", ""), ("padded", " x ")]));
+        assert_eq!(diff(&e), (BTreeMap::new(), vec![]));
+        assert_eq!(e.summary(), ("No changes".into(), false));
+        assert_eq!((e.node_id.as_str(), e.path.as_str()), ("n", "/srv/app"));
+        assert_eq!(e.node_name, "build-box");
+    }
+
+    #[test]
+    fn half_a_new_key_is_said_not_dropped() {
+        let mut e = Edit::of(&row(&[("a", "1")]));
+        e.new_key = "b".into();
+        assert_eq!(e.summary(), ("Give the new key a value.".into(), false));
+        e.new_value = "2".into();
+        assert!(e.summary().1);
+        e.new_key = "a".into();
+        assert_eq!(e.new_key_issue(), "That key is already in the list.");
+        e.new_key.clear();
+        assert_eq!(e.summary(), ("Name the new key.".into(), false));
     }
 }

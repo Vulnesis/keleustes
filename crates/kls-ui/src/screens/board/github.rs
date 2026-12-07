@@ -8,7 +8,7 @@ use crate::icons;
 use crate::kit;
 use crate::loader::Loader;
 use crate::model::{Model, Notice};
-use crate::theme::{self, palette};
+use crate::theme::palette;
 use egui::RichText;
 use kls_core::board::{IssueComment, OWNER};
 use kls_store::board::Card;
@@ -123,7 +123,7 @@ pub fn tab(ui: &mut egui::Ui, model: &Model, view: &Loader<IssueView>, card: &Ca
         ));
     });
     ui.horizontal_wrapped(|ui| {
-        if theme::primary_button(ui, &icons::label(icons::ARROWS_CLOCKWISE, "Sync now"))
+        if kit::ghost_button(ui, &icons::label(icons::ARROWS_CLOCKWISE, "Sync now"))
             .on_hover_text("Read the repository's issues again")
             .clicked()
         {
@@ -151,11 +151,7 @@ pub fn tab(ui: &mut egui::Ui, model: &Model, view: &Loader<IssueView>, card: &Ca
             });
         }
     });
-    ui.add_space(4.0);
-    ui.label(kit::caps(
-        &icons::label(icons::CHAT_CIRCLE_DOTS, "Comments"),
-        p.muted,
-    ));
+    super::form::heading(ui, "Comments");
     if v.comments.is_empty() {
         ui.label(RichText::new("None mirrored").color(p.muted));
     }
@@ -181,7 +177,7 @@ fn no_issue(ui: &mut egui::Ui, model: &Model, card: &Card, mirrored: bool) {
     let p = palette(ui.ctx());
     ui.label(RichText::new(icons::label(icons::GITHUB_LOGO, "No issue linked")).color(p.muted));
     if card.repo.is_empty() {
-        ui.label(RichText::new("Set the card's repo to open an issue").color(p.muted));
+        ui.label(RichText::new("Save a repository on the card to open an issue.").color(p.muted));
         return;
     }
     if mirrored {
@@ -194,7 +190,7 @@ fn no_issue(ui: &mut egui::Ui, model: &Model, card: &Card, mirrored: bool) {
             .color(p.muted),
         );
     }
-    if theme::primary_button(ui, &icons::label(icons::PLUS, "Open issue"))
+    if kit::ghost_button(ui, &icons::label(icons::PLUS, "Open issue"))
         .on_hover_text(format!("Mirror the card to a new issue in {}", card.repo))
         .clicked()
     {

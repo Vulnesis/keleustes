@@ -3,9 +3,11 @@
 
 use crate::icons;
 use crate::kit;
+use crate::kit::dialog::{self, Act};
+use crate::kit::field::{self, Field};
 use crate::model::{Model, Notice};
 use crate::theme::palette;
-use egui::RichText;
+use egui::{RichText, vec2};
 use kls_core::board::cards;
 use kls_core::board::{CardPatch, OWNER, STATUSES};
 use kls_store::board::Card;
@@ -87,8 +89,8 @@ impl Group {
     pub const ALL: [Group; 4] = [Group::None, Group::Repo, Group::Workflow, Group::Crew];
     pub fn title(self) -> &'static str {
         match self {
-            Group::None => "No lanes",
-            Group::Repo => "By repo",
+            Group::None => "None",
+            Group::Repo => "By repository",
             Group::Workflow => "By workflow",
             Group::Crew => "By crew",
         }
@@ -97,7 +99,7 @@ impl Group {
 
 /// The swimlane a card sits in.
 pub fn group_key(g: Group, c: &Card, workflows: &[Workflow]) -> String {
-    let or_none = |s: String| if s.is_empty() { "—".to_string() } else { s };
+    let or_none = |s: String| if s.is_empty() { "None".to_string() } else { s };
     match g {
         Group::None => String::new(),
         Group::Repo => or_none(c.repo.clone()),
@@ -138,22 +140,25 @@ pub fn toolbar(
     select: &mut bool,
     cards: &[Card],
 ) {
-    ui.horizontal_wrapped(|ui| {
+    field::bar(ui, |ui| {
         for l in Lens::ALL {
             let n = cards.iter().filter(|c| lens_matches(l, c)).count();
-            if kit::toggle_chip(ui, &format!("{} {n}", l.title()), *lens == l).clicked() {
+            let text = format!("{} {n}", l.title());
+            // Near enough for the line to wrap; the chip sets its own width.
+            let size = vec2(text.len() as f32 * 6.5 + 20.0, 22.0);
+            let chip = field::level(ui, size, |ui| kit::toggle_chip(ui, &text, *lens == l));
+            if chip.clicked() {
                 *lens = l;
             }
         }
         ui.add_space(8.0);
-        egui::ComboBox::from_id_salt("board-group")
-            .selected_text(icons::label(icons::LIST, group.title()))
-            .show_ui(ui, |ui| {
-                for g in Group::ALL {
-                    ui.selectable_value(group, g, g.title());
-                }
-            });
-        ui.checkbox(select, icons::label(icons::CHECKS, "Select"));
+        // Lanes hide nothing, so they never show as an active filter.
+        let now = *group;
+        Field::new("Lanes").filter(ui, group, &now, &Group::ALL.map(|g| (g, g.title())));
+        ui.add_space(8.0);
+        field::level(ui, vec2(140.0, 20.0), |ui| {
+            Field::new("Select cards").switch(ui, select)
+        });
     });
 }
 
@@ -164,96 +169,104 @@ pub fn bulk_bar(
     selected: &mut HashSet<String>,
     workflows: &[Workflow],
     send_wf: &mut String,
+    deleting: &mut bool,
 ) {
     if selected.is_empty() {
+        *deleting = false;
         return;
     }
     let p = palette(ui.ctx());
     let ids: Vec<String> = selected.iter().cloned().collect();
     kit::card(ui).inner_margin(8).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(format!("{} selected", ids.len()))
-                    .strong()
-                    .color(p.gold_text),
-            );
-            ui.menu_button(icons::label(icons::ARROW_RIGHT, "Move"), |ui| {
-                for s in STATUSES {
-                    if ui.button(s).clicked() {
-                        let (ids, to) = (ids.clone(), s.to_string());
-                        model.act(move |m| async move {
-                            let core = m.core();
-                            for id in ids {
-                                if let Some(c) = core.card(&id).await? {
-                                    core.move_card(&c.id, c.version, &to, OWNER).await?;
-                                }
+        field::bar(ui, |ui| {
+            field::level(ui, vec2(350.0, 20.0), |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("{} selected", ids.len()))
+                            .strong()
+                            .color(p.gold_text),
+                    );
+                    ui.menu_button(icons::label(icons::ARROW_RIGHT, "Move"), |ui| {
+                        for s in STATUSES {
+                            if ui.button(s).clicked() {
+                                let (ids, to) = (ids.clone(), s.to_string());
+                                model.act(move |m| async move {
+                                    let core = m.core();
+                                    for id in ids {
+                                        if let Some(c) = core.card(&id).await? {
+                                            core.move_card(&c.id, c.version, &to, OWNER).await?;
+                                        }
+                                    }
+                                    Ok(None)
+                                });
+                                ui.close();
                             }
-                            Ok(None)
-                        });
-                        ui.close();
-                    }
-                }
-            });
-            ui.menu_button(icons::label(icons::FLAG, "Priority"), |ui| {
-                for pr in (kls_core::board::PRIORITY_MIN..=kls_core::board::PRIORITY_MAX).rev() {
-                    if ui.button(pr.to_string()).clicked() {
+                        }
+                    });
+                    ui.menu_button(icons::label(icons::FLAG, "Priority"), |ui| {
+                        for pr in
+                            (kls_core::board::PRIORITY_MIN..=kls_core::board::PRIORITY_MAX).rev()
+                        {
+                            if ui.button(pr.to_string()).clicked() {
+                                let ids = ids.clone();
+                                model.act(move |m| async move {
+                                    let core = m.core();
+                                    for id in ids {
+                                        if let Some(c) = core.card(&id).await? {
+                                            let p = CardPatch {
+                                                priority: Some(pr),
+                                                ..Default::default()
+                                            };
+                                            core.update_card(&c.id, c.version, p, OWNER).await?;
+                                        }
+                                    }
+                                    Ok(None)
+                                });
+                                ui.close();
+                            }
+                        }
+                    });
+                    if kit::ghost_button(ui, &icons::label(icons::LOCK_SIMPLE, "Release claims"))
+                        .clicked()
+                    {
                         let ids = ids.clone();
                         model.act(move |m| async move {
                             let core = m.core();
+                            let mut n = 0;
                             for id in ids {
-                                if let Some(c) = core.card(&id).await? {
-                                    let p = CardPatch {
-                                        priority: Some(pr),
-                                        ..Default::default()
-                                    };
-                                    core.update_card(&c.id, c.version, p, OWNER).await?;
+                                if let Some(c) = core.card(&id).await?
+                                    && cards::claim(&c).is_claimed()
+                                {
+                                    core.release_card_claim(&c.id, c.version, OWNER).await?;
+                                    n += 1;
                                 }
                             }
-                            Ok(None)
+                            Ok(Some(Notice::Info(format!("Released {n}"))))
                         });
-                        ui.close();
                     }
-                }
-            });
-            if kit::ghost_button(ui, &icons::label(icons::LOCK_SIMPLE, "Release claims")).clicked()
-            {
-                let ids = ids.clone();
-                model.act(move |m| async move {
-                    let core = m.core();
-                    let mut n = 0;
-                    for id in ids {
-                        if let Some(c) = core.card(&id).await?
-                            && cards::claim(&c).is_claimed()
-                        {
-                            core.release_card_claim(&c.id, c.version, OWNER).await?;
-                            n += 1;
-                        }
-                    }
-                    Ok(Some(Notice::Info(format!("Released {n}"))))
                 });
-            }
+            });
             let live: Vec<&Workflow> = workflows
                 .iter()
                 .filter(|w| w.status == "published" && w.enabled)
                 .collect();
             if !live.is_empty() {
-                egui::ComboBox::from_id_salt("bulk-send-wf")
-                    .selected_text(
-                        live.iter()
-                            .find(|w| w.id == *send_wf)
-                            .map(|w| w.name.clone())
-                            .unwrap_or_else(|| "Workflow".into()),
-                    )
-                    .show_ui(ui, |ui| {
-                        for w in &live {
-                            ui.selectable_value(send_wf, w.id.clone(), &w.name);
-                        }
-                    });
-                if ui
-                    .add_enabled_ui(!send_wf.is_empty(), |ui| {
+                let options: Vec<(&str, &str)> = live
+                    .iter()
+                    .map(|w| (w.id.as_str(), w.name.as_str()))
+                    .collect();
+                Field::bare("Choose a workflow")
+                    .width(200.0)
+                    .select(ui, send_wf, &options);
+                // One picked earlier may have been turned off since.
+                let picked = live.iter().any(|w| w.id == *send_wf);
+                let send = field::level(ui, vec2(70.0, 20.0), |ui| {
+                    ui.add_enabled_ui(picked, |ui| {
                         kit::ghost_button(ui, &icons::label(icons::PLAY, "Send"))
                     })
                     .inner
+                });
+                if send
                     .on_hover_text("One run per card; cards without a repository are skipped")
                     .clicked()
                 {
@@ -295,32 +308,52 @@ pub fn bulk_bar(
                     });
                 }
             }
-            if kit::danger_button(ui, &icons::label(icons::TRASH, "Delete")).clicked() {
-                let ids = ids.clone();
-                model.act(move |m| async move {
-                    let core = m.core();
-                    for id in ids {
-                        if let Some(c) = core.card(&id).await?
-                            && !c.deleted
-                        {
-                            core.delete_card(&c.id, c.version, OWNER).await?;
-                        }
+            field::level(ui, vec2(150.0, 20.0), |ui| {
+                ui.horizontal(|ui| {
+                    if kit::danger_button(ui, &icons::label(icons::TRASH, "Delete")).clicked() {
+                        *deleting = true;
                     }
-                    Ok(Some(Notice::Info("Deleted".into())))
+                    if kit::ghost_button(ui, &icons::label(icons::X, "Clear")).clicked() {
+                        selected.clear();
+                    }
                 });
-                selected.clear();
-            }
-            if kit::ghost_button(ui, &icons::label(icons::X, "Clear")).clicked() {
-                selected.clear();
-            }
+            });
         });
     });
+    if !*deleting {
+        return;
+    }
+    let (title, verb) = match ids.len() {
+        1 => ("Delete this card?".to_string(), "Delete card"),
+        n => (format!("Delete {n} cards?"), "Delete cards"),
+    };
+    match dialog::confirm(ui.ctx(), "bulk_delete", icons::TRASH, &title, verb, |ui| {
+        ui.label("They leave the board for everyone.");
+    }) {
+        Act::Go => {
+            model.act(move |m| async move {
+                let core = m.core();
+                for id in ids {
+                    if let Some(c) = core.card(&id).await?
+                        && !c.deleted
+                    {
+                        core.delete_card(&c.id, c.version, OWNER).await?;
+                    }
+                }
+                Ok(Some(Notice::Info("Deleted".into())))
+            });
+            selected.clear();
+            *deleting = false;
+        }
+        Act::Close => *deleting = false,
+        _ => {}
+    }
 }
 
 /// The assign sheet: route the card to a worker or crew (its claim list
 /// and labels), or assign a person.
 pub fn assign_menu(ui: &mut egui::Ui, model: &Model, card: &Card, saved: &[String]) {
-    ui.menu_button(icons::label(icons::USER_PLUS, "Assign"), |ui| {
+    ui.menu_button(icons::label(icons::USER_PLUS, "Route to a worker"), |ui| {
         egui::ScrollArea::vertical()
             .max_height(320.0)
             .show(ui, |ui| {
@@ -435,6 +468,6 @@ mod tests {
         }];
         assert_eq!(group_key(Group::Workflow, &c, &wf), "Fix");
         assert_eq!(group_key(Group::Crew, &c, &wf), "belai:builder");
-        assert_eq!(group_key(Group::Repo, &b, &wf), "—");
+        assert_eq!(group_key(Group::Repo, &b, &wf), "None");
     }
 }
