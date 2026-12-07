@@ -1,27 +1,46 @@
 //! Provider Vault screen. Owner: governance workstream.
 //!
-//! Provider keys by provider, each with its test chip (untested / testing /
-//! accepted / refused HTTP N / unreachable), integrity state and actions
-//! (re-test, edit label, rotate, delete); the grant log and the vault
-//! activity log. A key test is an indicator only: saving never waits for
-//! it and is never refused because of it.
+//! Keys in one table with the chosen key's facts and actions beside it, the
+//! providers below; then the grant log, MCP bindings, connector secrets and
+//! the vault activity log. A key test is an indicator only: saving never
+//! waits for it and is never refused because of it.
+
+mod access;
+mod connector;
+mod key;
+mod lineage;
+mod mcp;
+mod provider;
+mod table;
 
 use crate::fmt;
 use crate::icons;
 use crate::kit;
+use crate::kit::dialog::{self, Act};
+use crate::kit::field::{Field, help_line, weight};
 use crate::loader::Loader;
 use crate::model::{Model, Notice};
 use crate::theme;
-use egui_extras::{Column, TableBuilder};
+use access::{AccessForm, NodeName, expires, node_name, nodes_of};
+use connector::ConnectorForm;
+use egui::{Align, Layout, RichText, vec2};
+use key::KeyForm;
+use kls_core::gateway::McpBinding;
 use kls_core::vault::{
-    self as v, ProbeResult, ProbeState, Provider, SecretMeta, SecretString, SecretVersion,
-    VaultActivity, VaultView, connectors, kiro, probe,
+    self as v, ProbeResult, ProbeState, Provider, SecretMeta, SecretString, VaultActivity,
+    VaultView, connectors, probe,
 };
+use lineage::History;
+use mcp::McpTab;
+use provider::ProviderForm;
 use std::sync::{Arc, Mutex};
+use table::{Col, Pick};
 
 pub const READY: bool = true;
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+const DAY_MS: i64 = 86_400_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 enum Tab {
     #[default]
     Keys,
@@ -31,7 +50,7 @@ enum Tab {
     Activity,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 enum Filter {
     #[default]
     All,
@@ -43,126 +62,120 @@ enum Filter {
 type Slot<T> = Arc<Mutex<Option<T>>>;
 /// A save's outcome: on failure the reason and the typed value back.
 type SaveResult = Result<(), (String, Option<SecretString>)>;
-/// A key's lineage as it loads.
-type Versions = Result<Vec<SecretVersion>, String>;
 
-/// The add / rotate / label form. The typed value stays only until the save
-/// succeeds; on an error it comes back so nothing typed is lost.
-#[derive(Default)]
-struct KeyForm {
-    rotate_id: Option<String>,
-    label_only: Option<String>,
-    provider: String,
-    env: String,
-    label: String,
-    label_touched: bool,
-    value: String,
-    reveal: bool,
-    saving: Option<Slot<SaveResult>>,
-    error: Option<String>,
-    /// The in-dialog test of the typed value (never gates Save).
-    test: Option<Slot<ProbeResult>>,
-    tested: Option<ProbeResult>,
-    /// (provider, value length) the test ran for; a change clears it.
-    tested_for: (String, usize),
-    /// A generic env-var secret instead of a provider key.
-    env_kind: bool,
-    /// Lifetime in days (0: never expires).
-    expiry_days: i64,
-    /// Nodes that may receive it (empty: every node).
-    nodes: Vec<String>,
-    /// A Kiro credential: a sign-in (JSON) or, with `kiro_api`, a kiro-cli
-    /// API key.
-    kiro: bool,
-    kiro_api: bool,
-    /// A sign-in file to open, and where the typed value came from.
-    kiro_path: String,
-    kiro_source: &'static str,
+/// Something about to be taken away, and what to call it.
+#[derive(Clone, Debug, PartialEq)]
+enum Confirm {
+    Secret(SecretMeta),
+    /// A provider and how many keys it leaves behind.
+    Provider(Provider, usize),
+    Connector(connectors::Connector),
+    /// A grant's id and its providers.
+    Grant(String, String),
+    Unbind(McpBinding),
 }
 
-enum Confirm {
-    Secret(String, String),
-    Provider(String),
-    Connector(String, String),
+impl Confirm {
+    /// Icon, title, verb and what is lost.
+    fn words(&self) -> (&'static str, String, &'static str, String) {
+        match self {
+            Confirm::Secret(k) => (
+                icons::TRASH,
+                format!("Delete {}?", key_title(k)),
+                "Delete key",
+                format!(
+                    "{} is removed from the vault with its history. It cannot be restored. A copy already sent to a node is not recalled.",
+                    k.env
+                ),
+            ),
+            Confirm::Provider(p, n) => (
+                icons::TRASH,
+                format!("Delete {}?", p.name),
+                "Delete provider",
+                match n {
+                    0 => "Its settings are removed.".into(),
+                    1 => "Its settings are removed. Its key stays in the vault.".into(),
+                    n => format!("Its settings are removed. Its {n} keys stay in the vault."),
+                },
+            ),
+            Confirm::Connector(c) => (
+                icons::PROHIBIT,
+                format!("Revoke {}?", connector_title(c)),
+                "Revoke connector",
+                if c.used_by.is_empty() {
+                    "It is removed from the vault. What uses it stops working.".into()
+                } else {
+                    format!(
+                        "It is removed from the vault. What uses it stops working: {}.",
+                        c.used_by.join(", ")
+                    )
+                },
+            ),
+            Confirm::Grant(_, providers) => (
+                icons::PROHIBIT,
+                "Revoke this grant?".into(),
+                "Revoke grant",
+                format!(
+                    "The grant for {providers} is marked revoked. A key already sent to a node is not recalled: rotate it to cut it off."
+                ),
+            ),
+            Confirm::Unbind(b) => (
+                icons::LINK,
+                format!("Unbind {}:{}?", b.server, b.key),
+                "Unbind",
+                format!(
+                    "New sessions no longer get {} for this server. The secret stays in the vault.",
+                    b.secret
+                ),
+            ),
+        }
+    }
+
+    async fn run(self, core: &kls_core::Core) -> anyhow::Result<Option<Notice>> {
+        let mut said = None;
+        match self {
+            Confirm::Secret(k) => {
+                v::delete_secret(core, &k.id).await?;
+            }
+            Confirm::Provider(p, _) => {
+                v::delete_provider(core, &p.id).await?;
+            }
+            Confirm::Connector(c) => {
+                connectors::revoke(core, &c.meta.id).await?;
+            }
+            Confirm::Grant(id, _) => {
+                v::revoke_grant(core, &id).await?;
+                said = Some(Notice::Info("Grant revoked".into()));
+            }
+            Confirm::Unbind(b) => {
+                kls_core::sessions::start::mcp_unbind(core, &b.server, &b.key, &mcp::origin())
+                    .await?;
+                said = Some(Notice::Info("Unbound".into()));
+            }
+        }
+        Ok(said)
+    }
 }
 
 pub struct Screen {
     data: Loader<VaultView>,
     tab: Tab,
     filter: Filter,
+    /// The key shown beside the table, and whether to scroll to it.
+    chosen: Option<String>,
+    scroll: bool,
+    /// Key ids as listed. Kept while a test runs, so rows do not jump.
+    order: Vec<String>,
     key_form: Option<KeyForm>,
-    provider_form: Option<(Provider, String)>,
+    provider_form: Option<ProviderForm>,
     confirm: Option<Confirm>,
-    focus_key: Option<String>,
     access: Option<AccessForm>,
-    /// A key's lineage window and its versions as they load.
-    lineage: Option<(SecretMeta, Slot<Versions>)>,
+    history: Option<History>,
     /// MCP secret bindings (#26).
     mcp: McpTab,
     /// Connector secrets and what opened each.
     connectors: Loader<Vec<connectors::Connector>>,
     connector_form: Option<ConnectorForm>,
-}
-
-/// Expiry, nodes and auto-rotation of one key.
-struct AccessForm {
-    id: String,
-    provider: String,
-    /// Preset lifetime in days from now (0: never), unless `custom` is set.
-    days: i64,
-    /// A custom expiry: a date, a date and time, or 30d.
-    custom: String,
-    nodes: Vec<String>,
-    /// Auto-rotate every N days (0: never); mintable providers only.
-    rotate_days: String,
-    error: Option<String>,
-}
-
-/// The add / replace form of a connector secret. Typed values move into
-/// zeroizing buffers on Save; a failed save asks for them again.
-#[derive(Default)]
-struct ConnectorForm {
-    replace_id: Option<String>,
-    kind: String,
-    name: String,
-    label: String,
-    /// One (field, typed value) per field of the kind.
-    fields: Vec<(String, String)>,
-    reveal: bool,
-    saving: Option<Slot<SaveResult>>,
-    error: Option<String>,
-}
-
-impl ConnectorForm {
-    fn new(kind: &str, existing: Option<&connectors::Connector>) -> Self {
-        let k = connectors::kind(kind);
-        Self {
-            replace_id: existing.map(|c| c.meta.id.clone()),
-            kind: kind.into(),
-            name: existing.map(|c| c.name.clone()).unwrap_or_default(),
-            fields: k
-                .map(|k| {
-                    k.fields
-                        .iter()
-                        .chain(k.optional)
-                        .map(|f| (f.to_string(), String::new()))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            ..Default::default()
-        }
-    }
-
-    /// The core check of what is typed (the same `connectors::encode` the
-    /// save runs), or `None` when it would save.
-    fn rule(&self) -> Option<String> {
-        let fields: Vec<(String, SecretString)> = self
-            .fields
-            .iter()
-            .map(|(k, v)| (k.clone(), SecretString::new(v.as_str())))
-            .collect();
-        connectors::encode(&self.kind, &fields).err()
-    }
 }
 
 /// The provider's mark (a Phosphor glyph from the embedded font).
@@ -183,12 +196,6 @@ pub fn provider_logo(id: &str) -> &'static str {
     }
 }
 
-const AUTH: [(&str, &str); 3] = [
-    ("bearer", "Authorization: Bearer"),
-    ("x-api-key", "x-api-key"),
-    ("x-goog-api-key", "x-goog-api-key"),
-];
-
 impl Screen {
     pub fn new(model: &Model) -> Self {
         let data = Loader::new(model, &["vault.", "budget.provider"], |core| async move {
@@ -198,12 +205,14 @@ impl Screen {
             data,
             tab: Tab::default(),
             filter: Filter::default(),
+            chosen: None,
+            scroll: false,
+            order: Vec::new(),
             key_form: None,
             provider_form: None,
             confirm: None,
-            focus_key: None,
             access: None,
-            lineage: None,
+            history: None,
             mcp: McpTab::new(model),
             connectors: Loader::new(model, &["vault."], |core| async move {
                 connectors::list(&core).await
@@ -219,96 +228,23 @@ impl Screen {
             "grants" => self.tab = Tab::Grants,
             "mcp" => self.tab = Tab::Mcp,
             "connectors" => self.tab = Tab::Connectors,
-            "add" => self.key_form = Some(KeyForm::default()),
+            "add" => self.key_form = Some(KeyForm::add("")),
             id if id.starts_with("add:") || id.starts_with("key:") => {
                 self.tab = Tab::Keys;
                 let p = id.split_once(':').map(|(_, p)| p).unwrap_or("");
-                self.key_form = Some(KeyForm {
-                    provider: p.to_string(),
-                    ..Default::default()
-                });
+                self.key_form = Some(KeyForm::add(p));
             }
             id => {
                 self.tab = Tab::Keys;
-                self.focus_key = Some(id.to_string());
+                self.chosen = Some(id.to_string());
+                self.scroll = true;
             }
         }
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, model: &Model) {
         let p = theme::palette(ui.ctx());
-        let mut add = false;
-        let mut new_provider = false;
-        let mut test_all = false;
-        let mut check_all = false;
-        let mut as_code = false;
-        kit::page_header(ui, icons::LOCK_SIMPLE, "Vault", |ui| {
-            add = theme::primary_button(ui, &icons::label(icons::KEY, "Add key")).clicked();
-            new_provider = kit::ghost_button(ui, &icons::label(icons::PLUS, "Provider")).clicked();
-            test_all = kit::ghost_button(ui, &icons::label(icons::PLUGS_CONNECTED, "Test all"))
-                .on_hover_text("One free request per key, in the background")
-                .clicked();
-            as_code = kit::ghost_button(ui, &icons::label(icons::CODE, "As code"))
-                .on_hover_text("Every entry as YAML, never the values")
-                .clicked();
-            check_all = kit::ghost_button(ui, &icons::label(icons::SHIELD_CHECK, "Run checks"))
-                .on_hover_text("Each key opens with the master key and matches its fingerprint")
-                .clicked();
-            ui.add_space(8.0);
-            for (t, icon, label) in [
-                (Tab::Activity, icons::SCROLL, "Activity"),
-                (Tab::Connectors, icons::PLUGS_CONNECTED, "Connectors"),
-                (Tab::Mcp, icons::PLUG, "MCP"),
-                (Tab::Grants, icons::FINGERPRINT, "Grants"),
-                (Tab::Keys, icons::KEY, "Keys"),
-            ] {
-                if kit::tab(ui, &icons::label(icon, label), self.tab == t).clicked() {
-                    self.tab = t;
-                }
-            }
-        });
-        if add {
-            self.key_form = Some(KeyForm::default());
-        }
-        if new_provider {
-            self.provider_form = Some((
-                Provider {
-                    factory: true,
-                    probe_auth: "bearer".into(),
-                    ..Default::default()
-                },
-                String::new(),
-            ));
-        }
-        if test_all {
-            model.act(|m| async move {
-                let n = probe::test_all(m.core()).await?;
-                Ok(Some(Notice::Info(format!("Tested {n} keys"))))
-            });
-        }
-        if as_code {
-            model.act(|m| async move {
-                let yaml = v::entries_as_code(m.core()).await?;
-                let dir = m.core().data_dir().join("exports");
-                std::fs::create_dir_all(&dir)?;
-                let path = dir.join("vault-entries.yaml");
-                std::fs::write(&path, yaml)?;
-                Ok(Some(Notice::Info(format!(
-                    "Entries (no values) in {}",
-                    path.display()
-                ))))
-            });
-        }
-        if check_all {
-            model.act(|m| async move {
-                let (ok, bad) = v::verify_all(m.core()).await?;
-                Ok(Some(if bad == 0 {
-                    Notice::Info(format!("{ok} keys verified"))
-                } else {
-                    Notice::Error(format!("{bad} keys failed the check, {ok} verified"))
-                }))
-            });
-        }
+        self.header(ui, model);
         let view = match self.data.get() {
             None => {
                 ui.spinner();
@@ -320,241 +256,322 @@ impl Screen {
             }
             Some(Ok(v)) => v,
         };
-        if let Some(w) = &view.vault_warning {
-            kit::chip(ui, &icons::label(icons::WARNING, w), p.amber);
-            ui.add_space(6.0);
-        }
-        if let Some(e) = &view.vault_error {
-            kit::chip(ui, &icons::label(icons::X_CIRCLE, e), p.red);
-            ui.add_space(6.0);
-        }
-        stats(ui, &view);
-        ui.add_space(12.0);
         egui::ScrollArea::vertical()
             .id_salt("vault_page")
             .auto_shrink([false, false])
-            .show(ui, |ui| match self.tab {
-                Tab::Keys => self.keys(ui, model, &view),
-                Tab::Grants => grants(ui, model, &view),
-                Tab::Mcp => self.mcp.ui(ui, model, &view),
-                Tab::Connectors => self.connectors_tab(ui),
-                Tab::Activity => self.activity(ui, &view),
+            .show(ui, |ui| {
+                if let Some(w) = &view.vault_warning {
+                    help_line(ui, &icons::label(icons::WARNING, w), p.amber);
+                    ui.add_space(6.0);
+                }
+                if let Some(e) = &view.vault_error {
+                    help_line(ui, &icons::label(icons::X_CIRCLE, e), p.red);
+                    ui.add_space(6.0);
+                }
+                stats(ui, &view);
+                ui.add_space(18.0);
+                Field::bare("Vault view").segments(
+                    ui,
+                    &mut self.tab,
+                    &[
+                        (Tab::Keys, "Keys"),
+                        (Tab::Grants, "Grants"),
+                        (Tab::Mcp, "MCP"),
+                        (Tab::Connectors, "Connectors"),
+                        (Tab::Activity, "Activity"),
+                    ],
+                );
+                ui.add_space(12.0);
+                match self.tab {
+                    Tab::Keys => self.keys(ui, model, &view),
+                    Tab::Grants => {
+                        if let Some(c) = grants(ui, &view) {
+                            self.confirm = Some(c);
+                        }
+                    }
+                    Tab::Mcp => {
+                        if let Some(b) = self.mcp.ui(ui, &view) {
+                            self.confirm = Some(Confirm::Unbind(b));
+                        }
+                    }
+                    Tab::Connectors => self.connectors_tab(ui),
+                    Tab::Activity => self.activity(ui, &view),
+                }
+                ui.add_space(16.0);
             });
         let ctx = ui.ctx().clone();
-        self.key_dialog(&ctx, model, &view);
-        self.provider_dialog(&ctx, model);
-        self.confirm_dialog(&ctx, model);
-        self.access_dialog(&ctx, model);
-        self.lineage_dialog(&ctx, model);
-        self.connector_dialog(&ctx, model);
+        self.dialogs(&ctx, model, &view);
         // A test under way shows a spinner; repaint until it settles.
-        let now = kls_store::now_ms();
-        if view
-            .secrets
-            .iter()
-            .any(|s| probe::effective(s, now).state == ProbeState::Testing)
-        {
+        if testing(&view, kls_store::now_ms()) {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+    }
+
+    fn header(&mut self, ui: &mut egui::Ui, model: &Model) {
+        // Laid out from the right, so the main action is first.
+        kit::page_header(ui, icons::LOCK_SIMPLE, "Vault", |ui| {
+            if theme::primary_button(ui, &icons::label(icons::PLUS, "Add key")).clicked() {
+                self.key_form = Some(KeyForm::add(""));
+            }
+            if kit::ghost_button(ui, "Add provider").clicked() {
+                self.provider_form = Some(ProviderForm::add());
+            }
+            if kit::ghost_button(ui, "As code")
+                .on_hover_text("Every entry as YAML, never the values")
+                .clicked()
+            {
+                model.act(|m| async move {
+                    let yaml = v::entries_as_code(m.core()).await?;
+                    let dir = m.core().data_dir().join("exports");
+                    std::fs::create_dir_all(&dir)?;
+                    let path = dir.join("vault-entries.yaml");
+                    std::fs::write(&path, yaml)?;
+                    Ok(Some(Notice::Info(format!(
+                        "Entries (no values) in {}",
+                        path.display()
+                    ))))
+                });
+            }
+            if kit::ghost_button(ui, "Run checks")
+                .on_hover_text("Each key opens with the master key and matches its fingerprint")
+                .clicked()
+            {
+                model.act(|m| async move {
+                    let (ok, bad) = v::verify_all(m.core()).await?;
+                    Ok(Some(if bad == 0 {
+                        Notice::Info(format!("{ok} keys verified"))
+                    } else {
+                        Notice::Error(format!("{bad} keys failed the check, {ok} verified"))
+                    }))
+                });
+            }
+            if kit::ghost_button(ui, "Test all")
+                .on_hover_text("One free request per key, in the background")
+                .clicked()
+            {
+                model.act(|m| async move {
+                    let n = probe::test_all(m.core()).await?;
+                    Ok(Some(Notice::Info(format!("Tested {n} keys"))))
+                });
+            }
+        });
+    }
+
+    fn dialogs(&mut self, ctx: &egui::Context, model: &Model, view: &VaultView) {
+        if let Some(f) = &mut self.key_form
+            && f.show(ctx, model, view)
+        {
+            self.key_form = None;
+        }
+        if let Some(f) = &mut self.provider_form
+            && f.show(ctx, model, view)
+        {
+            self.provider_form = None;
+        }
+        if let Some(f) = &mut self.access
+            && f.show(ctx, model, view)
+        {
+            self.access = None;
+        }
+        if let Some(h) = &mut self.history
+            && h.show(ctx, model)
+        {
+            self.history = None;
+        }
+        if let Some(f) = &mut self.connector_form {
+            let held = match self.connectors.get() {
+                Some(Ok(l)) => l,
+                _ => Vec::new(),
+            };
+            if f.show(ctx, model, &held) {
+                self.connector_form = None;
+                self.connectors.reload();
+            }
+        }
+        self.mcp.dialog(ctx, model, view);
+        if let Some(c) = &self.confirm {
+            let p = theme::palette(ctx);
+            let (icon, title, verb, body) = c.words();
+            let act = dialog::confirm(ctx, "vault_confirm", icon, &title, verb, |ui| {
+                ui.label(RichText::new(body).size(14.0).color(p.text));
+            });
+            if act != Act::None
+                && let Some(c) = self.confirm.take()
+                && act == Act::Go
+            {
+                model.act(move |m| async move { c.run(m.core()).await });
+            }
         }
     }
 
     // ---- keys --------------------------------------------------------------
 
     fn keys(&mut self, ui: &mut egui::Ui, model: &Model, view: &VaultView) {
-        let p = theme::palette(ui.ctx());
-        let mut act: Option<KeyAct> = None;
-        for pr in &view.providers {
-            let keys: Vec<_> = view
-                .secrets
-                .iter()
-                .filter(|s| s.provider == pr.id)
-                .collect();
-            kit::section(
-                ui,
-                provider_logo(&pr.id),
-                &pr.name,
-                false,
-                |ui| {
-                    ui.menu_button(icons::DOTS_THREE, |ui| {
-                        if ui
-                            .button(icons::label(icons::PENCIL_SIMPLE, "Edit"))
-                            .clicked()
-                        {
-                            self.provider_form = Some((pr.clone(), pr.models.join(", ")));
-                            ui.close();
-                        }
-                        if ui.button(icons::label(icons::TRASH, "Delete")).clicked() {
-                            self.confirm = Some(Confirm::Provider(pr.id.clone()));
-                            ui.close();
-                        }
-                    })
-                    .response
-                    .on_hover_text("More");
-                    if kit::ghost_button(ui, &icons::label(icons::KEY, "Add key")).clicked() {
-                        self.key_form = Some(KeyForm {
-                            provider: pr.id.clone(),
-                            env: pr.env.clone(),
-                            ..Default::default()
-                        });
-                    }
-                    if pr.factory {
-                        kit::chip(ui, &icons::label(icons::CHECK, "Factory"), p.green)
-                            .on_hover_text("Factory work may use this provider");
-                    } else {
-                        kit::chip(ui, &icons::label(icons::PROHIBIT, "Factory off"), p.amber);
-                    }
-                    if probe::target(pr).is_none() {
-                        kit::chip(ui, &icons::label(icons::MINUS, "No test"), p.muted)
-                            .on_hover_text("Set a test address on the provider");
-                    }
-                    ui.label(kit::mono(&pr.id, 12.0, p.muted));
-                },
-                |ui| {
-                    if keys.is_empty() {
-                        ui.label(
-                            egui::RichText::new(icons::label(icons::KEY, "No key")).color(p.muted),
-                        )
-                        .on_hover_text("Nodes use their own configuration");
-                    }
-                    for k in keys {
-                        kit::hline_full(ui, p.line);
-                        let focused = self.focus_key.as_deref() == Some(k.id.as_str());
-                        if let Some(a) = key_row(ui, k, &pr.name, focused) {
-                            act = Some(a);
-                        }
-                    }
-                },
-            );
-            ui.add_space(12.0);
+        let now = kls_store::now_ms();
+        if self.order.is_empty() || !testing(view, now) {
+            self.order = listed(view, now);
         }
-        let orphans: Vec<_> = view
-            .secrets
-            .iter()
-            .filter(|s| !view.providers.iter().any(|p| p.id == s.provider))
-            .filter(|s| connectors::kind_of(&s.provider).is_none())
-            .collect();
-        if !orphans.is_empty() {
-            kit::section(
+        let mut rows: Vec<&SecretMeta> = keys_of(view).collect();
+        rows.sort_by_key(|k| {
+            let at = self.order.iter().position(|id| *id == k.id);
+            at.unwrap_or(usize::MAX)
+        });
+        if rows.is_empty() {
+            kit::empty(
                 ui,
                 icons::KEY,
-                "Keys without a provider",
-                false,
-                |_| {},
-                |ui| {
-                    for (i, k) in orphans.into_iter().enumerate() {
-                        if i > 0 {
-                            kit::hline_full(ui, p.line);
-                        }
-                        if let Some(a) = key_row(ui, k, &k.provider, false) {
-                            act = Some(a);
-                        }
-                    }
-                },
+                "No keys. Nodes use their own configuration.",
             );
+        } else {
+            let at = rows
+                .iter()
+                .position(|k| self.chosen.as_ref() == Some(&k.id))
+                .unwrap_or(0);
+            // Held by id: the row order changes when a test fails.
+            self.chosen = Some(rows[at].id.clone());
+            let pick = Pick {
+                row: Some(at),
+                scroll: std::mem::take(&mut self.scroll),
+                names: rows.iter().map(|k| key_title(k).to_string()).collect(),
+            };
+            let nodes = nodes_of(model);
+            let mut act = None;
+            let split = kit::Split::new(520.0, 340.0, kit::Widths::Second(0.0)).gap(20.0);
+            // Beside the card there is room under the keys; stacked, the
+            // card stays next to its table.
+            let beside = split.widths(ui.available_width()).is_some();
+            split.show(ui, |ui, side| {
+                if side == 0 {
+                    if let Some(i) = key_table(ui, &rows, view, &pick, now) {
+                        self.chosen = Some(rows[i].id.clone());
+                    }
+                    if beside {
+                        self.providers(ui, view);
+                    }
+                } else if let Some(a) = key_card(ui, rows[at], view, &nodes, now) {
+                    act = Some(a);
+                }
+            });
+            if let Some(a) = act {
+                self.key_act(a, rows[at].clone(), model);
+            }
+            if beside {
+                return;
+            }
         }
+        self.providers(ui, view);
+    }
+
+    fn key_act(&mut self, act: KeyAct, k: SecretMeta, model: &Model) {
+        let id = k.id.clone();
         match act {
-            Some(KeyAct::Test(k)) => {
-                let id = k.id.clone();
-                model.act(move |m| async move {
-                    probe::probe_stored(m.core(), &id, "owner").await?;
-                    Ok(None)
-                });
-            }
-            Some(KeyAct::Check(k)) => {
-                let id = k.id.clone();
-                model.act(move |m| async move {
-                    let e = v::verify_secret(m.core(), &id).await?;
-                    Ok(Some(if e.is_empty() {
-                        Notice::Info("Key verified".into())
-                    } else {
-                        Notice::Error(format!("Check failed: {e}"))
-                    }))
-                });
-            }
-            Some(KeyAct::Access(k)) => {
-                let days = k
-                    .expires_at
-                    .map(|e| ((e - kls_store::now_ms()).max(0) + 86_399_999) / 86_400_000)
-                    .unwrap_or(0);
-                self.access = Some(AccessForm {
-                    id: k.id.clone(),
-                    provider: k.provider.clone(),
-                    days,
-                    custom: String::new(),
-                    nodes: k.nodes.clone(),
-                    rotate_days: k.rotate_every_days.to_string(),
-                    error: None,
-                });
-            }
-            Some(KeyAct::Lineage(k)) => {
-                let slot: Slot<Versions> = Default::default();
-                let (s2, id) = (slot.clone(), k.id.clone());
-                model.act(move |m| async move {
-                    let r = v::lineage::versions(m.core(), &id)
-                        .await
-                        .map_err(|e| format!("{e:#}"));
-                    *s2.lock().unwrap() = Some(r);
-                    Ok(None)
-                });
-                self.lineage = Some((k, slot));
-            }
-            Some(KeyAct::ApplyModels(k)) => {
-                let id = k.id.clone();
-                model.act(move |m| async move {
-                    let added = probe::apply_discovered_models(m.core(), &id).await?;
-                    Ok(Some(Notice::Info(if added.is_empty() {
-                        "Models already listed".into()
-                    } else {
-                        format!("{} models added", added.len())
-                    })))
-                });
-            }
-            Some(KeyAct::Label(k)) => {
-                self.key_form = Some(KeyForm {
-                    label_only: Some(k.id.clone()),
-                    provider: k.provider.clone(),
-                    env: k.env.clone(),
-                    label: k.label.clone(),
-                    label_touched: true,
-                    ..Default::default()
-                });
-            }
-            Some(KeyAct::Rotate(k)) => {
-                self.key_form = Some(KeyForm {
-                    rotate_id: Some(k.id.clone()),
-                    provider: k.provider.clone(),
-                    env: k.env.clone(),
-                    label: k.label.clone(),
-                    label_touched: true,
-                    ..Default::default()
-                });
-            }
-            Some(KeyAct::Delete(k)) => {
-                self.confirm = Some(Confirm::Secret(
-                    k.id.clone(),
-                    format!("{} {}", k.provider, k.env),
-                ));
-            }
-            None => {}
+            KeyAct::Test => model.act(move |m| async move {
+                probe::probe_stored(m.core(), &id, "owner").await?;
+                Ok(None)
+            }),
+            KeyAct::Check => model.act(move |m| async move {
+                let e = v::verify_secret(m.core(), &id).await?;
+                Ok(Some(if e.is_empty() {
+                    Notice::Info("Key verified".into())
+                } else {
+                    Notice::Error(format!("Check failed: {e}"))
+                }))
+            }),
+            KeyAct::ApplyModels => model.act(move |m| async move {
+                let added = probe::apply_discovered_models(m.core(), &id).await?;
+                Ok(Some(Notice::Info(if added.is_empty() {
+                    "Models already listed".into()
+                } else {
+                    format!("{} models added", added.len())
+                })))
+            }),
+            KeyAct::Access => self.access = Some(AccessForm::new(k)),
+            KeyAct::History => self.history = Some(History::new(k, model)),
+            KeyAct::Label => self.key_form = Some(KeyForm::label(k)),
+            KeyAct::Rotate => self.key_form = Some(KeyForm::rotate(k)),
+            KeyAct::Delete => self.confirm = Some(Confirm::Secret(k)),
         }
+    }
+
+    fn providers(&mut self, ui: &mut egui::Ui, view: &VaultView) {
+        let p = theme::palette(ui.ctx());
+        ui.add_space(20.0);
+        ui.label(weight("Providers", 600.0).size(15.0).color(p.text));
+        ui.add_space(8.0);
+        if view.providers.is_empty() {
+            kit::empty(ui, icons::PLUGS_CONNECTED, "No providers");
+            return;
+        }
+        let cols = [
+            Col("Provider", 190.0, 2.0),
+            Col("Keys", 90.0, 1.0),
+            Col("Factory work", 130.0, 1.0),
+            Col("Key test", 160.0, 1.0),
+            Col("", 210.0, 0.0),
+        ];
+        let size = (view.providers.len(), table::TWO);
+        table::show(ui, "vault_providers", &cols, size, None, |ui, i, c| {
+            let pr = &view.providers[i];
+            let keys = view.secrets.iter().filter(|s| s.provider == pr.id).count();
+            match c {
+                0 => table::two(
+                    ui,
+                    weight(icons::label(provider_logo(&pr.id), &pr.name), 600.0).size(14.0),
+                    kit::mono(&pr.id, 12.0, p.muted),
+                ),
+                1 if keys == 0 => {
+                    table::say(ui, RichText::new("No key").color(p.muted))
+                        .on_hover_text("Nodes use their own configuration");
+                }
+                1 => {
+                    table::say(ui, RichText::new(keys.to_string()));
+                }
+                2 => {
+                    let (icon, word, c) = if pr.factory {
+                        (icons::CHECK, "Allowed", p.green)
+                    } else {
+                        (icons::PROHIBIT, "Off", p.amber)
+                    };
+                    table::say(ui, RichText::new(icons::label(icon, word)).color(c));
+                }
+                3 => {
+                    let word = if probe::target(pr).is_some() {
+                        RichText::new("Ready")
+                    } else {
+                        RichText::new(icons::label(icons::MINUS, "No test address")).color(p.muted)
+                    };
+                    table::say(ui, word);
+                }
+                _ => table::actions(ui, |ui| {
+                    if kit::link(ui, "Delete", p.red).clicked() {
+                        self.confirm = Some(Confirm::Provider(pr.clone(), keys));
+                    }
+                    if kit::link(ui, "Edit", p.text).clicked() {
+                        self.provider_form = Some(ProviderForm::edit(pr.clone()));
+                    }
+                    if kit::link(ui, "Add key", p.text).clicked() {
+                        self.key_form = Some(KeyForm::add(&pr.id));
+                    }
+                }),
+            }
+        });
     }
 
     // ---- activity ------------------------------------------------------------
 
     fn activity(&mut self, ui: &mut egui::Ui, view: &VaultView) {
         let p = theme::palette(ui.ctx());
-        ui.horizontal(|ui| {
-            for (f, label) in [
+        Field::new("Show").filter(
+            ui,
+            &mut self.filter,
+            &Filter::All,
+            &[
                 (Filter::All, "All"),
                 (Filter::Changes, "Changes"),
                 (Filter::Denied, "Denied"),
-            ] {
-                if kit::pill(ui, label, self.filter == f).clicked() {
-                    self.filter = f;
-                }
-            }
-        });
-        ui.add_space(6.0);
+            ],
+        );
+        ui.add_space(10.0);
         let rows: Vec<&VaultActivity> = view
             .activity
             .iter()
@@ -568,847 +585,30 @@ impl Screen {
             kit::empty(ui, icons::SCROLL, "No activity");
             return;
         }
-        let mut lines = Vec::new();
-        TableBuilder::new(ui)
-            .id_salt("vault_activity")
-            .striped(false)
-            .vscroll(false)
-            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(Column::auto().at_least(140.0))
-            .column(Column::auto().at_least(90.0))
-            .column(Column::auto().at_least(110.0))
-            .column(Column::remainder().at_least(160.0))
-            .column(Column::auto().at_least(80.0))
-            .header(28.0, |mut h| {
-                for t in ["When", "What", "Provider", "Result", "By"] {
-                    lines.push(h.col(|ui| kit::th(ui, t)).0);
+        let cols = [
+            Col("When", 180.0, 0.0),
+            Col("What", 120.0, 1.0),
+            Col("Provider", 140.0, 1.0),
+            Col("Result", 200.0, 3.0),
+            Col("By", 110.0, 0.5),
+        ];
+        let size = (rows.len(), table::LINE);
+        table::show(ui, "vault_activity", &cols, size, None, |ui, i, c| {
+            let a = rows[i];
+            let muted = |s: &str| RichText::new(s).color(p.muted);
+            match c {
+                0 => table::say(ui, muted(&fmt::when(a.at))),
+                1 if a.denied => {
+                    let t = icons::label(icons::PROHIBIT, &a.what);
+                    table::say(ui, RichText::new(t).color(p.red))
                 }
-            })
-            .body(|mut body| {
-                for a in rows {
-                    body.row(28.0, |mut row| {
-                        row.col(|ui| {
-                            ui.label(egui::RichText::new(fmt::when(a.at)).color(p.muted));
-                        });
-                        row.col(|ui| {
-                            let c = if a.denied {
-                                p.red
-                            } else if a.change {
-                                p.text
-                            } else {
-                                p.muted
-                            };
-                            ui.label(egui::RichText::new(&a.what).color(c));
-                        });
-                        row.col(|ui| {
-                            ui.label(&a.provider);
-                        });
-                        row.col(|ui| {
-                            ui.add(
-                                egui::Label::new(egui::RichText::new(&a.result).color(p.muted))
-                                    .truncate(),
-                            );
-                        });
-                        row.col(|ui| {
-                            ui.label(egui::RichText::new(&a.by).color(p.muted));
-                        });
-                        lines.push(row.response().rect);
-                    });
-                }
-            });
-        kit::row_lines(ui, &lines, p.line);
-    }
-
-    // ---- dialogs -------------------------------------------------------------
-
-    fn key_dialog(&mut self, ctx: &egui::Context, model: &Model, view: &VaultView) {
-        let Some(form) = &mut self.key_form else {
-            return;
-        };
-        let p = theme::palette(ctx);
-        // Settle a save that finished.
-        if let Some(slot) = &form.saving {
-            let done = slot.lock().unwrap().take();
-            match done {
-                Some(Ok(())) => {
-                    self.key_form = None;
-                    return;
-                }
-                Some(Err((e, value))) => {
-                    form.error = Some(e);
-                    if let Some(v) = value {
-                        form.value = v.expose().to_string();
-                    }
-                    form.saving = None;
-                }
-                None => {}
-            }
-        }
-        let finished = form.test.as_ref().and_then(|s| s.lock().unwrap().take());
-        if let Some(r) = finished {
-            form.tested = Some(r);
-            form.test = None;
-        }
-        // A change of provider or value drops the last test.
-        let now_for = (form.provider.clone(), form.value.trim().len());
-        if form.tested.is_some() && form.tested_for != now_for {
-            form.tested = None;
-        }
-        let saving = form.saving.is_some();
-        let label_only = form.label_only.is_some();
-        let rotating = form.rotate_id.is_some();
-        let mut open = true;
-        let mut save = false;
-        let mut test = false;
-        let kiro_login = kiro::is_login(&form.provider, &form.env);
-        // A sign-in file opened from the path field or dropped on the window.
-        let mut open_file: Option<std::path::PathBuf> = None;
-        if kiro_login && !label_only {
-            open_file = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
-        }
-        let title = if label_only {
-            icons::label(icons::PENCIL_SIMPLE, "Edit label")
-        } else if rotating {
-            icons::label(icons::ARROWS_CLOCKWISE, "Rotate key")
-        } else {
-            icons::label(icons::KEY, "Add key")
-        };
-        let existing = (!rotating && !label_only)
-            .then(|| {
-                view.secrets
-                    .iter()
-                    .find(|s| s.provider == form.provider && s.env == form.env.trim())
-                    .cloned()
-            })
-            .flatten();
-        let provider = view
-            .providers
-            .iter()
-            .find(|p| p.id == form.provider)
-            .cloned();
-        let nodes: Vec<(String, String)> = model
-            .snapshot()
-            .nodes
-            .iter()
-            .filter(|n| n.revoked_at.is_none())
-            .map(|n| (n.id.clone(), n.name.clone()))
-            .collect();
-        egui::Window::new(title)
-            .collapsible(false)
-            .resizable(false)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.add_enabled_ui(!saving, |ui| {
-                    if !rotating && !label_only {
-                        ui.horizontal(|ui| {
-                            if kit::pill(
-                                ui,
-                                &icons::label(icons::KEY, "Provider key"),
-                                !form.env_kind,
-                            )
-                            .clicked()
-                            {
-                                form.env_kind = false;
-                                form.kiro = false;
-                                form.provider.clear();
-                            }
-                            if kit::pill(
-                                ui,
-                                &icons::label(icons::TERMINAL, "Env var"),
-                                form.env_kind,
-                            )
-                            .on_hover_text("A token for a tool or MCP server, not a model provider")
-                            .clicked()
-                            {
-                                form.env_kind = true;
-                                form.kiro = false;
-                            }
-                            if kit::pill(
-                                ui,
-                                &icons::label(provider_logo(kiro::PROVIDER), "Kiro"),
-                                form.kiro,
-                            )
-                            .on_hover_text("A Kiro sign-in or a kiro-cli API key")
-                            .clicked()
-                            {
-                                form.kiro = true;
-                                form.env_kind = false;
-                            }
-                        });
-                        if form.env_kind {
-                            form.provider = v::ENV_PROVIDER.to_string();
-                        }
-                        if form.kiro {
-                            ui.horizontal(|ui| {
-                                if kit::pill(
-                                    ui,
-                                    &icons::label(icons::FILE_TEXT, "Sign-in (JSON)"),
-                                    !form.kiro_api,
-                                )
-                                .on_hover_text(kiro::LOGIN_HINT)
-                                .clicked()
-                                {
-                                    form.kiro_api = false;
-                                }
-                                if kit::pill(
-                                    ui,
-                                    &icons::label(icons::KEY, "API key"),
-                                    form.kiro_api,
-                                )
-                                .on_hover_text("kiro-cli headless (ksk_…)")
-                                .clicked()
-                                {
-                                    form.kiro_api = true;
-                                }
-                            });
-                            form.provider = kiro::PROVIDER.to_string();
-                            form.env = if form.kiro_api {
-                                kiro::API_KEY_ENV
-                            } else {
-                                kiro::LOGIN_ENV
-                            }
-                            .to_string();
-                            if !form.label_touched {
-                                form.label = if form.kiro_api {
-                                    "kiro-cli"
-                                } else {
-                                    "kiro-signin"
-                                }
-                                .into();
-                            }
-                        }
-                        ui.add_space(4.0);
-                    }
-                    egui::Grid::new("vault_key_form")
-                        .num_columns(2)
-                        .show(ui, |ui| {
-                            ui.label("Provider");
-                            if rotating || label_only || form.env_kind || form.kiro {
-                                ui.label(&form.provider);
-                            } else {
-                                let before = form.provider.clone();
-                                egui::ComboBox::from_id_salt("vault_key_provider")
-                                    .selected_text(if form.provider.is_empty() {
-                                        "choose"
-                                    } else {
-                                        form.provider.as_str()
-                                    })
-                                    .show_ui(ui, |ui| {
-                                        for p in &view.providers {
-                                            ui.selectable_value(
-                                                &mut form.provider,
-                                                p.id.clone(),
-                                                &p.name,
-                                            );
-                                        }
-                                    });
-                                if before != form.provider
-                                    && let Some(p) =
-                                        view.providers.iter().find(|p| p.id == form.provider)
-                                {
-                                    form.env = p.env.clone();
-                                    if !form.label_touched {
-                                        form.label = format!("{}-prod", p.id);
-                                    }
-                                }
-                            }
-                            ui.end_row();
-                            ui.label("Env var");
-                            if rotating || label_only || form.kiro {
-                                ui.monospace(&form.env);
-                            } else {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut form.env)
-                                        .hint_text("ANTHROPIC_API_KEY"),
-                                );
-                            }
-                            ui.end_row();
-                            if !rotating {
-                                ui.label("Label");
-                                if ui.text_edit_singleline(&mut form.label).changed() {
-                                    form.label_touched = true;
-                                }
-                                ui.end_row();
-                            }
-                            if !label_only {
-                                ui.label(if kiro_login { "Sign-in" } else { "Key" });
-                                ui.horizontal(|ui| {
-                                    let edit = if kiro_login {
-                                        egui::TextEdit::multiline(&mut form.value)
-                                            .desired_rows(4)
-                                            .code_editor()
-                                    } else {
-                                        egui::TextEdit::singleline(&mut form.value)
-                                    };
-                                    if ui
-                                        .add(edit.password(!form.reveal).desired_width(300.0))
-                                        .changed()
-                                    {
-                                        form.kiro_source = "paste";
-                                    }
-                                    let eye = if form.reveal {
-                                        icons::EYE_SLASH
-                                    } else {
-                                        icons::EYE
-                                    };
-                                    if kit::ghost_button(ui, eye)
-                                        .on_hover_text(if form.reveal { "Hide" } else { "Show" })
-                                        .clicked()
-                                    {
-                                        form.reveal = !form.reveal;
-                                    }
-                                });
-                                ui.end_row();
-                                if kiro_login {
-                                    ui.label("");
-                                    ui.horizontal(|ui| {
-                                        ui.add(
-                                            egui::TextEdit::singleline(&mut form.kiro_path)
-                                                .hint_text("/path/to/kiro-signin.json")
-                                                .desired_width(240.0),
-                                        );
-                                        if kit::ghost_button(
-                                            ui,
-                                            &icons::label(icons::FOLDER, "Open"),
-                                        )
-                                        .on_hover_text("Or drop the file on the window")
-                                        .clicked()
-                                        {
-                                            open_file = Some(form.kiro_path.trim().into());
-                                        }
-                                    });
-                                    ui.end_row();
-                                }
-                            }
-                        });
-                    if kiro_login && !label_only && !form.value.trim().is_empty() {
-                        kiro_status(ui, &form.value);
-                    }
-                    if !rotating && !label_only {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(icons::label(icons::CLOCK, "Expires"))
-                                    .color(p.muted),
-                            );
-                            egui::ComboBox::from_id_salt("vault_key_expiry")
-                                .selected_text(expiry_label(form.expiry_days))
-                                .show_ui(ui, |ui| {
-                                    for d in [0, 1, 7, 30, 90, 365] {
-                                        ui.selectable_value(
-                                            &mut form.expiry_days,
-                                            d,
-                                            expiry_label(d),
-                                        );
-                                    }
-                                });
-                        });
-                        if !nodes.is_empty() {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    egui::RichText::new(icons::label(icons::HARD_DRIVES, "Nodes"))
-                                        .color(p.muted),
-                                )
-                                .on_hover_text("None ticked: every node");
-                                for (id, name) in &nodes {
-                                    let mut on = form.nodes.contains(id);
-                                    if ui.checkbox(&mut on, name).changed() {
-                                        if on {
-                                            form.nodes.push(id.clone());
-                                        } else {
-                                            form.nodes.retain(|n| n != id);
-                                        }
-                                    }
-                                }
-                            });
-                        }
-                    }
-                });
-                if let Some(e) = &existing {
-                    kit::chip(
-                        ui,
-                        &icons::label(
-                            icons::WARNING,
-                            &format!(
-                                "Replaces the key added {}",
-                                fmt::ago(kls_store::now_ms(), e.created_at)
-                            ),
-                        ),
-                        p.amber,
-                    );
-                }
-                if !label_only {
-                    ui.horizontal(|ui| {
-                        let can_test = !form.value.trim().is_empty()
-                            && (kiro_login
-                                || provider
-                                    .as_ref()
-                                    .is_some_and(|p| probe::target(p).is_some()));
-                        ui.add_enabled_ui(can_test && form.test.is_none(), |ui| {
-                            if kit::ghost_button(ui, &icons::label(icons::PLUGS_CONNECTED, "Test"))
-                                .on_hover_text("Optional. Saving never waits for it.")
-                                .clicked()
-                            {
-                                test = true;
-                            }
-                        });
-                        if form.test.is_some() {
-                            ui.spinner();
-                        } else if let Some(r) = &form.tested {
-                            test_chip(ui, r);
-                        } else if !kiro_login
-                            && provider
-                                .as_ref()
-                                .is_some_and(|p| probe::target(p).is_none())
-                        {
-                            kit::chip(ui, &icons::label(icons::MINUS, "No test address"), p.muted);
-                        }
-                    });
-                }
-                ui.weak(icons::label(icons::LOCK_SIMPLE, "Sealed, write-only"))
-                    .on_hover_text("Not shown again after you save");
-                if let Some(e) = &form.error {
-                    ui.colored_label(p.red, icons::label(icons::X_CIRCLE, e));
-                }
-                ui.horizontal(|ui| {
-                    // Save depends on the form only: never on the test.
-                    // A sign-in must parse (a form rule, like a required
-                    // field); the AWS test still never gates the save.
-                    let ready = !saving
-                        && !form.provider.is_empty()
-                        && (label_only
-                            || (!form.value.trim().is_empty()
-                                && (!kiro_login || kiro::login_rule(&form.value).is_empty())));
-                    ui.add_enabled_ui(ready, |ui| {
-                        let label = if label_only {
-                            icons::label(icons::FLOPPY_DISK, "Save")
-                        } else if rotating {
-                            icons::label(icons::ARROWS_CLOCKWISE, "Rotate")
-                        } else {
-                            icons::label(icons::FLOPPY_DISK, "Save")
-                        };
-                        if theme::primary_button(ui, &label).clicked() {
-                            save = true;
-                        }
-                    });
-                    if saving {
-                        ui.spinner();
-                    }
-                });
-            });
-        if let Some(path) = open_file.filter(|p| !p.as_os_str().is_empty()) {
-            match kiro::read_login_file(&path) {
-                Ok(v) => {
-                    form.value = v.expose().to_string();
-                    form.kiro_source = "file";
-                    form.error = None;
-                }
-                Err(e) => form.error = Some(format!("{e:#}")),
-            }
-        }
-        if test && kiro_login {
-            // Checked here only: a mint could rotate the typed refresh token.
-            form.tested_for = now_for.clone();
-            form.tested = Some(kiro::check_typed(&form.value));
-        } else if test && let Some(pr) = provider.clone() {
-            let slot: Slot<ProbeResult> = Arc::default();
-            let s2 = slot.clone();
-            let value = SecretString::new(form.value.trim());
-            let ctx2 = ctx.clone();
-            form.tested_for = now_for.clone();
-            model.rt.spawn(async move {
-                let r = probe::probe_key(&pr, &value).await;
-                *s2.lock().unwrap() = Some(r);
-                ctx2.request_repaint();
-            });
-            form.test = Some(slot);
-        }
-        if save {
-            form.error = None;
-            let slot: Slot<SaveResult> = Arc::default();
-            let s2 = slot.clone();
-            let ctx2 = ctx.clone();
-            // Move the buffer into a zeroizing SecretString; it comes back
-            // only if the save fails.
-            let value = SecretString::new(std::mem::take(&mut form.value));
-            let (rotate, label_id, provider, env, label) = (
-                form.rotate_id.clone(),
-                form.label_only.clone(),
-                form.provider.clone(),
-                form.env.clone(),
-                form.label.clone(),
-            );
-            let m = model.clone();
-            let (env_kind, days, nodes) = (form.env_kind, form.expiry_days, form.nodes.clone());
-            let source = if form.kiro_source.is_empty() {
-                "paste"
-            } else {
-                form.kiro_source
+                1 if a.change => table::say(ui, RichText::new(&a.what)),
+                1 => table::say(ui, muted(&a.what)),
+                2 => table::say(ui, RichText::new(&a.provider)),
+                3 => table::say(ui, muted(&a.result)),
+                _ => table::say(ui, muted(&a.by)),
             };
-            model.rt.spawn(async move {
-                let core = m.core();
-                let res = match (label_id, rotate) {
-                    (Some(id), _) => v::set_secret_label(core, &id, &label).await.map(|_| ()),
-                    (None, Some(id)) => {
-                        v::rotate_secret(core, &id, value.clone()).await.map(|_| ())
-                    }
-                    (None, None) => {
-                        let saved = if env_kind {
-                            v::put_env_secret(core, &env, &label, value.clone()).await
-                        } else if kiro::is_login(&provider, &env) {
-                            kiro::put_login(core, &label, value.clone(), source)
-                                .await
-                                .map(|(m, _)| m)
-                        } else if provider == kiro::PROVIDER && env == kiro::API_KEY_ENV {
-                            kiro::put_api_key(core, &label, value.clone()).await
-                        } else {
-                            v::put_secret(core, &provider, &env, &label, value.clone()).await
-                        };
-                        match saved {
-                            Ok(k) if days > 0 || !nodes.is_empty() => {
-                                let exp =
-                                    (days > 0).then(|| kls_store::now_ms() + days * 86_400_000);
-                                v::set_secret_scope(core, &k.id, exp, &nodes)
-                                    .await
-                                    .map(|_| ())
-                            }
-                            Ok(_) => Ok(()),
-                            Err(e) => Err(e),
-                        }
-                    }
-                };
-                let out = match res {
-                    Ok(()) => {
-                        m.notify(Notice::Info("Saved".into()));
-                        Ok(())
-                    }
-                    Err(e) => Err((format!("{e:#}"), Some(value))),
-                };
-                *s2.lock().unwrap() = Some(out);
-                ctx2.request_repaint();
-            });
-            form.saving = Some(slot);
-        }
-        if !open && !saving {
-            self.key_form = None;
-        }
-    }
-
-    fn provider_dialog(&mut self, ctx: &egui::Context, model: &Model) {
-        let Some((p, models)) = &mut self.provider_form else {
-            return;
-        };
-        let mut open = true;
-        let mut save = false;
-        let new = p.created_at == 0 && p.name.is_empty();
-        egui::Window::new(icons::label(icons::PLUGS_CONNECTED, "Provider"))
-            .collapsible(false)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                egui::Grid::new("vault_provider_form")
-                    .num_columns(2)
-                    .show(ui, |ui| {
-                        ui.label("Id");
-                        if new {
-                            ui.add(egui::TextEdit::singleline(&mut p.id).hint_text("slug"));
-                        } else {
-                            ui.monospace(&p.id);
-                        }
-                        ui.end_row();
-                        ui.label("Name");
-                        ui.text_edit_singleline(&mut p.name);
-                        ui.end_row();
-                        ui.label("Key variable");
-                        ui.text_edit_singleline(&mut p.env);
-                        ui.end_row();
-                        ui.label("Default model");
-                        ui.text_edit_singleline(&mut p.default_model);
-                        ui.end_row();
-                        ui.label("Fast model");
-                        ui.text_edit_singleline(&mut p.fast_model);
-                        ui.end_row();
-                        ui.label("Models");
-                        ui.add(egui::TextEdit::singleline(models).hint_text("a, b"));
-                        ui.end_row();
-                        ui.label("Test address");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut p.probe_url)
-                                .hint_text("https://…/v1/models")
-                                .desired_width(300.0),
-                        )
-                        .on_hover_text("A free request that checks a key, such as a models list");
-                        ui.end_row();
-                        ui.label("Key header");
-                        egui::ComboBox::from_id_salt("vault_probe_auth")
-                            .selected_text(
-                                AUTH.iter()
-                                    .find(|(k, _)| *k == p.probe_auth)
-                                    .map(|(_, l)| *l)
-                                    .unwrap_or("Authorization: Bearer"),
-                            )
-                            .show_ui(ui, |ui| {
-                                for (k, l) in AUTH {
-                                    ui.selectable_value(&mut p.probe_auth, k.to_string(), l);
-                                }
-                            });
-                        ui.end_row();
-                        ui.label("Factory");
-                        ui.checkbox(&mut p.factory, "Allowed")
-                            .on_hover_text("Factory work may use this provider");
-                        ui.end_row();
-                    });
-                if theme::primary_button(ui, &icons::label(icons::FLOPPY_DISK, "Save")).clicked() {
-                    save = true;
-                }
-            });
-        if save {
-            let mut p = p.clone();
-            if p.name.trim().is_empty() {
-                p.name = p.id.clone();
-            }
-            p.models = models
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            model.act(move |m| async move {
-                v::save_provider(m.core(), &p).await?;
-                Ok(None)
-            });
-            open = false;
-        }
-        if !open {
-            self.provider_form = None;
-        }
-    }
-
-    /// Expiry and node scope of one key (its value is untouched).
-    fn access_dialog(&mut self, ctx: &egui::Context, model: &Model) {
-        let Some(form) = &mut self.access else {
-            return;
-        };
-        let AccessForm {
-            id,
-            provider,
-            days,
-            custom,
-            nodes,
-            rotate_days,
-            error,
-        } = form;
-        let p = theme::palette(ctx);
-        let mintable = v::lineage::MINTABLE.contains(&provider.as_str());
-        let all: Vec<(String, String)> = model
-            .snapshot()
-            .nodes
-            .iter()
-            .filter(|n| n.revoked_at.is_none())
-            .map(|n| (n.id.clone(), n.name.clone()))
-            .collect();
-        let mut open = true;
-        let mut save = false;
-        egui::Window::new(icons::label(icons::HARD_DRIVES, "Access"))
-            .collapsible(false)
-            .resizable(false)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(icons::label(icons::CLOCK, "Expires in"))
-                            .color(p.muted),
-                    );
-                    ui.add_enabled_ui(custom.trim().is_empty(), |ui| {
-                        egui::ComboBox::from_id_salt("vault_access_expiry")
-                            .selected_text(expiry_label(*days))
-                            .show_ui(ui, |ui| {
-                                for d in [0, 1, 7, 30, 90, 365] {
-                                    ui.selectable_value(days, d, expiry_label(d));
-                                }
-                            });
-                    });
-                });
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(icons::label(icons::CALENDAR, "Custom")).color(p.muted),
-                    )
-                    .on_hover_text("A date (UTC end of day), a date and time, or 30d. Overrides the preset.");
-                    ui.add(
-                        egui::TextEdit::singleline(custom)
-                            .hint_text("2027-01-31")
-                            .desired_width(160.0),
-                    );
-                });
-                if mintable {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(icons::label(icons::ARROWS_CLOCKWISE, "Auto-rotate"))
-                                .color(p.muted),
-                        )
-                        .on_hover_text(format!(
-                            "Days between rotations (0: off). Mints a key with the management key filed under {}.",
-                            v::lineage::management_slug(provider)
-                        ));
-                        ui.add(egui::TextEdit::singleline(rotate_days).desired_width(60.0));
-                        ui.label(egui::RichText::new("days").color(p.muted));
-                    });
-                }
-                if let Some(e) = error.as_ref() {
-                    ui.colored_label(p.red, icons::label(icons::X_CIRCLE, e));
-                }
-                ui.label(
-                    egui::RichText::new(icons::label(icons::HARD_DRIVES, "Nodes")).color(p.muted),
-                )
-                .on_hover_text("None ticked: every node");
-                if all.is_empty() {
-                    ui.weak("No nodes joined");
-                }
-                for (nid, name) in &all {
-                    let mut on = nodes.contains(nid);
-                    if ui.checkbox(&mut on, name).changed() {
-                        if on {
-                            nodes.push(nid.clone());
-                        } else {
-                            nodes.retain(|n| n != nid);
-                        }
-                    }
-                }
-                ui.add_space(6.0);
-                if theme::primary_button(ui, &icons::label(icons::FLOPPY_DISK, "Save")).clicked() {
-                    save = true;
-                }
-            });
-        if save {
-            let now = kls_store::now_ms();
-            let exp = if custom.trim().is_empty() {
-                Ok((*days > 0).then(|| now + *days * 86_400_000))
-            } else {
-                v::lineage::parse_expiry(custom, now).map_err(|e| format!("{e:#}"))
-            };
-            let rot = if mintable {
-                rotate_days
-                    .trim()
-                    .parse::<i64>()
-                    .map_err(|_| "auto-rotate: whole days".to_string())
-            } else {
-                Ok(0)
-            };
-            match (exp, rot) {
-                (Ok(exp), Ok(rot)) => {
-                    let (id, nodes) = (id.clone(), nodes.clone());
-                    model.act(move |m| async move {
-                        v::set_secret_scope(m.core(), &id, exp, &nodes).await?;
-                        if mintable {
-                            v::lineage::set_rotation(m.core(), &id, rot).await?;
-                        }
-                        Ok(Some(Notice::Info("Access saved".into())))
-                    });
-                    open = false;
-                }
-                (Err(e), _) | (_, Err(e)) => *error = Some(e),
-            }
-        }
-        if !open {
-            self.access = None;
-        }
-    }
-
-    /// A key's versions: fingerprint, origin, dates and grace; roll back
-    /// while the previous value is still sealed.
-    fn lineage_dialog(&mut self, ctx: &egui::Context, model: &Model) {
-        let Some((k, slot)) = &self.lineage else {
-            return;
-        };
-        let p = theme::palette(ctx);
-        let now = kls_store::now_ms();
-        let got = slot.lock().unwrap().clone();
-        let mut open = true;
-        let mut roll = false;
-        egui::Window::new(icons::label(
-            icons::ARROW_COUNTER_CLOCKWISE,
-            &format!("Lineage · {} {}", k.provider, k.env),
-        ))
-        .collapsible(false)
-        .resizable(true)
-        .default_width(560.0)
-        .open(&mut open)
-        .show(ctx, |ui| match &got {
-            None => {
-                ui.spinner();
-                ctx.request_repaint_after(std::time::Duration::from_millis(100));
-            }
-            Some(Err(e)) => {
-                ui.colored_label(p.red, e);
-            }
-            Some(Ok(vs)) => {
-                if vs.is_empty() {
-                    ui.weak("No versions recorded");
-                }
-                for x in vs {
-                    ui.horizontal_wrapped(|ui| {
-                        let live = x.retired_at.is_none();
-                        kit::chip(
-                            ui,
-                            &format!("v{}", x.version),
-                            if live { p.green } else { p.muted },
-                        );
-                        ui.label(kit::mono(&x.fingerprint, 12.0, p.text))
-                            .on_hover_text("sha256 of the value, first 16 hex");
-                        if !x.origin.is_empty() {
-                            ui.label(
-                                egui::RichText::new(icons::label(icons::USER, &x.origin))
-                                    .size(12.0)
-                                    .color(p.muted),
-                            );
-                        }
-                        ui.label(
-                            egui::RichText::new(fmt::when(x.created_at))
-                                .size(12.0)
-                                .color(p.muted),
-                        );
-                        if live {
-                            kit::chip(ui, &icons::label(icons::CHECK, "Live"), p.green);
-                        } else if x.sealed && x.grace_until.is_some_and(|g| g > now) {
-                            kit::chip(ui, &icons::label(icons::HOURGLASS, "In grace"), p.amber)
-                                .on_hover_text(format!(
-                                    "Sealed until {}",
-                                    x.grace_until.map(fmt::when).unwrap_or_default()
-                                ));
-                        } else {
-                            kit::chip(ui, &icons::label(icons::TRASH, "Shredded"), p.muted)
-                                .on_hover_text(
-                                    x.retired_at
-                                        .map(|r| format!("Retired {}", fmt::when(r)))
-                                        .unwrap_or_default(),
-                                );
-                        }
-                        if !x.remote_id.is_empty() {
-                            ui.label(kit::mono(&x.remote_id, 11.0, p.muted))
-                                .on_hover_text("The provider's handle of a minted key");
-                        }
-                    });
-                }
-                ui.add_space(6.0);
-                let can = v::lineage::can_roll_back(vs, now);
-                ui.add_enabled_ui(can, |ui| {
-                    if kit::ghost_button(ui, &icons::label(icons::ARROW_U_UP_LEFT, "Roll back"))
-                        .on_hover_text("Restore the newest value still in its grace")
-                        .clicked()
-                    {
-                        roll = true;
-                    }
-                });
-            }
         });
-        if roll {
-            let id = k.id.clone();
-            model.act(move |m| async move {
-                let r = v::lineage::rollback(m.core(), &id).await?;
-                Ok(Some(Notice::Info(format!("Rolled back to v{}", r.version))))
-            });
-            open = false;
-        }
-        if !open {
-            self.lineage = None;
-        }
     }
 
     // ---- connectors ------------------------------------------------------------
@@ -1417,13 +617,14 @@ impl Screen {
     /// granted to a node; replaced or revoked here.
     fn connectors_tab(&mut self, ui: &mut egui::Ui) {
         let p = theme::palette(ui.ctx());
-        ui.horizontal(|ui| {
-            if theme::primary_button(ui, &icons::label(icons::PLUS, "Connector")).clicked() {
-                self.connector_form = Some(ConnectorForm::new("slack", None));
+        ui.horizontal_wrapped(|ui| {
+            if kit::ghost_button(ui, &icons::label(icons::PLUS, "Add connector")).clicked() {
+                self.connector_form = Some(ConnectorForm::add("slack"));
             }
-            ui.weak(icons::label(icons::PROHIBIT, "Never granted to a node"));
+            let note = "What Keleustes itself uses to reach a tool. Never granted to a node.";
+            ui.label(RichText::new(note).size(13.0).color(p.muted));
         });
-        ui.add_space(8.0);
+        ui.add_space(10.0);
         let list = match self.connectors.get() {
             None => {
                 ui.spinner();
@@ -1436,336 +637,184 @@ impl Screen {
             Some(Ok(l)) => l,
         };
         if list.is_empty() {
-            kit::empty(ui, icons::PLUGS_CONNECTED, "No connector secrets");
+            kit::empty(ui, icons::PLUGS_CONNECTED, "No connectors");
             return;
         }
-        let mut act: Option<(bool, connectors::Connector)> = None;
-        TableBuilder::new(ui)
-            .id_salt("vault_connectors")
-            .striped(false)
-            .column(Column::remainder().at_least(200.0))
-            .column(Column::exact(60.0))
-            .column(Column::remainder().at_least(140.0))
-            .column(Column::exact(200.0))
-            .header(22.0, |mut h| {
-                for t in ["Secret", "Version", "Used by", ""] {
-                    h.col(|ui| kit::th(ui, t));
+        let cols = [
+            Col("Connector", 220.0, 1.0),
+            Col("Version", 100.0, 0.0),
+            Col("Used by", 200.0, 1.0),
+            Col("", 160.0, 0.0),
+        ];
+        let size = (list.len(), table::TWO);
+        table::show(ui, "vault_connectors", &cols, size, None, |ui, i, c| {
+            let x = &list[i];
+            match c {
+                0 => table::two(
+                    ui,
+                    weight(connector_title(x), 600.0).size(14.0),
+                    kit::mono(&format!("{} · {}", x.kind_label, x.name), 12.0, p.muted),
+                ),
+                1 => {
+                    let t = format!("v{}", x.meta.version.max(1));
+                    ui.label(kit::mono(&t, 12.5, p.text));
                 }
-            })
-            .body(|mut b| {
-                for c in &list {
-                    b.row(34.0, |mut r| {
-                        r.col(|ui| {
-                            ui.vertical(|ui| {
-                                ui.label(if c.meta.label.is_empty() {
-                                    &c.name
-                                } else {
-                                    &c.meta.label
-                                });
-                                ui.label(kit::mono(
-                                    &format!("{} · {}", c.kind_label, c.name),
-                                    11.0,
-                                    p.muted,
-                                ));
-                            });
-                        });
-                        r.col(|ui| {
-                            ui.label(format!("v{}", c.meta.version.max(1)));
-                        });
-                        r.col(|ui| {
-                            if c.used_by.is_empty() {
-                                ui.weak("Nothing");
-                            } else {
-                                ui.label(c.used_by.join(", "));
-                            }
-                        });
-                        r.col(|ui| {
-                            if kit::ghost_button(
-                                ui,
-                                &icons::label(icons::ARROWS_CLOCKWISE, "Replace"),
-                            )
-                            .clicked()
-                            {
-                                act = Some((true, c.clone()));
-                            }
-                            if kit::danger_button(ui, &icons::label(icons::TRASH, "Revoke"))
-                                .clicked()
-                            {
-                                act = Some((false, c.clone()));
-                            }
-                        });
-                    });
+                2 if x.used_by.is_empty() => {
+                    table::say(ui, RichText::new("Nothing").color(p.muted));
                 }
-            });
-        match act {
-            Some((true, c)) => {
-                self.connector_form = Some(ConnectorForm::new(&c.kind, Some(&c)));
+                2 => {
+                    table::say(ui, RichText::new(x.used_by.join(", ")));
+                }
+                _ => table::actions(ui, |ui| {
+                    if kit::link(ui, "Revoke", p.red).clicked() {
+                        self.confirm = Some(Confirm::Connector(x.clone()));
+                    }
+                    if kit::link(ui, "Replace", p.text).clicked() {
+                        self.connector_form = Some(ConnectorForm::replace(x.clone()));
+                    }
+                }),
             }
-            Some((false, c)) => {
-                self.confirm = Some(Confirm::Connector(
-                    c.meta.id.clone(),
-                    format!("{} {}", c.kind_label, c.name),
-                ));
-            }
-            None => {}
-        }
-    }
-
-    fn connector_dialog(&mut self, ctx: &egui::Context, model: &Model) {
-        let Some(form) = &mut self.connector_form else {
-            return;
-        };
-        let p = theme::palette(ctx);
-        if let Some(slot) = &form.saving {
-            let done = slot.lock().unwrap().take();
-            match done {
-                Some(Ok(())) => {
-                    self.connector_form = None;
-                    self.connectors.reload();
-                    return;
-                }
-                Some(Err((e, _))) => {
-                    form.error = Some(e);
-                    form.saving = None;
-                }
-                None => {}
-            }
-        }
-        let saving = form.saving.is_some();
-        let replacing = form.replace_id.is_some();
-        let mut open = true;
-        let mut save = false;
-        let title = if replacing {
-            icons::label(icons::ARROWS_CLOCKWISE, "Replace value")
-        } else {
-            icons::label(icons::PLUGS_CONNECTED, "Add connector")
-        };
-        egui::Window::new(title)
-            .collapsible(false)
-            .resizable(false)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.add_enabled_ui(!saving, |ui| {
-                    egui::Grid::new("vault_connector_form")
-                        .num_columns(2)
-                        .show(ui, |ui| {
-                            ui.label("Kind");
-                            if replacing {
-                                ui.label(connectors::kind(&form.kind).map_or("", |k| k.label));
-                            } else {
-                                let before = form.kind.clone();
-                                egui::ComboBox::from_id_salt("vault_connector_kind")
-                                    .selected_text(
-                                        connectors::kind(&form.kind).map_or("choose", |k| k.label),
-                                    )
-                                    .show_ui(ui, |ui| {
-                                        for k in &connectors::KINDS {
-                                            ui.selectable_value(
-                                                &mut form.kind,
-                                                k.id.to_string(),
-                                                k.label,
-                                            );
-                                        }
-                                    });
-                                if before != form.kind {
-                                    *form = ConnectorForm::new(&form.kind.clone(), None);
-                                }
-                            }
-                            ui.end_row();
-                            if !replacing {
-                                ui.label("Name");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut form.name)
-                                        .hint_text("ops")
-                                        .desired_width(240.0),
-                                );
-                                ui.end_row();
-                                ui.label("Label");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut form.label)
-                                        .desired_width(240.0),
-                                );
-                                ui.end_row();
-                            }
-                            let required =
-                                connectors::kind(&form.kind).map_or(&[][..], |k| k.fields);
-                            for (name, value) in &mut form.fields {
-                                let opt = !required.contains(&name.as_str());
-                                ui.label(if opt {
-                                    format!("{name} (optional)")
-                                } else {
-                                    name.clone()
-                                });
-                                ui.add(
-                                    egui::TextEdit::singleline(value)
-                                        .password(
-                                            !form.reveal && name != "email" && name != "username",
-                                        )
-                                        .desired_width(240.0),
-                                );
-                                ui.end_row();
-                            }
-                        });
-                    let eye = if form.reveal {
-                        icons::label(icons::EYE_SLASH, "Hide")
-                    } else {
-                        icons::label(icons::EYE, "Show")
-                    };
-                    if kit::ghost_button(ui, &eye).clicked() {
-                        form.reveal = !form.reveal;
-                    }
-                });
-                ui.weak(icons::label(
-                    icons::LOCK_SIMPLE,
-                    "Sealed, write-only, never granted",
-                ));
-                let rule = form.rule();
-                if let Some(e) = form.error.as_ref().or(rule.as_ref()) {
-                    ui.colored_label(p.red, icons::label(icons::X_CIRCLE, e));
-                }
-                ui.horizontal(|ui| {
-                    ui.add_enabled_ui(!saving && rule.is_none(), |ui| {
-                        if theme::primary_button(ui, &icons::label(icons::FLOPPY_DISK, "Save"))
-                            .clicked()
-                        {
-                            save = true;
-                        }
-                    });
-                    if saving {
-                        ui.spinner();
-                    }
-                });
-            });
-        if save {
-            form.error = None;
-            let slot: Slot<SaveResult> = Arc::default();
-            let s2 = slot.clone();
-            let ctx2 = ctx.clone();
-            // The typed values move into zeroizing buffers now.
-            let fields: Vec<(String, SecretString)> = form
-                .fields
-                .iter_mut()
-                .map(|(k, v)| (k.clone(), SecretString::new(std::mem::take(v))))
-                .collect();
-            let (id, kind, name, label) = (
-                form.replace_id.clone(),
-                form.kind.clone(),
-                form.name.clone(),
-                form.label.clone(),
-            );
-            let m = model.clone();
-            model.rt.spawn(async move {
-                let core = m.core();
-                let res = match id {
-                    Some(id) => connectors::replace(core, &id, &fields).await.map(|_| ()),
-                    None => connectors::put(core, &kind, &name, &label, &fields, "vault")
-                        .await
-                        .map(|_| ()),
-                };
-                let out = match res {
-                    Ok(()) => {
-                        m.notify(Notice::Info("Saved".into()));
-                        Ok(())
-                    }
-                    Err(e) => Err((format!("{e:#}"), None)),
-                };
-                *s2.lock().unwrap() = Some(out);
-                ctx2.request_repaint();
-            });
-            form.saving = Some(slot);
-        }
-        if !open && !saving {
-            self.connector_form = None;
-        }
-    }
-
-    fn confirm_dialog(&mut self, ctx: &egui::Context, model: &Model) {
-        let Some(c) = &self.confirm else {
-            return;
-        };
-        let text = match c {
-            Confirm::Secret(_, name) => format!("Delete key {name}?"),
-            Confirm::Provider(id) => format!("Remove provider {id}? Keys stay."),
-            Confirm::Connector(_, name) => format!("Revoke {name}? What uses it stops working."),
-        };
-        let mut done = false;
-        egui::Window::new(icons::label(icons::WARNING, "Confirm"))
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.label(text);
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if kit::danger_button(ui, &icons::label(icons::TRASH, "Delete")).clicked() {
-                        let c = self.confirm.take();
-                        model.act(move |m| async move {
-                            match c {
-                                Some(Confirm::Secret(id, _)) => {
-                                    v::delete_secret(m.core(), &id).await?;
-                                }
-                                Some(Confirm::Provider(id)) => {
-                                    v::delete_provider(m.core(), &id).await?;
-                                }
-                                Some(Confirm::Connector(id, _)) => {
-                                    connectors::revoke(m.core(), &id).await?;
-                                }
-                                None => {}
-                            }
-                            Ok(None)
-                        });
-                        done = true;
-                    }
-                    if kit::ghost_button(ui, &icons::label(icons::X, "Cancel")).clicked() {
-                        done = true;
-                    }
-                });
-            });
-        if done {
-            self.confirm = None;
-        }
+        });
     }
 }
 
-/// The four stat tiles: keys, accepted, refused or unreachable, verified.
+// ---- names and states ----------------------------------------------------------
+
+/// Every secret that is a key: connectors have their own tab.
+fn keys_of(view: &VaultView) -> impl Iterator<Item = &SecretMeta> {
+    view.secrets
+        .iter()
+        .filter(|s| connectors::kind_of(&s.provider).is_none())
+}
+
+fn testing(view: &VaultView, now: i64) -> bool {
+    view.secrets
+        .iter()
+        .any(|s| probe::effective(s, now).state == ProbeState::Testing)
+}
+
+/// The ids of the keys, those that need attention first.
+fn listed(view: &VaultView, now: i64) -> Vec<String> {
+    let mut keys: Vec<&SecretMeta> = keys_of(view).collect();
+    keys.sort_by_key(|k| {
+        let state = probe::effective(k, now).state;
+        let life = v::lifetime(k, now);
+        if !k.verify_error.is_empty()
+            || life == v::Lifetime::Expired
+            || matches!(state, ProbeState::Refused | ProbeState::Unreachable)
+        {
+            0
+        } else if life == v::Lifetime::Expiring {
+            1
+        } else {
+            2
+        }
+    });
+    keys.iter().map(|k| k.id.clone()).collect()
+}
+
+fn key_title(k: &SecretMeta) -> &str {
+    if k.label.is_empty() { &k.env } else { &k.label }
+}
+
+fn connector_title(c: &connectors::Connector) -> &str {
+    if c.meta.label.is_empty() {
+        &c.name
+    } else {
+        &c.meta.label
+    }
+}
+
+/// A provider's name; a key may outlive its provider.
+fn provider_name(id: &str, view: &VaultView) -> String {
+    match view.providers.iter().find(|p| p.id == id) {
+        Some(p) => p.name.clone(),
+        None if id == v::ENV_PROVIDER => "Env var".into(),
+        None => format!("{id} (not set up)"),
+    }
+}
+
+/// A bold name over a small mono line: whose dialog this is.
+fn name_head(ui: &mut egui::Ui, name: &str, mono: &str) {
+    let p = theme::palette(ui.ctx());
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.label(weight(name, 600.0).size(14.0).color(p.text));
+        ui.label(kit::mono(mono, 12.0, p.muted));
+    });
+}
+
+fn key_head(ui: &mut egui::Ui, k: &SecretMeta) {
+    name_head(ui, key_title(k), &k.env);
+}
+
+/// A test result in words: accepted N ms / refused HTTP N / unreachable.
+fn test_words(p: &theme::Palette, r: &ProbeResult) -> (&'static str, String, egui::Color32) {
+    let http = |word: &str| match r.status {
+        Some(s) => format!("{word} · HTTP {s}"),
+        None => word.to_string(),
+    };
+    match r.state {
+        ProbeState::Untested => (icons::CIRCLE, "Untested".into(), p.muted),
+        ProbeState::Testing => (icons::CIRCLE_NOTCH, "Testing".into(), p.cyan),
+        ProbeState::Accepted => (
+            icons::CHECK_CIRCLE,
+            match r.ms {
+                Some(ms) => format!("Accepted · {ms} ms"),
+                None => "Accepted".into(),
+            },
+            p.green,
+        ),
+        ProbeState::Refused => (icons::X_CIRCLE, http("Refused"), p.red),
+        ProbeState::Unreachable => (icons::WARNING, http("Unreachable"), p.amber),
+        ProbeState::Skipped => (icons::MINUS, "Not testable".into(), p.muted),
+    }
+}
+
+/// The stat tiles: keys, accepted, refused or unreachable, expiring,
+/// verified.
 fn stats(ui: &mut egui::Ui, view: &VaultView) {
     let p = theme::palette(ui.ctx());
     let now = kls_store::now_ms();
-    let states: Vec<ProbeState> = view
-        .secrets
-        .iter()
-        .map(|s| probe::effective(s, now).state)
-        .collect();
-    let accepted = states
-        .iter()
-        .filter(|s| **s == ProbeState::Accepted)
-        .count();
-    let bad = states
-        .iter()
-        .filter(|s| matches!(s, ProbeState::Refused | ProbeState::Unreachable))
-        .count();
-    let verified = view
-        .secrets
-        .iter()
-        .filter(|s| s.verified_at.is_some() && s.verify_error.is_empty())
-        .count();
-    let failed = view
-        .secrets
-        .iter()
-        .filter(|s| !s.verify_error.is_empty())
-        .count();
+    let count = |f: &dyn Fn(&SecretMeta) -> bool| view.secrets.iter().filter(|s| f(s)).count();
+    let state = |s: &SecretMeta| probe::effective(s, now).state;
+    let accepted = count(&|s| state(s) == ProbeState::Accepted);
+    let bad = count(&|s| matches!(state(s), ProbeState::Refused | ProbeState::Unreachable));
+    let verified = count(&|s| s.verified_at.is_some() && s.verify_error.is_empty());
+    let failed = count(&|s| !s.verify_error.is_empty());
+    let expiring = count(&|s| v::lifetime(s, now) == v::Lifetime::Expiring);
+    let expired = count(&|s| v::lifetime(s, now) == v::Lifetime::Expired);
     let last = view.secrets.iter().filter_map(|s| s.verified_at).max();
-    let n = view.secrets.len();
-    let expiring = view
-        .secrets
-        .iter()
-        .filter(|s| v::lifetime(s, now) == v::Lifetime::Expiring)
-        .count();
-    let expired = view
-        .secrets
-        .iter()
-        .filter(|s| v::lifetime(s, now) == v::Lifetime::Expired)
-        .count();
+    let (keys, all) = (keys_of(view).count(), view.secrets.len());
+    let mut checked = match last {
+        Some(t) => format!("checked {}", fmt::ago(now, t)),
+        None => "not checked".into(),
+    };
+    if all > keys {
+        checked.push_str(" + connectors");
+    }
     let tiles: [(&str, &str, String, String, Option<egui::Color32>); 5] = [
+        (
+            icons::KEY,
+            "Keys",
+            keys.to_string(),
+            format!("{} providers", view.providers.len()),
+            None,
+        ),
+        (
+            icons::CHECK_CIRCLE,
+            "Accepted",
+            accepted.to_string(),
+            "last test".into(),
+            (accepted > 0).then_some(p.green),
+        ),
+        (
+            icons::WARNING_CIRCLE,
+            "Refused",
+            bad.to_string(),
+            "refused or unreachable".into(),
+            (bad > 0).then_some(p.red),
+        ),
         (
             icons::CLOCK,
             "Expiring",
@@ -1776,613 +825,508 @@ fn stats(ui: &mut egui::Ui, view: &VaultView) {
                 .or((expiring > 0).then_some(p.amber)),
         ),
         (
-            icons::KEY,
-            "Keys",
-            n.to_string(),
-            format!("{} providers", view.providers.len()),
-            None,
-        ),
-        (
-            icons::CHECK_CIRCLE,
-            "Accepted",
-            accepted.to_string(),
-            "last test".into(),
-            Some(p.green),
-        ),
-        (
-            icons::WARNING_CIRCLE,
-            "Refused",
-            bad.to_string(),
-            "refused or unreachable".into(),
-            (bad > 0).then_some(p.red),
-        ),
-        (
             icons::SHIELD_CHECK,
             "Verified",
-            format!("{verified}/{n}"),
-            match last {
-                Some(t) => format!("checked {}", fmt::ago(now, t)),
-                None => "not checked".into(),
-            },
+            format!("{verified} / {all}"),
+            checked,
             (failed > 0).then_some(p.red),
         ),
     ];
-    kit::Grid::new(180.0).show(ui, tiles.len(), |ui, i, w| {
+    kit::Grid::new(170.0).show(ui, tiles.len(), |ui, i, w| {
         let (icon, label, value, note, color) = &tiles[i];
         kit::kpi_tile(ui, w, icon, label, value, Some(note), *color);
     });
 }
 
-/// The test chip for a result: accepted N ms / refused HTTP N / unreachable
-/// / skipped, the provider's reason on hover.
-/// What a typed Kiro sign-in is: the rule it breaks, or its region, kind
-/// and registration expiry. Never a token.
-fn kiro_status(ui: &mut egui::Ui, raw: &str) {
-    let p = theme::palette(ui.ctx());
-    let now = kls_store::now_ms();
-    match kiro::parse_login(raw, now) {
-        Err(why) => {
-            ui.colored_label(p.red, icons::label(icons::WARNING, &why));
-        }
-        Ok((_, s)) => {
-            ui.horizontal_wrapped(|ui| {
-                kit::chip(ui, &icons::label(icons::CHECK, "Sign-in"), p.green);
-                kit::chip(ui, &icons::label(icons::GLOBE, &s.region), p.muted);
-                let kind = if s.identity_center {
-                    "Identity Center"
-                } else {
-                    "Builder ID"
-                };
-                kit::chip(ui, &icons::label(icons::USER, kind), p.muted);
-                if let Some(e) = s.registration_expires_at {
-                    kit::chip(
-                        ui,
-                        &icons::label(
-                            icons::CLOCK,
-                            &format!("Registered until {}", fmt::when(e).get(..10).unwrap_or("?")),
-                        ),
-                        if e - now < v::EXPIRING_MS {
-                            p.amber
-                        } else {
-                            p.muted
-                        },
-                    );
-                }
-            });
-        }
-    }
-}
+// ---- the keys table and the chosen key -----------------------------------------
 
-pub fn test_chip(ui: &mut egui::Ui, r: &ProbeResult) -> egui::Response {
-    let p = theme::palette(ui.ctx());
-    let now = kls_store::now_ms();
-    let when = if r.at > 0 {
-        format!(" · {}", fmt::ago(now, r.at))
-    } else {
-        String::new()
-    };
-    let (icon, text, color) = match r.state {
-        ProbeState::Untested => (icons::CIRCLE, "Untested".to_string(), p.muted),
-        ProbeState::Testing => (icons::CIRCLE_NOTCH, "Testing".to_string(), p.cyan),
-        ProbeState::Accepted => (
-            icons::CHECK_CIRCLE,
-            match r.ms {
-                Some(ms) => format!("Accepted · {ms} ms"),
-                None => "Accepted".into(),
-            },
-            p.green,
-        ),
-        ProbeState::Refused => (
-            icons::X_CIRCLE,
-            match r.status {
-                Some(s) => format!("Refused · HTTP {s}"),
-                None => "Refused".into(),
-            },
-            p.red,
-        ),
-        ProbeState::Unreachable => (
-            icons::WARNING,
-            match r.status {
-                Some(s) => format!("Unreachable · HTTP {s}"),
-                None => "Unreachable".into(),
-            },
-            p.amber,
-        ),
-        ProbeState::Skipped => (icons::MINUS, "Not testable".to_string(), p.muted),
-    };
-    let resp = kit::chip(ui, &icons::label(icon, &text), color);
-    let mut hover = String::new();
-    if !r.detail.is_empty() {
-        hover.push_str(&r.detail);
-    }
-    if r.at > 0 {
-        if !hover.is_empty() {
-            hover.push('\n');
-        }
-        hover.push_str(&format!("Tested {}{when}", fmt::when(r.at)));
-    }
-    if hover.is_empty() {
-        hover = "A test only shows whether the provider accepts the key".into();
-    }
-    resp.on_hover_text(hover)
-}
-
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KeyAct {
-    Test(SecretMeta),
-    Check(SecretMeta),
-    Label(SecretMeta),
-    Rotate(SecretMeta),
-    Delete(SecretMeta),
-    Access(SecretMeta),
-    Lineage(SecretMeta),
-    ApplyModels(SecretMeta),
+    Test,
+    Check,
+    Label,
+    Rotate,
+    Delete,
+    Access,
+    History,
+    ApplyModels,
 }
 
-/// One sealed key: provider, variable, label and a fixed mask; its test chip
-/// and integrity; re-test, check, label, rotate and delete.
-fn key_row(ui: &mut egui::Ui, k: &SecretMeta, provider: &str, focused: bool) -> Option<KeyAct> {
+fn life_color(p: &theme::Palette, k: &SecretMeta, now: i64) -> egui::Color32 {
+    match v::lifetime(k, now) {
+        v::Lifetime::Expired => p.red,
+        v::Lifetime::Expiring => p.amber,
+        v::Lifetime::Serving => p.text,
+    }
+}
+
+fn key_table(
+    ui: &mut egui::Ui,
+    rows: &[&SecretMeta],
+    view: &VaultView,
+    pick: &Pick,
+    now: i64,
+) -> Option<usize> {
     let p = theme::palette(ui.ctx());
-    let now = kls_store::now_ms();
-    let mut act = None;
-    ui.add_space(4.0);
-    let r = ui.horizontal_wrapped(|ui| {
-        ui.vertical(|ui| {
-            ui.label(
-                egui::RichText::new(icons::label(provider_logo(&k.provider), provider)).strong(),
-            );
-            let mut s = format!("{} · ••••••••", k.env);
-            if !k.label.is_empty() {
-                s.push_str(&format!(" · {}", k.label));
+    let cols = [
+        Col("Key", 190.0, 2.0),
+        Col("Provider", 150.0, 1.0),
+        Col("Last test", 180.0, 1.0),
+        Col("Expires", 110.0, 0.3),
+    ];
+    let size = (rows.len(), table::TWO);
+    table::show(ui, "vault_keys", &cols, size, Some(pick), |ui, i, c| {
+        let k = rows[i];
+        match c {
+            0 => {
+                let sub = if k.verify_error.is_empty() {
+                    kit::mono(&k.env, 12.0, p.muted)
+                } else {
+                    let t = icons::label(icons::SHIELD_WARNING, "Check failed");
+                    RichText::new(t).size(12.0).color(p.red)
+                };
+                table::two(ui, weight(key_title(k), 600.0).size(14.0), sub);
             }
-            ui.label(kit::mono(&s, 12.0, p.muted));
-        });
-        let t = probe::effective(k, now);
-        if t.state == ProbeState::Testing {
-            ui.spinner();
-        }
-        test_chip(ui, &t);
-        match v::lifetime(k, now) {
-            v::Lifetime::Expired => {
-                kit::chip(ui, &icons::label(icons::CLOCK, "Expired"), p.red).on_hover_text(
-                    "Refused at grant time; the value is kept so it can be extended",
+            1 => {
+                let name = provider_name(&k.provider, view);
+                table::say(
+                    ui,
+                    RichText::new(icons::label(provider_logo(&k.provider), &name)),
                 );
             }
-            v::Lifetime::Expiring => {
-                kit::chip(ui, &icons::label(icons::CLOCK, "Expiring"), p.amber)
-                    .on_hover_text(k.expires_at.map(fmt::when).unwrap_or_default());
+            2 => {
+                let (icon, text, c) = test_words(&p, &probe::effective(k, now));
+                table::say(ui, RichText::new(icons::label(icon, &text)).color(c));
             }
-            v::Lifetime::Serving => {}
-        }
-        if !k.nodes.is_empty() {
-            kit::chip(
-                ui,
-                &icons::label(icons::HARD_DRIVES, &k.nodes.len().to_string()),
-                p.muted,
-            )
-            .on_hover_text(format!("Only for {}", k.nodes.join(", ")));
-        }
-        if k.kind == "env" {
-            kit::chip(ui, &icons::label(icons::TERMINAL, "env"), p.cyan);
-        }
-        if k.version > 1 {
-            kit::chip(ui, &format!("v{}", k.version), p.muted)
-                .on_hover_text(format!("Fingerprint {}", k.fingerprint));
-        }
-        if k.rotate_every_days > 0 {
-            kit::chip(
-                ui,
-                &icons::label(
-                    icons::ARROWS_CLOCKWISE,
-                    &format!("{}d", k.rotate_every_days),
-                ),
-                p.cyan,
-            )
-            .on_hover_text("Auto-rotates with the management key");
-        }
-        if !k.models.is_empty() {
-            kit::chip(
-                ui,
-                &icons::label(icons::SPARKLE, &format!("{} models", k.models.len())),
-                p.cyan,
-            )
-            .on_hover_text(
-                k.models
-                    .iter()
-                    .take(20)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            );
-            if kit::ghost_button(ui, &icons::label(icons::PLUS, "Models"))
-                .on_hover_text("Add the models this key lists to the provider")
-                .clicked()
-            {
-                act = Some(KeyAct::ApplyModels(k.clone()));
+            _ => {
+                let text = expires(k.expires_at, now);
+                table::say(ui, RichText::new(text).color(life_color(&p, k, now)));
             }
         }
-        if !k.verify_error.is_empty() {
-            kit::chip(
-                ui,
-                &icons::label(icons::SHIELD_WARNING, "Check failed"),
-                p.red,
-            )
-            .on_hover_text(&k.verify_error);
-        } else if let Some(at) = k.verified_at {
-            kit::chip(ui, &icons::label(icons::SHIELD_CHECK, "Verified"), p.green).on_hover_text(
-                format!(
-                    "Opens with the master key · fingerprint {} · {}",
-                    k.fingerprint,
-                    fmt::when(at)
-                ),
-            );
+    })
+}
+
+/// What needs attention on a key: icon, colour, headline and what to do.
+fn alerts(
+    p: &theme::Palette,
+    k: &SecretMeta,
+    now: i64,
+) -> Vec<(&'static str, egui::Color32, String, String)> {
+    let mut out = Vec::new();
+    if !k.verify_error.is_empty() {
+        out.push((
+            icons::SHIELD_WARNING,
+            p.red,
+            "The last check failed".into(),
+            k.verify_error.clone(),
+        ));
+    }
+    let t = probe::effective(k, now);
+    let why = |what: &str| {
+        if t.detail.is_empty() {
+            what.to_string()
+        } else {
+            format!("{}\n{what}", t.detail)
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if kit::danger_button(ui, icons::TRASH)
-                .on_hover_text(format!("Delete {provider} key"))
-                .clicked()
-            {
-                act = Some(KeyAct::Delete(k.clone()));
+    };
+    match t.state {
+        ProbeState::Refused => out.push((
+            icons::X_CIRCLE,
+            p.red,
+            "The provider refused this key".into(),
+            why("Rotate it with a new value, or test it again."),
+        )),
+        ProbeState::Unreachable => out.push((
+            icons::WARNING,
+            p.amber,
+            "The provider could not be reached".into(),
+            why("The key may still work. Test it again."),
+        )),
+        _ => {}
+    }
+    match v::lifetime(k, now) {
+        v::Lifetime::Expired => out.push((
+            icons::CLOCK,
+            p.red,
+            "This key expired".into(),
+            "It is refused when a node asks for it. The value is kept, so you can extend it."
+                .into(),
+        )),
+        v::Lifetime::Expiring => out.push((
+            icons::CLOCK,
+            p.amber,
+            format!("Expires {}", expires(k.expires_at, now).to_lowercase()),
+            "After that it is refused when a node asks for it. The value is kept, so you can extend it."
+                .into(),
+        )),
+        v::Lifetime::Serving => {}
+    }
+    out
+}
+
+/// What the card lists, in order.
+fn facts(k: &SecretMeta, nodes: &[NodeName], now: i64) -> Vec<(&'static str, String)> {
+    let scope = if v::is_management_provider(&k.provider) {
+        "Never granted".into()
+    } else if k.nodes.is_empty() {
+        "Every node".into()
+    } else {
+        let names: Vec<String> = k.nodes.iter().map(|id| node_name(id, nodes)).collect();
+        names.join(", ")
+    };
+    let mut out = vec![("Nodes", scope)];
+    if let Some(e) = k.expires_at {
+        out.push(("Expires", fmt::when(e)));
+    }
+    let rotate = match k.rotate_every_days {
+        0 => "Off".into(),
+        1 => "Every day".into(),
+        n => format!("Every {n} days"),
+    };
+    out.push(("Auto-rotate", rotate));
+    out.push(("Version", format!("v{}", k.version.max(1))));
+    if !k.fingerprint.is_empty() {
+        out.push(("Fingerprint", k.fingerprint.clone()));
+    }
+    out.push(("Added", fmt::when(k.created_at)));
+    if let Some(r) = k.rotated_at {
+        out.push(("Rotated", format!("{}, {}", fmt::when(r), fmt::ago(now, r))));
+    }
+    let used = k.last_used_at.map_or("Never".into(), fmt::when);
+    out.push(("Last granted", used));
+    if let Some(t) = k.tested_at {
+        out.push(("Last test", fmt::when(t)));
+    }
+    out
+}
+
+fn fact(ui: &mut egui::Ui, name: &str, value: impl FnOnce(&mut egui::Ui)) {
+    let p = theme::palette(ui.ctx());
+    ui.add_space(8.0);
+    ui.horizontal_top(|ui| {
+        ui.label(RichText::new(name).size(13.5).color(p.muted));
+        ui.with_layout(Layout::right_to_left(Align::Min), value);
+    });
+    ui.add_space(8.0);
+    kit::hline_full(ui, p.line);
+}
+
+/// The chosen key: what needs attention, its facts and its actions.
+fn key_card(
+    ui: &mut egui::Ui,
+    k: &SecretMeta,
+    view: &VaultView,
+    nodes: &[NodeName],
+    now: i64,
+) -> Option<KeyAct> {
+    let p = theme::palette(ui.ctx());
+    let mut act = None;
+    kit::glow(ui)
+        .inner_margin(egui::Margin::same(20))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 14.0;
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let name = weight(key_title(k), 600.0).size(18.0).color(p.text);
+                ui.add(egui::Label::new(name).wrap());
+                ui.label(kit::mono(&k.env, 12.0, p.muted));
+            });
+            for (icon, color, head, what) in alerts(&p, k, now) {
+                kit::inset(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(icon).size(16.0).color(color));
+                        ui.label(weight(head, 600.0).size(14.0).color(p.text));
+                    });
+                    help_line(ui, &what, p.muted);
+                });
             }
-            if kit::ghost_button(ui, &icons::label(icons::ARROWS_CLOCKWISE, "Rotate")).clicked() {
-                act = Some(KeyAct::Rotate(k.clone()));
-            }
-            if kit::ghost_button(ui, icons::ARROW_COUNTER_CLOCKWISE)
-                .on_hover_text("Lineage and roll back")
-                .clicked()
-            {
-                act = Some(KeyAct::Lineage(k.clone()));
-            }
-            if kit::ghost_button(ui, icons::HARD_DRIVES)
-                .on_hover_text("Expiry, nodes, auto-rotate")
-                .clicked()
-            {
-                act = Some(KeyAct::Access(k.clone()));
-            }
-            if kit::ghost_button(ui, icons::PENCIL_SIMPLE)
-                .on_hover_text("Edit label")
-                .clicked()
-            {
-                act = Some(KeyAct::Label(k.clone()));
-            }
-            if kit::ghost_button(ui, icons::SHIELD_CHECK)
-                .on_hover_text("Run check")
-                .clicked()
-            {
-                act = Some(KeyAct::Check(k.clone()));
-            }
-            ui.add_enabled_ui(t.state != ProbeState::Testing, |ui| {
-                if kit::ghost_button(ui, icons::PLUGS_CONNECTED)
-                    .on_hover_text("Test again")
+            let busy = probe::effective(k, now).state == ProbeState::Testing;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let w = (ui.available_width() - 8.0) / 2.0;
+                let button = |icon: &str, text: &str, fill| {
+                    egui::Button::new(weight(icons::label(icon, text), 500.0).color(p.text))
+                        .fill(fill)
+                        .stroke(egui::Stroke::new(1.0, p.line_strong()))
+                        .min_size(vec2(w, 36.0))
+                };
+                if ui
+                    .add(button(icons::ARROWS_CLOCKWISE, "Rotate", p.panel2))
                     .clicked()
                 {
-                    act = Some(KeyAct::Test(k.clone()));
+                    act = Some(KeyAct::Rotate);
+                }
+                let (icon, word) = if busy {
+                    (icons::CIRCLE_NOTCH, "Testing")
+                } else {
+                    (icons::PLUGS_CONNECTED, "Test again")
+                };
+                let clear = egui::Color32::TRANSPARENT;
+                if ui.add_enabled(!busy, button(icon, word, clear)).clicked() {
+                    act = Some(KeyAct::Test);
                 }
             });
-            let when = match k.rotated_at {
-                Some(r) => format!("rotated {}", fmt::ago(now, r)),
-                None => format!("added {}", fmt::ago(now, k.created_at)),
-            };
-            ui.label(egui::RichText::new(when).size(12.0).color(p.muted))
-                .on_hover_text(format!(
-                    "Added {}{}{}",
-                    fmt::when(k.created_at),
-                    k.rotated_at
-                        .map(|r| format!(" · rotated {}", fmt::when(r)))
-                        .unwrap_or_default(),
-                    k.last_used_at
-                        .map(|r| format!(" · last granted {}", fmt::when(r)))
-                        .unwrap_or_default(),
-                ));
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (name, value) in facts(k, nodes, now) {
+                    fact(ui, name, |ui| {
+                        let text = if matches!(name, "Version" | "Fingerprint") {
+                            kit::mono(&value, 12.5, p.text)
+                        } else {
+                            RichText::new(&value).size(13.5).color(p.text)
+                        };
+                        ui.add(egui::Label::new(text).wrap());
+                    });
+                }
+                if !k.models.is_empty() {
+                    fact(ui, "Models", |ui| {
+                        let known = view.providers.iter().any(|x| x.id == k.provider);
+                        if known && kit::link(ui, "Add to provider", p.text).clicked() {
+                            act = Some(KeyAct::ApplyModels);
+                        }
+                        let text = format!("{} listed", k.models.len());
+                        let some: Vec<&str> = k.models.iter().take(20).map(|m| &**m).collect();
+                        ui.label(RichText::new(text).size(13.5).color(p.text))
+                            .on_hover_text(some.join(", "));
+                    });
+                }
+                fact(ui, "Check", |ui| {
+                    let (icon, text, c) = match k.verified_at {
+                        _ if !k.verify_error.is_empty() => {
+                            (icons::SHIELD_WARNING, "Failed".to_string(), p.red)
+                        }
+                        Some(at) => (
+                            icons::SHIELD_CHECK,
+                            format!("Verified {}", fmt::ago(now, at)),
+                            p.green,
+                        ),
+                        None => (icons::MINUS, "Not checked".into(), p.muted),
+                    };
+                    ui.label(RichText::new(icons::label(icon, &text)).size(13.5).color(c));
+                });
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(18.0, 10.0);
+                for (text, a) in [
+                    ("Expiry and nodes", KeyAct::Access),
+                    ("History", KeyAct::History),
+                    ("Run check", KeyAct::Check),
+                    ("Edit label", KeyAct::Label),
+                    ("Delete", KeyAct::Delete),
+                ] {
+                    let c = if a == KeyAct::Delete { p.red } else { p.text };
+                    // A link moves to the next line whole.
+                    let font = egui::FontId::proportional(13.0);
+                    let g = ui.painter().layout_no_wrap(text.into(), font, c);
+                    if g.size().x > ui.available_size_before_wrap().x {
+                        ui.end_row();
+                    }
+                    if kit::link(ui, text, c).clicked() {
+                        act = Some(a);
+                    }
+                }
+            });
         });
-    });
-    if focused {
-        r.response.scroll_to_me(Some(egui::Align::Center));
-        ui.painter().rect_stroke(
-            r.response.rect,
-            0.0,
-            egui::Stroke::new(1.0, p.gold_edge),
-            egui::StrokeKind::Outside,
-        );
-    }
-    ui.add_space(4.0);
     act
 }
 
-/// The grant log with revoke.
-fn grants(ui: &mut egui::Ui, model: &Model, view: &VaultView) {
+// ---- grants ----------------------------------------------------------------------
+
+/// The grant log; gives a grant to revoke once that is confirmed.
+fn grants(ui: &mut egui::Ui, view: &VaultView) -> Option<Confirm> {
     let p = theme::palette(ui.ctx());
     let now = kls_store::now_ms();
     if view.grants.is_empty() {
         kit::empty(ui, icons::FINGERPRINT, "No grants");
-        return;
+        return None;
     }
-    let mut revoke: Option<String> = None;
-    let mut lines = Vec::new();
-    TableBuilder::new(ui)
-        .id_salt("vault_grants")
-        .striped(false)
-        .vscroll(false)
-        .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-        .column(Column::auto().at_least(140.0))
-        .column(Column::auto().at_least(120.0))
-        .column(Column::remainder().at_least(160.0))
-        .column(Column::auto().at_least(90.0))
-        .column(Column::auto().at_least(80.0))
-        .header(28.0, |mut h| {
-            for t in ["When", "Providers", "Purpose", "State", ""] {
-                lines.push(h.col(|ui| kit::th(ui, t)).0);
+    let mut revoke = None;
+    let cols = [
+        Col("When", 180.0, 0.0),
+        Col("Providers", 160.0, 1.0),
+        Col("Purpose", 200.0, 2.0),
+        Col("State", 120.0, 0.0),
+        Col("", 90.0, 0.0),
+    ];
+    let size = (view.grants.len(), table::LINE);
+    table::show(ui, "vault_grants", &cols, size, None, |ui, i, c| {
+        let g = &view.grants[i];
+        let state = if g.revoked_at.is_some() {
+            "revoked"
+        } else if g.expires_at <= now {
+            "expired"
+        } else {
+            "live"
+        };
+        match c {
+            0 => {
+                table::say(ui, RichText::new(fmt::when(g.created_at)).color(p.muted));
             }
-        })
-        .body(|mut body| {
-            for g in &view.grants {
-                body.row(30.0, |mut row| {
-                    row.col(|ui| {
-                        ui.label(egui::RichText::new(fmt::when(g.created_at)).color(p.muted));
-                    });
-                    row.col(|ui| {
-                        ui.label(g.providers.join(", "));
-                    });
-                    row.col(|ui| {
-                        ui.label(egui::RichText::new(&g.purpose).color(p.muted));
-                        if !g.missing.is_empty() {
-                            kit::chip(
-                                ui,
-                                &icons::label(icons::WARNING, &g.missing.join(", ")),
-                                p.amber,
-                            )
-                            .on_hover_text("No key");
-                        }
-                    });
-                    let state = if g.revoked_at.is_some() {
-                        "revoked"
-                    } else if g.expires_at <= now {
-                        "expired"
-                    } else {
-                        "live"
-                    };
-                    row.col(|ui| {
-                        let c = kit::status_color(&p, state);
-                        kit::dot(ui, c);
-                        ui.label(egui::RichText::new(state).color(c));
-                    });
-                    row.col(|ui| {
-                        if state == "live"
-                            && kit::danger_button(ui, &icons::label(icons::PROHIBIT, "Revoke"))
-                                .clicked()
-                        {
-                            revoke = Some(g.id.clone());
-                        }
-                    });
-                    lines.push(row.response().rect);
-                });
+            1 => {
+                table::say(ui, RichText::new(g.providers.join(", ")));
             }
-        });
-    kit::row_lines(ui, &lines, p.line);
-    if let Some(id) = revoke {
-        model.act(move |m| async move {
-            v::revoke_grant(m.core(), &id).await?;
-            Ok(Some(Notice::Info("Grant revoked".into())))
-        });
-    }
-}
-
-/// "Never", "1 day", "30 days".
-fn expiry_label(days: i64) -> String {
-    match days {
-        0 => "Never".into(),
-        1 => "1 day".into(),
-        d => format!("{d} days"),
-    }
-}
-
-// ---- MCP bindings ---------------------------------------------------------------
-
-/// MCP secret bindings (#26): a vault env secret bound to the (server, key)
-/// it feeds on the host. Only names are shown or stored; a dispatch that
-/// picks a binding gets the value in its `VaultGrant.mcp` at send time.
-struct McpTab {
-    data: Loader<Vec<kls_core::sessions::start::StoredBinding>>,
-    server: String,
-    key: String,
-    secret: String,
-}
-
-impl McpTab {
-    fn new(model: &Model) -> Self {
-        Self {
-            data: Loader::new(model, &["vault."], |core| async move {
-                kls_core::sessions::start::mcp_bindings(&core).await
+            2 => {
+                if !g.missing.is_empty() {
+                    let t = format!("No key: {}", g.missing.join(", "));
+                    let t = icons::label(icons::WARNING, &t);
+                    table::say(ui, RichText::new(t).color(p.amber));
+                }
+                table::say(ui, RichText::new(&g.purpose).color(p.muted));
+            }
+            3 => {
+                let c = kit::status_color(&p, state);
+                kit::dot(ui, c);
+                let word = match state {
+                    "revoked" => "Revoked",
+                    "expired" => "Expired",
+                    _ => "Live",
+                };
+                table::say(ui, RichText::new(word).color(c));
+            }
+            _ => table::actions(ui, |ui| {
+                if state == "live" && kit::link(ui, "Revoke", p.red).clicked() {
+                    revoke = Some(Confirm::Grant(g.id.clone(), g.providers.join(", ")));
+                }
             }),
-            server: String::new(),
-            key: String::new(),
-            secret: String::new(),
         }
+    });
+    revoke
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A core whose vault key is a file in `dir`, never the OS keyring.
+    pub async fn core(dir: &std::path::Path) -> kls_core::Core {
+        let core = kls_core::Core::open(dir, None).await.unwrap();
+        let file = v::backend_named(&core, "file").await.unwrap();
+        v::install_vault(&core, file).await.unwrap();
+        // A saved key would otherwise be tested at its provider.
+        let off = core.store().set_setting(probe::AUTO_TEST_SETTING, "off");
+        off.await.unwrap();
+        core
     }
 
-    fn origin() -> kls_core::hosts::Origin {
-        kls_core::hosts::Origin {
-            actor: "owner".into(),
-            surface: "vault/mcp".into(),
+    const NOW: i64 = 1_800_000_000_000;
+
+    fn key(id: &str, state: &str, expires_at: Option<i64>) -> SecretMeta {
+        SecretMeta {
+            id: id.into(),
+            provider: "acme".into(),
+            env: "ACME_KEY".into(),
+            test_state: state.into(),
+            expires_at,
             ..Default::default()
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, model: &Model, view: &VaultView) {
-        let p = theme::palette(ui.ctx());
-        let env: Vec<&SecretMeta> = view
-            .secrets
-            .iter()
-            .filter(|s| s.provider == v::ENV_PROVIDER)
-            .collect();
-        ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new(icons::label(icons::PLUS, "Bind")).strong());
-            ui.add(
-                egui::TextEdit::singleline(&mut self.server)
-                    .hint_text("server")
-                    .desired_width(120.0),
-            );
-            ui.add(
-                egui::TextEdit::singleline(&mut self.key)
-                    .hint_text("key")
-                    .desired_width(100.0),
-            );
-            egui::ComboBox::from_id_salt("mcp_secret")
-                .selected_text(icons::label(
-                    icons::KEY,
-                    if self.secret.is_empty() {
-                        "env secret"
-                    } else {
-                        &self.secret
-                    },
-                ))
-                .show_ui(ui, |ui| {
-                    for s in &env {
-                        ui.selectable_value(&mut self.secret, s.env.clone(), &s.env);
-                    }
-                });
-            let b = kls_core::gateway::McpBinding {
-                server: self.server.trim().into(),
-                key: self.key.trim().into(),
-                secret: self.secret.clone(),
-            };
-            let ok = kls_core::sessions::start::check_binding(&b);
-            let r = ui.add_enabled_ui(ok.is_ok(), |ui| {
-                theme::primary_button(ui, &icons::label(icons::LINK, "Bind"))
-            });
-            let r = match &ok {
-                Err(why) if !self.server.is_empty() => r.inner.on_disabled_hover_text(why),
-                _ => r.inner,
-            };
-            if r.clicked() {
-                self.server.clear();
-                self.key.clear();
-                model.act(move |m| async move {
-                    kls_core::sessions::start::mcp_bind(m.core(), b, &Self::origin()).await?;
-                    Ok(Some(Notice::Info("Bound".into())))
-                });
-            }
-        });
-        if env.is_empty() {
-            ui.weak(icons::label(icons::KEY, "No env secrets"))
-                .on_hover_text("Add key › Env var");
-        }
-        ui.add_space(8.0);
-        let rows = match self.data.get() {
-            None => {
-                ui.spinner();
-                return;
-            }
-            Some(Err(e)) => {
-                ui.colored_label(p.red, e);
-                return;
-            }
-            Some(Ok(rows)) => rows,
+    #[test]
+    fn keys_that_need_attention_come_first_and_connectors_are_left_out() {
+        let mut slack = key("slack", "", None);
+        slack.provider = "connector-slack".into();
+        let view = VaultView {
+            secrets: vec![
+                key("fine", "accepted", None),
+                key("soon", "accepted", Some(NOW + 6 * DAY_MS)),
+                slack,
+                key("refused", "refused", None),
+                key("expired", "accepted", Some(NOW - 1)),
+            ],
+            ..Default::default()
         };
-        if rows.is_empty() {
-            kit::empty(ui, icons::PLUG, "No bindings");
-            return;
-        }
-        let mut unbind: Option<(String, String)> = None;
-        let mut lines = Vec::new();
-        TableBuilder::new(ui)
-            .id_salt("vault_mcp")
-            .striped(false)
-            .vscroll(false)
-            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(Column::auto().at_least(140.0))
-            .column(Column::auto().at_least(160.0))
-            .column(Column::remainder().at_least(160.0))
-            .column(Column::auto().at_least(80.0))
-            .header(28.0, |mut h| {
-                for t in ["Server:key", "Secret", "Bound", ""] {
-                    lines.push(h.col(|ui| kit::th(ui, t)).0);
-                }
-            })
-            .body(|mut body| {
-                for s in rows.iter() {
-                    let b = &s.binding;
-                    let missing = !env.iter().any(|e| e.env.eq_ignore_ascii_case(&b.secret));
-                    body.row(30.0, |mut row| {
-                        row.col(|ui| {
-                            ui.label(kit::mono(&format!("{}:{}", b.server, b.key), 12.0, p.text));
-                        });
-                        row.col(|ui| {
-                            ui.label(icons::label(icons::KEY, &b.secret));
-                            if missing {
-                                kit::chip(ui, &icons::label(icons::WARNING, "gone"), p.amber)
-                                    .on_hover_text("No such env secret: nothing is sent");
-                            }
-                        });
-                        row.col(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{} · {}",
-                                    fmt::when(s.at),
-                                    if s.surface.is_empty() {
-                                        s.by.as_str()
-                                    } else {
-                                        s.surface.as_str()
-                                    }
-                                ))
-                                .color(p.muted),
-                            )
-                            .on_hover_text(format!("by {} from {}", s.by, s.surface));
-                        });
-                        row.col(|ui| {
-                            if kit::danger_button(ui, &icons::label(icons::TRASH, "Unbind"))
-                                .clicked()
-                            {
-                                unbind = Some((b.server.clone(), b.key.clone()));
-                            }
-                        });
-                        lines.push(row.response().rect);
-                    });
-                }
-            });
-        kit::row_lines(ui, &lines, p.line);
-        if let Some((server, key)) = unbind {
-            model.act(move |m| async move {
-                kls_core::sessions::start::mcp_unbind(m.core(), &server, &key, &Self::origin())
-                    .await?;
-                Ok(Some(Notice::Info("Unbound".into())))
-            });
-        }
-    }
-}
-
-#[cfg(test)]
-mod kiro_connector_ui_tests {
-    use super::*;
-
-    #[test]
-    fn connector_form_lists_the_kind_fields_and_checks_like_the_save() {
-        let mut f = ConnectorForm::new("webhook", None);
-        let names: Vec<&str> = f.fields.iter().map(|(k, _)| k.as_str()).collect();
-        assert_eq!(names, ["url", "signingSecret", "previousSecret"]);
-        assert!(f.rule().unwrap().contains("url"));
-        f.fields[0].1 = "https://hooks.example.com/abc".into();
-        f.fields[1].1 = "whsec-0123456789".into();
-        assert!(f.rule().is_none(), "the optional field may stay empty");
-        f.fields[0].1 = "http://hooks.example.com/abc".into();
-        assert!(f.rule().unwrap().contains("https"));
-        assert!(ConnectorForm::new("nope", None).rule().is_some());
+        assert_eq!(listed(&view, NOW), ["refused", "expired", "soon", "fine"]);
     }
 
     #[test]
-    fn kiro_status_renders_a_summary_or_the_rule() {
-        let ctx = egui::Context::default();
-        let good = serde_json::json!({"refresh_token":"r-0123456789","client_id":"c",
-            "client_secret":"s-0123456789","region":"eu-central-1"})
-        .to_string();
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            egui::CentralPanel::default().show(ui, |ui| {
-                kiro_status(ui, &good);
-                kiro_status(ui, "{}");
-            });
+    fn a_key_says_everything_that_is_wrong_with_it() {
+        let p = theme::DARK;
+        let heads = |k: &SecretMeta| -> Vec<String> {
+            alerts(&p, k, NOW).into_iter().map(|a| a.2).collect()
+        };
+        assert!(heads(&key("k", "accepted", None)).is_empty());
+        assert_eq!(
+            heads(&key("k", "unreachable", Some(NOW + 6 * DAY_MS))),
+            ["The provider could not be reached", "Expires in 6 days"]
+        );
+        let mut k = key("k", "refused", Some(NOW - 1));
+        k.verify_error = "bad tag".into();
+        assert_eq!(
+            heads(&k),
+            [
+                "The last check failed",
+                "The provider refused this key",
+                "This key expired"
+            ]
+        );
+    }
+
+    #[test]
+    fn facts_keep_the_fingerprint_and_last_grant() {
+        let mut k = key("k", "", None);
+        (k.fingerprint, k.rotate_every_days) = ("abcd".into(), 30);
+        let f = facts(&k, &[], NOW);
+        let get = |n: &str| f.iter().find(|(k, _)| *k == n).map(|(_, v)| v.as_str());
+        assert_eq!(get("Fingerprint"), Some("abcd"));
+        assert_eq!(get("Last granted"), Some("Never"));
+        assert_eq!(get("Auto-rotate"), Some("Every 30 days"));
+        assert_eq!(get("Nodes"), Some("Every node"));
+        assert_eq!(get("Version"), Some("v1"));
+    }
+
+    #[test]
+    fn a_confirm_names_what_is_lost_and_does_only_that() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        rt.block_on(async {
+            let core = core(dir.path()).await;
+            let value = || SecretString::new("sk-test-0123456789");
+            let k = v::put_secret(&core, "anthropic", "A_KEY", "a", value())
+                .await
+                .unwrap();
+            v::put_env_secret(&core, "GITHUB_TOKEN", "", value())
+                .await
+                .unwrap();
+            let b = McpBinding {
+                server: "github".into(),
+                key: "token".into(),
+                secret: "GITHUB_TOKEN".into(),
+            };
+            kls_core::sessions::start::mcp_bind(&core, b.clone(), &mcp::origin())
+                .await
+                .unwrap();
+            let g = v::grant_for(&core, &["anthropic".into()], 60_000)
+                .await
+                .unwrap()
+                .unwrap();
+
+            let c = Confirm::Unbind(b);
+            assert!(c.words().3.contains("The secret stays"));
+            c.run(&core).await.unwrap();
+            let left = kls_core::sessions::start::mcp_bindings(&core)
+                .await
+                .unwrap();
+            assert!(left.is_empty());
+
+            let c = Confirm::Grant(g.grant_id.clone(), "anthropic".into());
+            assert!(c.words().3.contains("not recalled"));
+            c.run(&core).await.unwrap();
+            let view = v::vault_view(&core).await.unwrap();
+            assert!(view.grants[0].revoked_at.is_some());
+            assert_eq!(view.secrets.len(), 2);
+
+            let c = Confirm::Secret(k);
+            assert_eq!(c.words().1, "Delete a?");
+            c.run(&core).await.unwrap();
+            let view = v::vault_view(&core).await.unwrap();
+            assert_eq!(view.secrets.len(), 1);
         });
-        out.textures_delta.clear();
-        assert!(kiro::login_rule(&good).is_empty());
-        assert!(!kiro::login_rule("{}").is_empty());
-        assert_eq!(provider_logo(kiro::PROVIDER), "\u{E62A}");
+    }
+
+    #[test]
+    fn logos() {
+        assert_eq!(provider_logo("kiro"), "\u{E62A}");
+        assert_eq!(provider_logo("env"), icons::TERMINAL);
     }
 }
