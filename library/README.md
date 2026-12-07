@@ -8,6 +8,7 @@ through the checks its kind has.
 |---|---|
 | `recommendations/` | Default recommendation rules (docs/recommendations.md) |
 | `model-advice/` | Default advice for finding a local model (docs/local-llm.md) |
+| `launch-profiles/` | Built-in ways to start a local model server, also used by `kls-broker` (docs/local-llm.md) |
 | `readiness/` | Default changes to readiness rules (docs/readiness.md) |
 | Any other kind | A read-only copy under `builtin/` that people can make their own |
 

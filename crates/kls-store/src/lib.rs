@@ -884,6 +884,7 @@ pub mod library_accepted;
 pub mod library_fs;
 pub mod libsearch;
 pub mod llm;
+pub mod llm_runs;
 pub mod native;
 pub mod readiness;
 pub mod router;

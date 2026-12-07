@@ -15,10 +15,12 @@
 //!   per format (GGUF quants, AWQ, BF16).
 //! - [`sandbox`]: the optional bubblewrap wrapper, ported from belai's
 //!   `internal/sandbox.BwrapArgs`, with GPU device binds.
+//! - [`file`]: a profile as a library file.
 //! - [`seeds`]: the built-in launch profiles (Gemma 4 E4B and E2B on
 //!   llama-server Vulkan, vLLM ROCm and vLLM CPU).
 
 pub mod card;
+pub mod file;
 pub mod preset;
 pub mod profile;
 pub mod sandbox;

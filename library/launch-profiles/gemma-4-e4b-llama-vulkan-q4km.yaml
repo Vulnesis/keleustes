@@ -1,0 +1,16 @@
+card: google/gemma-4-E4B-it
+labels:
+- recommended
+model:
+  quant: Q4_K_M
+  repo: unsloth/gemma-4-E4B-it-GGUF
+  type: hf
+name: llama-server (Vulkan, Q4_K_M, 128K)
+preferred: true
+runtime: llama-server
+served_model_name: gemma-4-e4b
+values:
+  ctx_size: '131072'
+  flash_attn: auto
+  jinja: 'true'
+  n_gpu_layers: '99'

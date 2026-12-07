@@ -3415,8 +3415,10 @@ name = "kls-llm-presets"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "kls-builtin",
  "serde",
  "serde_json",
+ "serde_norway",
 ]
 
 [[package]]

@@ -580,6 +580,8 @@ pub fn starter(path: &str) -> String {
         "readiness" => "rules:\n  - id: signing.off\n    severity: medium\n".into(),
         // docs/local-llm.md, Your own advice.
         "model-advice" => "fit:\n  gpu_share: 0.85\n".into(),
+        // docs/local-llm.md, Profiles as files.
+        "launch-profile" => "name: \nruntime: llama-server\nmodel: {type: hf, repo: , quant: Q4_K_M}\nserved_model_name: \nvalues:\n  ctx_size: 32768\n".into(),
         k => lf::render_item(k, &name, "", ""),
     }
 }

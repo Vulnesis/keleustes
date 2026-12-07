@@ -133,6 +133,18 @@ pub async fn check(core: &Core, path: &str, text: &str) -> Result<()> {
     check_known(core, path, text, known.as_deref()).await
 }
 
+/// What saving `text` at `path`, or deleting it, does beyond the file
+/// ([`FileKind::effect`]); empty for most kinds.
+pub async fn effect(core: &Core, path: &str, text: Option<&str>) -> Result<String> {
+    match kind_of_path(path) {
+        Some((kind, name)) => match extra(&kind) {
+            Some(x) => x.effect(core, &name, text).await,
+            None => Ok(String::new()),
+        },
+        None => Ok(String::new()),
+    }
+}
+
 /// The item a path holds now.
 async fn known_id(core: &Core, path: &str) -> Result<Option<String>> {
     let folder = folder_key(core, &root(core).await)?;

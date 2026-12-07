@@ -25,14 +25,15 @@ pub fn in_use() -> Arc<Vec<Rule>> {
     IN_USE.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// Adds every file-only kind (these rules, readiness overrides, model
-/// advice) and the shipped files to the library sync, then puts the accepted
+/// Adds the kinds this process runs from (these rules, readiness rules, model
+/// advice, launch profiles) and the shipped files to the library sync, then puts the accepted
 /// files in use. Called once the data directory is open, before the first
 /// scan.
 pub async fn use_library(core: &Core) {
     library_fs::register(Arc::new(Rules));
     kls_readiness::overrides::register();
     kls_core::llm::advice::register();
+    kls_core::llm::profile_files::register();
     library_fs::register_builtins(
         "shipped",
         Arc::new(|| {
@@ -42,6 +43,9 @@ pub async fn use_library(core: &Core) {
                 .collect()
         }),
     );
+    if let Err(e) = kls_core::llm::providers::ensure_seed_profiles(core).await {
+        tracing::warn!("built-in launch profiles: {e:#}");
+    }
     if let Err(e) = library_fs::load(core).await {
         tracing::warn!("loading the library files in force: {e:#}");
     }

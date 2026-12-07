@@ -15,7 +15,7 @@ use kls_store::llm::{LaunchProfileRow, LlmProvider};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::kinds;
+use super::{kinds, rollout};
 use crate::Core;
 use crate::hosts::{ActionRequest, Origin, request_action};
 use kls_store::host::HostActionRow;
@@ -47,30 +47,37 @@ fn origin() -> Origin {
     Origin::owner("llm")
 }
 
-/// The built-in launch profiles, saved once (a person's edits to a copy are
-/// kept; the built-ins themselves are read-only).
+fn profile_row(p: &LaunchProfile, builtin: bool) -> Result<LaunchProfileRow> {
+    let now = kls_store::now_ms();
+    Ok(LaunchProfileRow {
+        id: p.id.clone(),
+        card_id: p.card.clone().unwrap_or_default(),
+        name: p.name.clone(),
+        runtime: p.runtime.id().into(),
+        profile_json: serde_json::to_string(p)?,
+        preferred: p.preferred,
+        builtin,
+        verified_json: "{}".into(),
+        created_at: now,
+        updated_at: now,
+    })
+}
+
+/// Brings the built-in launch profiles up to what this Keleustes ships. A
+/// profile of a person's own is left alone, also one with a built-in's id
+/// ([`super::profile_files`]). A running server takes a new built-in at its
+/// next start. Returns how many changed.
 pub async fn ensure_seed_profiles(core: &Core) -> Result<usize> {
     let store = core.store();
     let mut n = 0;
-    let now = kls_store::now_ms();
     for p in seeds::all() {
-        if store.launch_profile(&p.id).await?.is_some() {
+        let row = profile_row(&p, true)?;
+        if let Some(old) = store.launch_profile(&p.id).await?
+            && (!old.builtin || old.profile_json == row.profile_json)
+        {
             continue;
         }
-        store
-            .upsert_launch_profile(&LaunchProfileRow {
-                id: p.id.clone(),
-                card_id: p.card.clone().unwrap_or_default(),
-                name: p.name.clone(),
-                runtime: p.runtime.id().into(),
-                profile_json: serde_json::to_string(&p)?,
-                preferred: p.preferred,
-                builtin: true,
-                verified_json: "{}".into(),
-                created_at: now,
-                updated_at: now,
-            })
-            .await?;
+        store.upsert_launch_profile(&row).await?;
         n += 1;
     }
     Ok(n)
@@ -79,26 +86,18 @@ pub async fn ensure_seed_profiles(core: &Core) -> Result<usize> {
 /// Saves a person's launch profile (validated whole).
 pub async fn save_profile(core: &Core, p: &LaunchProfile) -> Result<()> {
     p.validate()?;
-    let store = core.store();
-    if let Some(old) = store.launch_profile(&p.id).await?
+    if let Some(old) = core.store().launch_profile(&p.id).await?
         && old.builtin
     {
         bail!("{} is built in; save a copy under another id", p.id);
     }
-    let now = kls_store::now_ms();
-    store
-        .upsert_launch_profile(&LaunchProfileRow {
-            id: p.id.clone(),
-            card_id: p.card.clone().unwrap_or_default(),
-            name: p.name.clone(),
-            runtime: p.runtime.id().into(),
-            profile_json: serde_json::to_string(p)?,
-            preferred: p.preferred,
-            builtin: false,
-            verified_json: "{}".into(),
-            created_at: now,
-            updated_at: now,
-        })
+    put_profile(core, p, false).await
+}
+
+/// Saves a checked profile as a person's own, or as the built-in it is.
+pub(super) async fn put_profile(core: &Core, p: &LaunchProfile, builtin: bool) -> Result<()> {
+    core.store()
+        .upsert_launch_profile(&profile_row(p, builtin)?)
         .await?;
     core.emit(
         kinds::PROFILE_SAVED,
@@ -230,15 +229,8 @@ async fn get(core: &Core, id: &str) -> Result<LlmProvider> {
 /// Asks the broker to start the provider's server.
 pub async fn enable(core: &Core, id: &str) -> Result<HostActionRow> {
     let mut p = get(core, id).await?;
-    let prof = profile(core, &p.profile_id).await?;
-    let row = request_action(
-        core,
-        ActionRequest::new(&p.node_id, "server_start", origin())
-            .param("provider_id", &p.id)
-            .param("profile", &serde_json::to_string(&prof)?)
-            .param("key_hashes", &p.key_sha256),
-    )
-    .await?;
+    let prof = rollout::profile_for(core, &p).await?;
+    let row = rollout::send(core, &p, &prof, "server_start").await?;
     p.enabled = true;
     p.updated_at = kls_store::now_ms();
     core.store().upsert_llm_provider(&p).await?;
@@ -258,6 +250,7 @@ pub async fn disable(core: &Core, id: &str) -> Result<HostActionRow> {
     p.enabled = false;
     p.updated_at = kls_store::now_ms();
     core.store().upsert_llm_provider(&p).await?;
+    rollout::stopped(core, id).await?;
     core.emit(kinds::PROVIDER_DISABLED, id, &json!({ "action": row.id }))
         .await?;
     Ok(row)
@@ -279,16 +272,9 @@ pub async fn switch_profile(
             p.served_model_name
         );
     }
+    rollout::forgive(core, id).await?;
     let row = if p.enabled {
-        Some(
-            request_action(
-                core,
-                ActionRequest::new(&p.node_id, "profile_switch", origin())
-                    .param("provider_id", &p.id)
-                    .param("profile", &serde_json::to_string(&prof)?),
-            )
-            .await?,
-        )
+        Some(rollout::send(core, &p, &prof, "profile_switch").await?)
     } else {
         None
     };
@@ -493,6 +479,7 @@ pub async fn delete(core: &Core, id: &str) -> Result<bool> {
         bail!("turn {id} off first");
     }
     let gone = core.store().delete_llm_provider(id).await?;
+    core.store().delete_provider_run(id).await?;
     if let Some(s) = crate::vault::existing_secret(core, &vault_provider(id), &key_env(id)).await? {
         crate::vault::delete_secret(core, &s.id).await?;
     }

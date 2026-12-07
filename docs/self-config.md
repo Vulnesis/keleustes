@@ -12,14 +12,11 @@ It can change:
   guardrails, budget defaults and maintenance windows.
 - Budgets.
 - Library files: workflows, agents, crews, skills, prompts, commands,
-  processes, recommendation rules, changes to readiness rules and model
-  search advice.
-- Which saved launch profile is preferred.
+  processes, recommendation rules, readiness rules, model search advice and
+  launch profiles (not ones with a custom runtime, which runs any program).
 
 It cannot reach keys and secrets, hooks, MCP servers, the kill switch, nodes
-or the code. Built-in launch profiles are compiled in, so a session cannot
-change them. A saved
-skill, prompt, command or process still has to be sent to a host from the
+or the code. A saved skill, prompt, command or process still has to be sent to a host from the
 Library screen.
 
 ## Choosing a model
@@ -64,6 +61,10 @@ not `library.files` is on.
 
 A workflow is published in one step: graph, name, enabled state and triggers
 together, or nothing. A draft in the editor is left as it is.
+
+A launch profile proposal names the providers whose server it restarts and
+shows the command. A profile that does not get a server ready is taken back
+([Profiles as files](local-llm.md#profiles-as-files)).
 
 ## What holds it in
 

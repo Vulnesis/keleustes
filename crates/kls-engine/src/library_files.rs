@@ -166,7 +166,7 @@ impl FileKind for Workflows {
 pub fn builtins() -> Vec<(String, String)> {
     let mut out = vec![(
         "README.md".to_string(),
-        "# What Keleustes ships\n\nRead-only copies of what Keleustes ships, rewritten on every sync. Copy an\nagent or crew into `agents/` or `crews/` at the top of the library to make\nit your own: yours is used in place of the builtin with that name. Files\nin `recommendations/`, `readiness/` and `model-advice/` go over the builtin ones.\n".to_string(),
+        "# What Keleustes ships\n\nRead-only copies of what Keleustes ships, rewritten on every sync. Copy an\nagent or crew into `agents/` or `crews/` at the top of the library to make\nit your own: yours is used in place of the builtin with that name. So is a file in `launch-profiles/`.\nFiles in `recommendations/`, `readiness/` and `model-advice/` go over the\nbuiltin ones.\n".to_string(),
     )];
     for p in crate::catalogue::profiles() {
         let mut meta = p.clone();

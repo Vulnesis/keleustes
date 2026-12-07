@@ -21,7 +21,9 @@ pub mod local;
 pub mod logs;
 pub mod models;
 pub mod naming;
+pub mod profile_files;
 pub mod providers;
+pub mod rollout;
 pub mod search;
 pub mod status;
 
@@ -39,6 +41,11 @@ pub mod kinds {
     pub const PROVIDER_DISPATCH: &str = "llm.provider.dispatch";
     pub const CARD_SAVED: &str = "llm.card.saved";
     pub const PROFILE_SAVED: &str = "llm.profile.saved";
+    /// A changed profile did not get a server ready; the last one that did is
+    /// used again.
+    pub const PROFILE_FAILED: &str = "llm.profile.failed";
+    /// A changed profile waits for the server's next start.
+    pub const PROFILE_NOT_SENT: &str = "llm.profile.not_sent";
     pub const TITLE_SUGGESTED: &str = "llm.title.suggested";
 }
 

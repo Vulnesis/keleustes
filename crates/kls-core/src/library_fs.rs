@@ -187,6 +187,11 @@ pub trait FileKind: Send + Sync {
     fn touches(&self, _event_kind: &str) -> bool {
         false
     }
+    /// What saving `text` at `name` (or deleting it) does beyond the file, for
+    /// the person asked about it.
+    async fn effect(&self, _core: &Core, _name: &str, _text: Option<&str>) -> Result<String> {
+        Ok(String::new())
+    }
 }
 
 type Fixed = Arc<dyn Fn() -> Vec<(String, String)> + Send + Sync>;
@@ -1342,7 +1347,8 @@ mod accepted;
 pub mod models;
 
 pub use accepted::{
-    ACCEPTED, accepted_files, activate, apply_text, check, delete, load, previous, restore, working,
+    ACCEPTED, accepted_files, activate, apply_text, check, delete, effect, load, previous, restore,
+    working,
 };
 
 #[cfg(test)]

@@ -127,12 +127,20 @@ pub(super) async fn behind(core: &Core, t: &Target) -> Result<Value> {
         .llm_provider(&t.provider)
         .await?
         .ok_or_else(|| anyhow!("no provider {}", t.provider))?;
-    let profile = store.launch_profile(&p.profile_id).await?;
+    // What the server was started with, which a later edit does not change.
+    let sent = store.provider_run(&p.id).await?.sent_json;
+    let profile = match sent.is_empty() {
+        true => store
+            .launch_profile(&p.profile_id)
+            .await?
+            .map(|r| r.profile_json),
+        false => Some(sent),
+    };
     Ok(json!([
         p.node_id,
         p.served_model_name,
         p.profile_id,
-        profile.map(|r| r.profile_json)
+        profile
     ]))
 }
 

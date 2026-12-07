@@ -53,7 +53,51 @@ Built-in profiles (`kls-broker profiles`):
 | `gemma-4-e4b-vllm-cpu-bf16` | vLLM CPU, BF16 | no |
 | `gemma-4-e2b-*` | the same four for Gemma 4 E2B | llama-server |
 
-Built-in profiles are read only. Save a copy to change one.
+Built-in profiles are read only in the app. Save a copy to change one, or put
+a file in its place.
+
+### Profiles as files
+
+Your profiles are files in the library folder ([The library as
+files](library.md)): `launch-profiles/<id>.yaml`, one profile each.
+
+```yaml
+name: Gemma E2B, short context
+card: google/gemma-4-E2B-it
+runtime: llama-server
+model: {type: hf, repo: unsloth/gemma-4-E2B-it-GGUF, quant: Q4_K_M}
+served_model_name: gemma-4-e2b
+values:
+  ctx_size: 32768
+  n_gpu_layers: 99
+```
+
+- The id is the file's name. A file with a built-in's id is used in its place;
+  deleting it puts the built-in back. The built-in ones are
+  `library/launch-profiles/` in the repository, copied to
+  `builtin/launch-profiles/`. They follow each release.
+- A file is the whole profile, checked as it is in the app. An unknown field is
+  refused, and the last working version stays in use.
+- A file cannot use the `custom` runtime, which runs any program, or hold
+  anything that looks like a secret. Profiles that do stay in the app only.
+- A profile a provider uses cannot be deleted or change its
+  `served_model_name`.
+
+When a file changes how a running server starts, the server is restarted with
+it within a few seconds of its broker being online. A change to the name,
+labels, card or `preferred` restarts nothing.
+
+### When a profile does not start
+
+Keleustes remembers, for each provider, the last profile that got its server
+ready. If a changed or newly chosen one crashes, is refused by the broker, or is
+not ready after 30 minutes, that last one is started again. Local models says
+which profile failed and why. The failed one is not tried again until it
+changes, you pick it, or you press **Try again**.
+
+With no earlier profile to go back to, the broker keeps retrying as before. If
+the kill switch is on, nothing is sent, and the server takes the change at its
+next start.
 
 ## Sandbox
 

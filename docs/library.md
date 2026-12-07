@@ -106,6 +106,7 @@ Workflows. Only items a published workflow reaches are drawn.
 | Recommendation rules (docs/recommendations.md) | `recommendations/<name>.yaml` |
 | Readiness rules: changes and your own (docs/readiness.md) | `readiness/<name>.yaml` |
 | Advice for finding a local model (docs/local-llm.md) | `model-advice/<name>.yaml` |
+| Launch profile (docs/local-llm.md) | `launch-profiles/<id>.yaml` |
 | What Keleustes ships (read-only) | The same paths under `builtin/` |
 
 A `:` in a name is written as `+` in the file name, so `belai:security` is

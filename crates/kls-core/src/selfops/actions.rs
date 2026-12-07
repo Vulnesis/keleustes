@@ -174,7 +174,9 @@ pub async fn run(core: &Core, target: &Target, block: &str) -> Result<Outcome> {
                 .await?
                 .ok_or_else(|| anyhow!("no launch profile {id:?}"))?;
             if row.builtin {
-                bail!("{id} is built in and cannot be changed");
+                bail!(
+                    "{id} is built in: save a changed copy of builtin/launch-profiles/{id}.yaml as launch-profiles/{id}.yaml"
+                );
             }
             propose(
                 action,

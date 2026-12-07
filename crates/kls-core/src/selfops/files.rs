@@ -13,10 +13,11 @@ use crate::library_fs::{self as lf, FileStatus};
 
 /// The kinds the session may touch. Hooks and MCP servers run code on hosts,
 /// and the other kinds have actions or screens of their own.
-const KINDS: [&str; 10] = [
+const KINDS: [&str; 11] = [
     "agent",
     "command",
     "crew",
+    crate::llm::profile_files::KIND,
     crate::llm::advice::KIND,
     "process",
     "prompt",
@@ -170,7 +171,8 @@ pub(super) async fn change(core: &Core, action: &str, v: &Value) -> Result<(Stri
     if let Some(t) = &after {
         lf::check(core, &path, t).await?;
     }
-    let preview = match (&before, &after) {
+    let effect = lf::effect(core, &path, after.as_deref()).await?;
+    let mut preview = match (&before, &after) {
         (Some(_), None) if kind == "workflow" => {
             format!("{path}: deleted. The workflow is archived and its triggers stop.")
         }
@@ -181,6 +183,9 @@ pub(super) async fn change(core: &Core, action: &str, v: &Value) -> Result<(Stri
             format!("{path}\n\n{}", diff.unified_diff().context_radius(4))
         }
     };
+    if !effect.is_empty() {
+        preview = format!("{effect}\n\n{preview}");
+    }
     let change = Change {
         path,
         before,

@@ -217,7 +217,7 @@ impl Core {
                 }
             }
         }
-        Ok(())
+        super::rollout::observe(self, node_id, &s).await
     }
 
     /// Stores the capabilities a broker advertised.

@@ -1,6 +1,6 @@
 ---
 name: keleustes-self
-description: Change how the running Keleustes behaves (settings, budgets, workflows, agents, crews, skills, prompts, commands, processes, recommendation and readiness rules, model advice, launch profile recommendations) without changing its code.
+description: Change how the running Keleustes behaves (settings, budgets, workflows, agents, crews, skills, prompts, commands, processes, recommendation and readiness rules, model advice, launch profiles) without changing its code.
 ---
 
 # Keleustes self-configuration
@@ -32,7 +32,7 @@ Read:
   `section`, also the default, allowed options and help.
 - `files.list` `{kind?}`: the library's files. `kind` is `workflow`, `agent`,
   `crew`, `skill`, `prompt`, `command`, `process`, `recommendation`,
-  `readiness`, `model-advice`, or `builtin` for read-only copies of what
+  `readiness`, `model-advice`, `launch-profile`, or `builtin` for read-only copies of what
   Keleustes ships. `refused` on a file is why its latest edit is not in use;
   the last working version is.
 - `files.read` `{path}`: one file's text and its `version`.
@@ -65,7 +65,7 @@ Write:
     `pause_run` or `hard_stop`.
 - `budgets.delete` `{id}`
 - `profiles.prefer` `{id, preferred}`: which launch profile the app
-  recommends for its model. Built-in profiles cannot be changed.
+  recommends for its model. For a built-in one, save a changed copy as a file.
 
 ## Files
 
@@ -94,6 +94,12 @@ Write:
   `PATH` and never run.
 - `model-advice/<name>.yaml`: the advice on the Local models screen. Read
   `builtin/model-advice/keleustes.yaml`.
+- `launch-profiles/<id>.yaml`: one way to start a local model server: `name`,
+  `runtime`, `model`, `served_model_name`, `values`, and optionally `card`,
+  `runner`, `env`, `extra_args`, `sandbox`, `preferred`, `labels`. Write the
+  whole profile. A file with a built-in's id is used in its place, and deleting
+  it puts the built-in back. The `custom` runtime and secrets are refused.
+  `served_model_name` cannot change while a provider uses the profile.
 
 For `readiness` and `model-advice`, write only the values that change: the
 rest keeps following what Keleustes ships.
@@ -118,6 +124,10 @@ Library, Settings, Fleet, Workflows).
   applied. Runs already going keep the version they started on.
 - A recommendation or readiness change applies from the next scan. Turning a
   readiness rule off closes its open actions without fixing anything; say so.
+- A changed launch profile restarts the servers that run it, and their models
+  do not answer until they are ready again. That can include the model you
+  are. If the new profile does not get ready, the last one that did is started
+  again, so "applied" does not mean it works: Local models shows which one runs.
 - A setting that lets automation do more without a person (the `autonomy`,
   `defaults` and `crews` sections) or relaxes a guardrail: say so plainly.
   The same goes for raising, loosening or deleting a budget.
