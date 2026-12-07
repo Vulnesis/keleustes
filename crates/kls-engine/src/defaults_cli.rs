@@ -109,6 +109,7 @@ const MANIFESTS: &[&str] = &[
     ".github/workflows/*.y*ml",
     "**/openapi.*",
     "**/swagger.*",
+    ".vulnesis/config*",
     ".vulnetix/config*",
 ];
 
@@ -833,7 +834,7 @@ pub static SPECS: &[Spec] = &[
         triggers: &[
             push(
                 "Configuration changed on the default branch",
-                &[".vulnetix/**"],
+                &[".vulnesis/**", ".vulnetix/**"],
                 900,
                 2,
             ),
@@ -1005,7 +1006,7 @@ pub static SPECS: &[Spec] = &[
                 to: "plan",
                 ..push(
                     "Configuration changed on the default branch",
-                    &[".vulnetix/**"],
+                    &[".vulnesis/**", ".vulnetix/**"],
                     900,
                     2,
                 )
@@ -1037,7 +1038,7 @@ pub static SPECS: &[Spec] = &[
         triggers: &[
             push(
                 "Policy changed on the default branch",
-                &[".vulnetix/ai-firewall.y*ml"],
+                &[".vulnesis/ai-firewall.y*ml", ".vulnetix/ai-firewall.y*ml"],
                 900,
                 2,
             ),

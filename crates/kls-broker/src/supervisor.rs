@@ -352,6 +352,7 @@ impl Supervisor {
             ".kube",
             ".docker",
             ".netrc",
+            ".vulnesis",
             ".vulnetix",
             ".config/gh",
             ".local/share/keleustes",

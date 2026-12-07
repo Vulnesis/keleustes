@@ -181,9 +181,13 @@ pub fn cheap_signals(paths: &[String]) -> Vec<String> {
         if lp.starts_with(".github/workflows/") && yaml_ext(base) {
             set.insert("github-workflows");
         }
-        if lp.starts_with(".vulnetix/config")
-            || (lp.starts_with(".vulnetix/ai-firewall.") && yaml_ext(base))
-        {
+        // belai renames a project's .vulnetix to .vulnesis.
+        let ours = [".vulnesis/", ".vulnetix/"]
+            .iter()
+            .find_map(|d| lp.strip_prefix(d));
+        if ours.is_some_and(|f| {
+            f.starts_with("config") || (f.starts_with("ai-firewall.") && yaml_ext(base))
+        }) {
             set.insert("vulnetix-config");
         }
         if by_name(base).is_some_and(|(k, _)| k == "pm") {
@@ -471,5 +475,22 @@ mod tests {
         assert_eq!(r2.languages, vec!["go"]);
         assert_eq!(r2.scouted_at, now + 5);
         assert!(r2.lines().contains("Package managers: npm"));
+    }
+
+    #[test]
+    fn config_in_either_folder_is_a_signal() {
+        for (path, want) in [
+            (".vulnesis/config.yaml", true),
+            (".vulnetix/config.yaml", true),
+            (".vulnesis/ai-firewall.yml", true),
+            (".vulnesis/vex/a.json", false),
+        ] {
+            let p = from_files(&[path.to_string()], "");
+            assert_eq!(
+                p.signals.iter().any(|s| s == "vulnetix-config"),
+                want,
+                "{path}"
+            );
+        }
     }
 }
