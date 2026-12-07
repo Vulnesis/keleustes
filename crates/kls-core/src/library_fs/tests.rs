@@ -455,13 +455,14 @@ async fn a_kind_this_process_does_not_know_is_left_alone() {
         sha256: sha("x: 1\n"),
         ..Default::default()
     };
-    core.store().put_library_fs(&e).await.unwrap();
+    let folder = folder_key(&core, &root).unwrap();
+    core.store().put_library_fs(&folder, &e).await.unwrap();
     let rep = reconcile(&core).await.unwrap();
     assert!(rep.deleted.is_empty() && rep.removed.is_empty(), "{rep:?}");
     assert!(root.join("gadgets/x.yaml").exists());
     assert_eq!(
         core.store()
-            .library_fs_entries()
+            .library_fs_entries(&folder)
             .await
             .unwrap()
             .iter()
@@ -469,4 +470,149 @@ async fn a_kind_this_process_does_not_know_is_left_alone() {
             .count(),
         1
     );
+}
+
+// ---- one index per folder -------------------------------------------------------
+
+/// Two installs on one database, each with its own data folder.
+async fn two_installs() -> (Core, Core, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("shared.db").display()
+    );
+    let a = Core::open(&dir.path().join("a"), Some(&url)).await.unwrap();
+    let b = Core::open(&dir.path().join("b"), Some(&url)).await.unwrap();
+    (a, b, dir)
+}
+
+async fn add_prompt(core: &Core, name: &str, body: &str) {
+    vault::save_library(core, "", "prompt", name, "", body, "")
+        .await
+        .unwrap();
+}
+
+/// The library's live prompts, as the files they are written to.
+async fn prompts(core: &Core) -> Vec<String> {
+    let mut v: Vec<String> = held(core)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|h| h.kind == "prompt")
+        .map(|h| h.path)
+        .collect();
+    v.sort();
+    v
+}
+
+/// Puts the index back as it was before migration 0284.
+async fn as_before_folders(core: &Core) {
+    let s = core.store();
+    let folder = folder_key(core, &root(core).await).unwrap();
+    for e in s.library_fs_entries(&folder).await.unwrap() {
+        s.put_library_fs("", &e).await.unwrap();
+        s.delete_library_fs(&folder, &e.path).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn installs_sharing_a_database_keep_their_own_index() {
+    let (a, b, _d) = two_installs().await;
+    let (ra, rb) = (root(&a).await, root(&b).await);
+    add_prompt(&a, "one", "First.").await;
+    add_prompt(&a, "two", "Second.").await;
+    reconcile(&a).await.unwrap();
+
+    // B's empty folder is not two deletions.
+    let rep = reconcile(&b).await.unwrap();
+    assert!(rep.deleted.is_empty(), "{rep:?}");
+    assert_eq!(prompts(&a).await, ["prompt/one.md", "prompt/two.md"]);
+    assert_eq!(read(&ra, "prompt/one.md"), read(&rb, "prompt/one.md"));
+
+    // An edit in A's folder reaches B's, and B's old copy does not undo it.
+    let edited = read(&ra, "prompt/one.md").replace("First.", "Edited.");
+    std::fs::write(ra.join("prompt/one.md"), &edited).unwrap();
+    reconcile(&a).await.unwrap();
+    let rep = reconcile(&b).await.unwrap();
+    assert!(rep.read.is_empty(), "{rep:?}");
+    assert!(read(&rb, "prompt/one.md").contains("Edited."));
+    reconcile(&a).await.unwrap();
+    assert!(read(&ra, "prompt/one.md").contains("Edited."));
+
+    // A file really deleted from one folder goes from both.
+    std::fs::remove_file(rb.join("prompt/two.md")).unwrap();
+    let rep = reconcile(&b).await.unwrap();
+    assert_eq!(rep.deleted, ["prompt/two.md"]);
+    reconcile(&a).await.unwrap();
+    assert!(!ra.join("prompt/two.md").exists());
+    assert_eq!(prompts(&a).await, ["prompt/one.md"]);
+}
+
+#[tokio::test]
+async fn an_upgrade_keeps_the_index_of_the_folder_it_describes() {
+    let (a, b, _d) = two_installs().await;
+    add_prompt(&a, "one", "First.").await;
+    add_prompt(&a, "two", "Second.").await;
+    reconcile(&a).await.unwrap();
+    as_before_folders(&a).await;
+    let old = a.store().library_fs_entries("").await.unwrap();
+
+    // An empty folder does not take the rows, nor delete by them.
+    let rep = reconcile(&b).await.unwrap();
+    assert!(rep.deleted.is_empty(), "{rep:?}");
+    assert_eq!(a.store().library_fs_entries("").await.unwrap(), old);
+
+    // The folder they describe does, and reads nothing in again.
+    let rep = reconcile(&a).await.unwrap();
+    assert!(rep.read.is_empty() && rep.deleted.is_empty(), "{rep:?}");
+    assert!(a.store().library_fs_entries("").await.unwrap().is_empty());
+    let folder = folder_key(&a, &root(&a).await).unwrap();
+    assert_eq!(a.store().library_fs_entries(&folder).await.unwrap(), old);
+}
+
+#[tokio::test]
+async fn an_upgrade_does_not_delete_what_the_folder_lacks() {
+    let (core, _d) = core().await;
+    let root = root(&core).await;
+    add_prompt(&core, "one", "First.").await;
+    add_prompt(&core, "two", "Second.").await;
+    reconcile(&core).await.unwrap();
+    as_before_folders(&core).await;
+    // Indexed by another machine, so never in this folder.
+    std::fs::remove_file(root.join("prompt/two.md")).unwrap();
+    let rep = reconcile(&core).await.unwrap();
+    assert!(rep.deleted.is_empty(), "{rep:?}");
+    assert_eq!(prompts(&core).await, ["prompt/one.md", "prompt/two.md"]);
+    assert!(root.join("prompt/two.md").exists());
+}
+
+#[tokio::test]
+async fn moving_to_an_empty_folder_deletes_nothing() {
+    let (core, d) = core().await;
+    add_prompt(&core, "one", "First.").await;
+    reconcile(&core).await.unwrap();
+    let to = d.path().join("elsewhere");
+    core.store()
+        .set_setting(DIR, &to.display().to_string())
+        .await
+        .unwrap();
+    let rep = reconcile(&core).await.unwrap();
+    assert!(rep.deleted.is_empty(), "{rep:?}");
+    assert_eq!(prompts(&core).await, ["prompt/one.md"]);
+    assert!(to.join("prompt/one.md").exists());
+}
+
+#[test]
+fn an_install_keeps_one_id() {
+    let d = tempfile::tempdir().unwrap();
+    let ids: BTreeSet<String> = std::thread::scope(|s| {
+        let t: Vec<_> = (0..8)
+            .map(|_| s.spawn(|| install_id(d.path()).unwrap()))
+            .collect();
+        t.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
+    std::fs::write(d.path().join(ID_FILE), "").unwrap();
+    assert!(install_id(d.path()).is_err());
 }

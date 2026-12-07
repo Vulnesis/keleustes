@@ -229,6 +229,13 @@ Each pass reads the folder first, then writes what the database holds.
 - **Saved or deleted in the app**: the file is written or removed.
 - **First pass**: with an empty folder, the whole library is written out.
   Files already in the folder are read in, and nothing is deleted.
+  Changing `library.dir` starts with a first pass on the new folder.
+
+Machines that share a database each keep their own folder, and Keleustes
+tracks each one separately: a file that was never in your folder is written
+there, not taken as deleted. Deleting a file that was in step deletes the
+item for every machine. `library.id` in the data directory names this
+install; do not copy it to another machine.
 
 Renaming a file without changing the name inside it deletes the item and
 creates a new one, so its version history starts again. Change the name in

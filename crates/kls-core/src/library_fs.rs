@@ -62,6 +62,72 @@ pub async fn root(core: &Core) -> PathBuf {
     }
 }
 
+/// Names this install in the index keys; kept in the data folder.
+const ID_FILE: &str = "library.id";
+
+/// This install's id, made on first use. Two processes starting together
+/// agree on one: the file appears whole, and only once.
+fn install_id(data: &Path) -> Result<String> {
+    let path = data.join(ID_FILE);
+    if !path.exists() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let tmp = data.join(format!("{ID_FILE}.{id}"));
+        std::fs::write(&tmp, &id).with_context(|| format!("writing {}", tmp.display()))?;
+        let linked = std::fs::hard_link(&tmp, &path);
+        if linked.is_err() && !path.exists() {
+            // A filesystem without hard links.
+            std::fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))?;
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    let id =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let id = id.trim();
+    if id.is_empty() {
+        bail!("{} is empty; delete it to make a new one", path.display());
+    }
+    Ok(id.to_string())
+}
+
+/// The index key of a folder: this install and where the folder is. The
+/// same path on two machines that share a database is two folders.
+fn folder_key(core: &Core, root: &Path) -> Result<String> {
+    let at = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    Ok(format!("{}:{}", install_id(core.data_dir())?, at.display()))
+}
+
+/// The folder's index, and whether this is its first pass: nothing missing
+/// from it is a deletion then.
+///
+/// Rows from before indexes were per folder go to the first folder that
+/// holds a file as they describe it. Rows for files it does not hold may be
+/// another machine's, so they are dropped, not read as deletions.
+async fn index_of(
+    core: &Core,
+    folder: &str,
+    root: &Path,
+    disk: &BTreeMap<String, String>,
+) -> Result<(HashMap<String, LibraryFsEntry>, bool)> {
+    let s = core.store();
+    let mut rows = s.library_fs_entries(folder).await?;
+    let first = rows.is_empty();
+    if first {
+        let old = s.library_fs_entries("").await?;
+        if old
+            .iter()
+            .any(|e| disk.get(&e.path).is_some_and(|t| sha(t) == e.sha256))
+        {
+            for e in old.iter().filter(|e| !root.join(&e.path).exists()) {
+                s.delete_library_fs("", &e.path).await?;
+            }
+            s.claim_library_fs(folder).await?;
+            rows = s.library_fs_entries(folder).await?;
+        }
+    }
+    let index = rows.into_iter().map(|e| (e.path.clone(), e)).collect();
+    Ok((index, first))
+}
+
 // ---- kinds other crates add ---------------------------------------------------
 
 /// A kind of file another crate keeps in the library (the engine's
@@ -702,16 +768,11 @@ async fn pass(core: &Core, db: bool) -> Result<Report> {
     let root = root(core).await;
     std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
     let s = core.store();
-    let mut index: HashMap<String, LibraryFsEntry> = s
-        .library_fs_entries()
-        .await?
-        .into_iter()
-        .map(|e| (e.path.clone(), e))
-        .collect();
+    let folder = folder_key(core, &root)?;
     let disk = files_on_disk(&root);
     // The first pass has nothing to compare with: nothing on disk is a
     // deletion, and a file already there is read in.
-    let first = index.is_empty();
+    let (mut index, first) = index_of(core, &folder, &root, &disk).await?;
 
     // 1. Disk to database.
     for (path, text) in &disk {
@@ -731,7 +792,7 @@ async fn pass(core: &Core, db: bool) -> Result<Report> {
                     sha256: h,
                     ..Default::default()
                 };
-                s.put_library_fs(&e).await?;
+                s.put_library_fs(&folder, &e).await?;
                 index.insert(path.clone(), e);
             }
             Err(err) => {
@@ -743,7 +804,7 @@ async fn pass(core: &Core, db: bool) -> Result<Report> {
                 });
                 e.refused_sha256 = h;
                 e.refused_reason = reason;
-                s.put_library_fs(&e).await?;
+                s.put_library_fs(&folder, &e).await?;
                 index.insert(path.clone(), e);
             }
         }
@@ -761,14 +822,14 @@ async fn pass(core: &Core, db: bool) -> Result<Report> {
                 Ok(()) => {
                     rep.read.push(models::PATH.into());
                     let e = models_entry(h);
-                    s.put_library_fs(&e).await?;
+                    s.put_library_fs(&folder, &e).await?;
                     index.insert(e.path.clone(), e);
                 }
                 Err(err) => {
                     let mut e = known.unwrap_or_else(|| models_entry(String::new()));
                     e.refused_sha256 = h;
                     e.refused_reason = refuse(core, &mut rep, models::PATH, &err).await?;
-                    s.put_library_fs(&e).await?;
+                    s.put_library_fs(&folder, &e).await?;
                     index.insert(e.path.clone(), e);
                 }
             }
@@ -793,7 +854,7 @@ async fn pass(core: &Core, db: bool) -> Result<Report> {
                     }
                 }
             }
-            s.delete_library_fs(&e.path).await?;
+            s.delete_library_fs(&folder, &e.path).await?;
             index.remove(&e.path);
         }
     }
@@ -816,7 +877,7 @@ async fn pass(core: &Core, db: bool) -> Result<Report> {
             .cloned();
         if let Some(o) = old {
             remove_file(&root, &o.path);
-            s.delete_library_fs(&o.path).await?;
+            s.delete_library_fs(&folder, &o.path).await?;
             index.remove(&o.path);
             rep.removed.push(o.path);
         }
@@ -845,7 +906,7 @@ async fn pass(core: &Core, db: bool) -> Result<Report> {
                 sha256: want,
                 ..Default::default()
             };
-            s.put_library_fs(&e).await?;
+            s.put_library_fs(&folder, &e).await?;
             index.insert(h.path.clone(), e);
         }
     }
@@ -861,7 +922,7 @@ async fn pass(core: &Core, db: bool) -> Result<Report> {
         .collect();
     for e in orphans {
         remove_file(&root, &e.path);
-        s.delete_library_fs(&e.path).await?;
+        s.delete_library_fs(&folder, &e.path).await?;
         rep.removed.push(e.path);
     }
     // builtin/: read-only copies of what Keleustes ships (agents, crews,
@@ -907,7 +968,7 @@ async fn pass(core: &Core, db: bool) -> Result<Report> {
             .get(models::PATH)
             .is_none_or(|e| e.sha256 != sha(&want))
         {
-            s.put_library_fs(&models_entry(sha(&want))).await?;
+            s.put_library_fs(&folder, &models_entry(sha(&want))).await?;
         }
     }
 
@@ -970,7 +1031,7 @@ pub async fn files(core: &Core) -> Result<(PathBuf, Vec<FileState>)> {
     let root = root(core).await;
     let index: HashMap<String, LibraryFsEntry> = core
         .store()
-        .library_fs_entries()
+        .library_fs_entries(&folder_key(core, &root)?)
         .await?
         .into_iter()
         .map(|e| (e.path.clone(), e))
