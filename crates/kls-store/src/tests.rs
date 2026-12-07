@@ -155,8 +155,10 @@ async fn concurrent_read_then_write_no_busy_snapshot() {
 }
 
 /// The poller's write pattern (quota and call-count upserts, ETag bodies,
-/// events) next to read-then-write transactions: every single statement
-/// stays well under a second (it waited seconds on fsync per commit before).
+/// events) next to read-then-write transactions: writes take milliseconds
+/// and stay under a second (they waited seconds on fsync per commit before).
+/// The median carries the tight bound: a shared CI machine can stall for
+/// half a second, which moves the p99 but not the median.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_writers_stay_fast() {
     use crate::github::{DecisionEnd, Quota};
@@ -216,11 +218,9 @@ async fn concurrent_writers_stay_fast() {
         p(0.99),
         lat[lat.len() - 1]
     );
-    assert!(
-        p(0.99) < std::time::Duration::from_millis(250),
-        "p99 {:?}",
-        p(0.99)
-    );
+    let ms = std::time::Duration::from_millis;
+    assert!(p(0.5) < ms(50), "p50 {:?}", p(0.5));
+    assert!(p(0.99) < ms(1000), "p99 {:?}", p(0.99));
 }
 
 /// Every SQLite pool connection commits without an fsync (WAL + NORMAL) and
