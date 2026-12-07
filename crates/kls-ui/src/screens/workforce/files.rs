@@ -4,6 +4,7 @@
 //! profile when it is published. Checks, storage and audit are in
 //! `kls_core::attachments`. Agent B.
 
+use crate::kit::field::{Field, help_line, row, weight};
 use crate::model::Model;
 use crate::theme::palette;
 use crate::{icons, kit};
@@ -42,11 +43,18 @@ impl FilesBox {
         });
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, model: &Model, agent_id: &str, width: f32) {
+    pub fn ui(&mut self, ui: &mut egui::Ui, model: &Model, agent_id: &str) {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            self.files_ui(ui, model, agent_id);
+        });
+    }
+
+    fn files_ui(&mut self, ui: &mut egui::Ui, model: &Model, agent_id: &str) {
         let p = palette(ui.ctx());
-        kit::field_label(ui, &icons::label(icons::FILE_TEXT, "Agent files"));
+        ui.label(weight("Agent files", 500.0).size(13.0).color(p.text));
         if agent_id.is_empty() {
-            ui.label(RichText::new("Save first").color(p.muted));
+            help_line(ui, "Save the agent first, then attach files.", p.muted);
             return;
         }
         if self.loaded_for != agent_id {
@@ -55,31 +63,35 @@ impl FilesBox {
         }
         let files = self.list.lock().unwrap().clone();
         let total: i64 = files.iter().map(|f| f.size_bytes).sum();
+        row(ui, 220.0, 2, |ui, i| {
+            if i == 0 {
+                Field::new("Local file")
+                    .mono()
+                    .icon(icons::FILE_TEXT)
+                    .text(ui, &mut self.path);
+            } else {
+                Field::new("Keep as")
+                    .optional()
+                    .mono()
+                    .hint("docs/guide.md")
+                    .text(ui, &mut self.keep_as);
+            }
+        });
         ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.path)
-                    .hint_text("Local file")
-                    .desired_width((width * 0.45).max(120.0)),
-            );
-            ui.add(
-                egui::TextEdit::singleline(&mut self.keep_as)
-                    .hint_text("Keep as (docs/guide.md)")
-                    .desired_width((width * 0.3).max(100.0)),
-            );
             let full = files.len() >= AGENT_FILES_MAX;
-            if ui
-                .add_enabled(
-                    !full && !self.path.trim().is_empty(),
-                    egui::Button::new(icons::label(icons::UPLOAD_SIMPLE, "Attach")),
-                )
-                .on_hover_text(format!(
-                    "Text · max {} KiB each · {} files · {} MiB",
-                    AGENT_FILE_MAX_BYTES >> 10,
-                    AGENT_FILES_MAX,
-                    AGENT_FILES_TOTAL_MAX >> 20
-                ))
-                .clicked()
-            {
+            let attach = ui
+                .add_enabled_ui(!full && !self.path.trim().is_empty(), |ui| {
+                    kit::ghost_button(ui, &icons::label(icons::UPLOAD_SIMPLE, "Attach"))
+                })
+                .inner;
+            let say = format!(
+                "Text files, up to {} KiB each, {} files and {} MiB in all.",
+                AGENT_FILE_MAX_BYTES >> 10,
+                AGENT_FILES_MAX,
+                AGENT_FILES_TOTAL_MAX >> 20
+            );
+            help_line(ui, &say, p.muted);
+            if attach.clicked() {
                 let (id, file, keep) = (
                     agent_id.to_string(),
                     std::path::PathBuf::from(self.path.trim()),
@@ -116,18 +128,14 @@ impl FilesBox {
                         .color(p.muted),
                 )
                 .on_hover_text(format!("Added by {}", f.added_by));
-                if ui
-                    .small_button(icons::TRASH)
-                    .on_hover_text("Remove")
-                    .clicked()
-                {
+                if kit::ghost_button(ui, &icons::label(icons::TRASH, "Remove")).clicked() {
                     gone = Some(f.path.clone());
                 }
             });
         }
         ui.label(
             RichText::new(format!(
-                "{}/{AGENT_FILES_MAX} · {} KiB · ships on publish",
+                "{} of {AGENT_FILES_MAX} files, {} KiB. Sent with the agent when it is saved.",
                 files.len(),
                 total >> 10
             ))

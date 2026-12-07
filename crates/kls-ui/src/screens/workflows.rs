@@ -8,6 +8,10 @@
 use crate::fmt;
 use crate::icons;
 use crate::kit;
+use crate::kit::dialog::{Act, Dialog, Foot};
+use crate::kit::field::{
+    Field, Limit, Num, Sep, bar, disclosure, help_line, in_bar, note_edit, row, weight,
+};
 use crate::loader::Loader;
 use crate::model::{Model, Notice};
 use crate::theme::{self, palette};
@@ -130,6 +134,7 @@ impl Editor {
         }
         if !self.dirty() {
             self.graph = graph;
+            self.json_buf = None;
             self.base_sha = sha;
             self.version = version;
             self.revision = revision;
@@ -190,8 +195,8 @@ pub struct Screen {
     selected: Arc<Mutex<Option<String>>>,
     detail: Loader<Option<Arc<WorkflowDoc>>>,
     schedules: Loader<Arc<Vec<(Schedule, String)>>>,
-    /// Models and nodes for the crew inspector.
-    pickers: Loader<(Vec<String>, Vec<String>, Vec<kls_store::vault::Crew>)>,
+    /// Models, nodes, crews and the settings a blank field follows.
+    pickers: Loader<(Pickers, Vec<kls_store::vault::Crew>)>,
     editor: Option<Editor>,
     new_name: Option<String>,
     filter: String,
@@ -294,7 +299,7 @@ impl Screen {
             schedules,
             pickers: Loader::new(
                 model,
-                &["budget.provider", "node.", "crew."],
+                &["budget.provider", "node.", "crew.", "settings."],
                 |core| async move {
                     let mut models = Vec::new();
                     for p in core.store().providers().await? {
@@ -308,10 +313,22 @@ impl Screen {
                         .await?
                         .into_iter()
                         .filter(|n| n.revoked_at.is_none())
-                        .map(|n| n.id)
+                        .map(|n| (n.id, n.name))
                         .collect();
                     let crews = core.store().crews().await?;
-                    Ok((models, nodes, crews))
+                    let set = kls_core::audit::config::Effective::load(&core).await.ok();
+                    let mut pk = Pickers {
+                        models,
+                        nodes,
+                        tz: ops::settings_tz(&core).await,
+                        ..Default::default()
+                    };
+                    if let Some(s) = set {
+                        pk.missed = s.schedules_missed;
+                        pk.run_on = s.run_on;
+                        pk.confidence = Some(s.min_confidence);
+                    }
+                    Ok((pk, crews))
                 },
             ),
             editor: None,
@@ -344,8 +361,8 @@ impl Screen {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, model: &Model) {
-        if let Some(Ok((m, n, c))) = self.pickers.get() {
-            set_pickers(m, n);
+        if let Some(Ok((pk, c))) = self.pickers.get() {
+            set_pickers(pk);
             set_defined_crews(c);
         }
         let in_builder = self.tab == Tab::Workflows && self.selected.lock().unwrap().is_some();
@@ -402,13 +419,9 @@ impl Screen {
     // ---- list --------------------------------------------------------------
 
     fn list_ui(&mut self, ui: &mut egui::Ui, model: &Model) {
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.filter)
-                    .hint_text(icons::label(icons::MAGNIFYING_GLASS, "Filter"))
-                    .desired_width(260.0),
-            );
-        });
+        Field::search("Filter")
+            .width(260.0)
+            .text(ui, &mut self.filter);
         ui.add_space(10.0);
         let rows = match self.list.get() {
             Some(Ok(r)) => r,
@@ -428,11 +441,6 @@ impl Screen {
                     ui.set_width(ui.available_width());
                     kit::empty(ui, icons::TREE_STRUCTURE, "No workflows");
                     ui.horizontal(|ui| {
-                        if theme::primary_button(ui, &icons::label(icons::PLUS, "New workflow"))
-                            .clicked()
-                        {
-                            self.new_name = Some(String::new());
-                        }
                         if kit::ghost_button(ui, &icons::label(icons::STACK, "Template")).clicked()
                         {
                             model.go(crate::Screen::Templates, None);
@@ -542,7 +550,7 @@ impl Screen {
                                 row.col(|ui| {
                                     let t = &r.stats.triggers;
                                     if t.is_empty() {
-                                        ui.label(RichText::new("—").color(p.muted));
+                                        ui.label(RichText::new("None").color(p.muted));
                                     } else {
                                         ui.label(
                                             RichText::new(icons::label(trigger_icon(t), t))
@@ -591,7 +599,7 @@ impl Screen {
                                         .on_hover_text(fmt::when(run.created_at));
                                     }
                                     None => {
-                                        ui.label(RichText::new("—").color(p.muted));
+                                        ui.label(RichText::new("None").color(p.muted));
                                     }
                                 });
                                 row.col(|ui| {
@@ -624,26 +632,22 @@ impl Screen {
         let Some(name) = self.new_name.as_mut() else {
             return;
         };
-        let mut open = true;
-        let mut create = false;
-        egui::Window::new(icons::label(icons::PLUS, "New workflow"))
-            .collapsible(false)
-            .resizable(false)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.label("Name");
-                let r = ui.text_edit_singleline(name);
-                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    create = true;
-                }
-                if theme::primary_button(ui, &icons::label(icons::PLUS, "Create"))
-                    .on_hover_text("Starts as a draft with one manual trigger")
-                    .clicked()
-                {
-                    create = true;
-                }
+        let act = Dialog::new("new_workflow", icons::TREE_STRUCTURE, "New workflow")
+            .width(480.0)
+            .show(ctx, |d| {
+                let opened = d.opened;
+                let enter = d.body(|ui| {
+                    let r = Field::new("Name")
+                        .hint("Nightly dependency check")
+                        .focus(opened)
+                        .text(ui, name);
+                    note(ui, "Starts as a draft with one manual trigger.");
+                    r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                });
+                let act = d.foot(Foot::new("Create draft").icon(icons::PLUS));
+                if enter { Act::Go } else { act }
             });
-        if create {
+        if act == Act::Go {
             let name = name.trim().to_string();
             model.act(move |m| async move {
                 let w = ops::create_workflow(
@@ -657,8 +661,8 @@ impl Screen {
                 m.go(crate::Screen::Workflows, Some(w.id));
                 Ok(None)
             });
-            self.new_name = None;
-        } else if !open {
+        }
+        if act != Act::None {
             self.new_name = None;
         }
     }
@@ -733,7 +737,7 @@ impl Screen {
                     .id_salt("wf_inspector_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        inspector_ui(ui, ed);
+                        ui.scope(|ui| inspector_ui(ui, ed));
                         ui.add_space(10.0);
                         issues_ui(ui, ed, &issues);
                         if let Some(d) = ed.dry.clone() {
@@ -822,7 +826,7 @@ impl Screen {
                     .iter()
                     .filter(|(s, _)| k.is_empty() || s.kind == k)
                     .count();
-                let label = if k.is_empty() { "All" } else { k };
+                let label = if k.is_empty() { "All" } else { kind_word(k) };
                 if kit::toggle_chip(ui, &format!("{label} {n}"), self.sched_kind == k).clicked() {
                     self.sched_kind = k.to_string();
                 }
@@ -831,54 +835,16 @@ impl Screen {
                 && !workflows.is_empty()
                 && theme::primary_button(ui, &icons::label(icons::PLUS, "New schedule")).clicked()
             {
-                self.new_sched = Some((workflows[0].0.clone(), "0 9 * * 1-5".into(), "UTC".into()));
+                self.new_sched = Some((workflows[0].0.clone(), "0 9 * * 1-5".into(), zone_of("")));
             }
         });
-        if let Some((wf, cron, tz)) = self.new_sched.as_mut() {
-            let mut close = false;
-            ui.horizontal_wrapped(|ui| {
-                egui::ComboBox::from_id_salt("new-sched-wf")
-                    .selected_text(
-                        workflows
-                            .iter()
-                            .find(|(id, _)| id == wf)
-                            .map(|(_, n)| n.clone())
-                            .unwrap_or_default(),
-                    )
-                    .show_ui(ui, |ui| {
-                        for (id, n) in &workflows {
-                            ui.selectable_value(wf, id.clone(), n);
-                        }
-                    });
-                ui.add(
-                    egui::TextEdit::singleline(cron)
-                        .desired_width(120.0)
-                        .font(egui::TextStyle::Monospace),
-                );
-                ui.add(egui::TextEdit::singleline(tz).desired_width(110.0));
-                ui.weak(kls_engine::cron::describe(cron, tz));
-                if theme::primary_button(ui, &icons::label(icons::CHECK, "Add")).clicked() {
-                    let (wf, cron, tz) = (wf.clone(), cron.clone(), tz.clone());
-                    model.act(move |m| async move {
-                        let p = ops::add_cron_schedule(m.core(), &wf, &cron, &tz).await?;
-                        Ok(Some(Notice::Info(format!("Published v{}", p.version))))
-                    });
-                    close = true;
-                }
-                if kit::ghost_button(ui, icons::X).clicked() {
-                    close = true;
-                }
-            });
-            if close {
-                self.new_sched = None;
-            }
-        }
+        self.schedule_dialogs(ui.ctx(), model, &workflows);
         let kind = self.sched_kind.clone();
         let rows: Vec<&(Schedule, String)> = rows
             .iter()
             .filter(|(s, _)| kind.is_empty() || s.kind == kind)
             .collect();
-        let mut retime = self.retime.take();
+        let mut retime = None;
         kit::card(ui)
             .inner_margin(egui::Margin::symmetric(12, 8))
             .show(ui, |ui| {
@@ -907,7 +873,11 @@ impl Screen {
                             body.row(34.0, |mut row| {
                                 row.col(|ui| {
                                     let mut on = s.enabled;
-                                    if ui.checkbox(&mut on, "").changed() {
+                                    if Field::bare(format!("{name}, on"))
+                                        .salt(&s.id)
+                                        .check(ui, &mut on)
+                                        .changed()
+                                    {
                                         let id = s.id.clone();
                                         model.act(move |m| async move {
                                             ops::set_schedule_enabled(m.core(), &id, on).await?;
@@ -924,59 +894,17 @@ impl Screen {
                                         "kanban" => icons::KANBAN,
                                         _ => icons::LIGHTNING,
                                     };
-                                    kit::chip(ui, &icons::label(i, &s.kind), p.cyan);
+                                    kit::chip(ui, &icons::label(i, kind_word(&s.kind)), p.cyan);
                                 });
                                 row.col(|ui| {
-                                    match retime.as_mut().filter(|(id, _, _)| *id == s.id) {
-                                        Some((_, cron, tz)) => {
-                                            ui.add(
-                                                egui::TextEdit::singleline(cron)
-                                                    .desired_width(110.0)
-                                                    .font(egui::TextStyle::Monospace),
-                                            );
-                                            ui.add(
-                                                egui::TextEdit::singleline(tz).desired_width(90.0),
-                                            );
-                                            if ui
-                                                .button(icons::CHECK)
-                                                .on_hover_text("Re-time (publishes a new version)")
-                                                .clicked()
-                                            {
-                                                let (id, cron, tz) =
-                                                    (s.id.clone(), cron.clone(), tz.clone());
-                                                model.act(move |m| async move {
-                                                    let p = ops::retime_schedule(
-                                                        m.core(),
-                                                        &id,
-                                                        &cron,
-                                                        &tz,
-                                                    )
-                                                    .await?;
-                                                    Ok(Some(Notice::Info(format!(
-                                                        "Published v{}",
-                                                        p.version
-                                                    ))))
-                                                });
-                                                retime = None;
-                                            } else if ui.button(icons::X).clicked() {
-                                                retime = None;
-                                            }
-                                        }
-                                        None => {
-                                            ui.label(schedule_text(s)).on_hover_text(&s.cron);
-                                            if s.kind == "cron"
-                                                && ui
-                                                    .small_button(icons::PENCIL_SIMPLE)
-                                                    .on_hover_text("Re-time")
-                                                    .clicked()
-                                            {
-                                                retime = Some((
-                                                    s.id.clone(),
-                                                    s.cron.clone(),
-                                                    s.tz.clone(),
-                                                ));
-                                            }
-                                        }
+                                    ui.label(schedule_text(s)).on_hover_text(&s.cron);
+                                    if s.kind == "cron"
+                                        && ui
+                                            .small_button(icons::PENCIL_SIMPLE)
+                                            .on_hover_text("Change schedule")
+                                            .clicked()
+                                    {
+                                        retime = Some((s.id.clone(), s.cron.clone(), s.tz.clone()));
                                     }
                                 });
                                 row.col(|ui| match s.next_run_at.filter(|_| s.enabled) {
@@ -984,7 +912,7 @@ impl Screen {
                                         ui.label(RichText::new(fmt::when(t)).monospace());
                                     }
                                     None => {
-                                        ui.label(RichText::new("—").color(p.muted));
+                                        ui.label(RichText::new("None").color(p.muted));
                                     }
                                 });
                                 row.col(|ui| {
@@ -995,7 +923,7 @@ impl Screen {
                                             );
                                         }
                                         None => {
-                                            ui.label(RichText::new("—").color(p.muted));
+                                            ui.label(RichText::new("None").color(p.muted));
                                         }
                                     }
                                     ui.menu_button(icons::DOTS_THREE, |ui| {
@@ -1022,10 +950,68 @@ impl Screen {
                         }
                     });
             });
-        self.retime = retime;
+        if retime.is_some() {
+            self.retime = retime;
+        }
         if let Some(id) = open {
             self.tab = Tab::Workflows;
             self.open(Some(id));
+        }
+    }
+    /// New schedule, and a new time for one that exists. Both publish a new
+    /// version of the workflow.
+    fn schedule_dialogs(
+        &mut self,
+        ctx: &egui::Context,
+        model: &Model,
+        workflows: &[(String, String)],
+    ) {
+        let say = "Publishes a new version of the workflow";
+        if let Some((wf, cron, tz)) = self.new_sched.as_mut() {
+            let act = Dialog::new("new_schedule", icons::CALENDAR, "New schedule").show(ctx, |d| {
+                d.body(|ui| {
+                    Field::new("Workflow").select(ui, wf, workflows);
+                    cron_fields(ui, cron, tz);
+                });
+                d.foot(
+                    Foot::new("Add schedule")
+                        .icon(icons::PLUS)
+                        .say(say)
+                        .ready(schedule_ok(cron, tz)),
+                )
+            });
+            if act == Act::Go {
+                let (wf, cron, tz) = (wf.clone(), cron.clone(), zone_to_store(tz));
+                model.act(move |m| async move {
+                    let p = ops::add_cron_schedule(m.core(), &wf, &cron, &tz).await?;
+                    Ok(Some(Notice::Info(format!("Published v{}", p.version))))
+                });
+            }
+            if act != Act::None {
+                self.new_sched = None;
+            }
+        }
+        if let Some((id, cron, tz)) = self.retime.as_mut() {
+            let act =
+                Dialog::new("retime_schedule", icons::CALENDAR, "Change schedule").show(ctx, |d| {
+                    d.body(|ui| cron_fields(ui, cron, tz));
+                    d.foot(
+                        Foot::new("Change schedule")
+                            .icon(icons::CHECK)
+                            .say(say)
+                            .ready(schedule_ok(cron, tz)),
+                    )
+                });
+            if act == Act::Go {
+                let (id, cron, tz) = (id.clone(), cron.clone(), zone_to_store(tz));
+                model.act(move |m| async move {
+                    let p = ops::retime_schedule(m.core(), &id, &cron, &tz).await?;
+                    Ok(Some(Notice::Info(format!("Published v{}", p.version))))
+                });
+            }
+            if act != Act::None {
+                self.retime = None;
+            }
         }
     }
 }
@@ -1104,7 +1090,7 @@ fn header_ui(
         }
     });
     ui.add_space(6.0);
-    ui.horizontal_wrapped(|ui| {
+    bar(ui, |ui| {
         let id = w.id.clone();
         if ui
             .add_enabled_ui(ed.dirty(), |ui| {
@@ -1124,7 +1110,7 @@ fn header_ui(
         ui.label(
             RichText::new(icons::label(
                 icons::CPU,
-                &format!("{}–{}", short_tokens(lo), short_tokens(hi)),
+                &format!("{} to {}", short_tokens(lo), short_tokens(hi)),
             ))
             .color(theme::palette(ui.ctx()).muted),
         )
@@ -1138,11 +1124,11 @@ fn header_ui(
                 None => Some(true),
             };
         }
-        ui.add(
-            egui::TextEdit::singleline(&mut ed.dry_repo)
-                .hint_text(icons::label(icons::GIT_BRANCH, "repo for dry run"))
-                .desired_width(140.0),
-        );
+        in_bar(ui, 230.0, |ui| {
+            Field::bare("Repository for dry run")
+                .icon(icons::GIT_BRANCH)
+                .text(ui, &mut ed.dry_repo);
+        });
         if kit::ghost_button(ui, &icons::label(icons::EYE, "Dry run"))
             .on_hover_text("Walk the graph without dispatching anything")
             .clicked()
@@ -1156,15 +1142,21 @@ fn header_ui(
             ed.dry = Some(kls_engine::dry_run(&ed.graph, &sample));
         }
         let can_publish = errors == 0 && (ed.dirty() || w.draft_version > 0);
-        ui.add(
-            egui::TextEdit::singleline(&mut ed.note)
-                .char_limit(200)
-                .hint_text(icons::label(icons::NOTE, "Note"))
-                .desired_width(160.0),
-        );
+        // The engine keeps this much of it.
+        let note = Field::bare("Note for this version").icon(icons::NOTE);
+        if in_bar(ui, 230.0, |ui| note.text(ui, &mut ed.note).changed()) {
+            ed.note = ed.note.chars().take(1000).collect();
+        }
+        // Confirm is the main action once it shows.
+        let asking = ed.confirm_publish && can_publish;
         let publish = ui
-            .add_enabled_ui(can_publish, |ui| {
-                theme::primary_button(ui, &icons::label(icons::ROCKET, "Publish"))
+            .add_enabled_ui(can_publish && !asking, |ui| {
+                let label = icons::label(icons::ROCKET, "Publish");
+                if asking {
+                    kit::ghost_button(ui, &label)
+                } else {
+                    theme::primary_button(ui, &label)
+                }
             })
             .inner
             .on_disabled_hover_text(if errors > 0 {
@@ -1184,7 +1176,7 @@ fn header_ui(
             let triggers: Vec<String> = ed
                 .graph
                 .triggers()
-                .map(|n| format!("{} · {}", n.title, n.summary()))
+                .map(|n| format!("{} · {}", n.title, step_summary(n)))
                 .collect();
             ui.label(
                 RichText::new(icons::label(
@@ -1239,10 +1231,7 @@ fn header_ui(
         }
         if w.published_version > 0 {
             let mut on = w.enabled;
-            if ui
-                .checkbox(&mut on, icons::label(icons::POWER, "Enabled"))
-                .changed()
-            {
+            if Field::new("Enabled").check(ui, &mut on).changed() {
                 let id = w.id.clone();
                 model.act(move |m| async move {
                     ops::set_workflow_enabled(m.core(), &id, on).await?;
@@ -1411,7 +1400,18 @@ fn issues_ui(ui: &mut egui::Ui, ed: &mut Editor, issues: &[Issue]) {
         } else {
             kit::chip(
                 ui,
-                &icons::label(icons::X_CIRCLE, &format!("{} problems", errors.len())),
+                &icons::label(
+                    icons::X_CIRCLE,
+                    &format!(
+                        "{} {}",
+                        errors.len(),
+                        if errors.len() == 1 {
+                            "problem"
+                        } else {
+                            "problems"
+                        }
+                    ),
+                ),
                 p.red,
             );
         }
@@ -1493,11 +1493,23 @@ fn schedules_block(ui: &mut egui::Ui, schedules: &[Schedule]) {
     }
 }
 
+/// A trigger row's kind as a person reads it.
+fn kind_word(kind: &str) -> &str {
+    match kind {
+        "cron" => "Schedule",
+        "kanban" => "Card moved",
+        "event" => "Factory event",
+        "webhook" => "GitHub event",
+        "label" => "GitHub label",
+        k => k,
+    }
+}
+
 /// "Weekdays at 16:00 (UTC)", "card todo → doing", "on session.ended".
 fn schedule_text(s: &Schedule) -> String {
     let cfg: Value = serde_json::from_str(&s.config_json).unwrap_or_default();
     match s.kind.as_str() {
-        "cron" => kls_engine::cron::describe(&s.cron, &s.tz),
+        "cron" => kls_engine::cron::describe(&s.cron, &zone_of(&s.tz)),
         "kanban" => format!(
             "card {} → {}",
             cfg["fromList"]
@@ -1509,6 +1521,7 @@ fn schedule_text(s: &Schedule) -> String {
                 .filter(|x| !x.is_empty())
                 .unwrap_or("any")
         ),
+        "label" => format!("label {}", cfg["label"].as_str().unwrap_or("?")),
         _ => format!("on {}", cfg["event"].as_str().unwrap_or("?")),
     }
 }
@@ -1523,11 +1536,11 @@ fn dry_run_ui(ui: &mut egui::Ui, d: &DryRun, graph: &Graph) {
     ui.label(icons::label(icons::GIT_BRANCH, &d.repositories.text));
     ui.label(icons::label(
         icons::COINS,
-        &format!("{}–{} tokens", d.totals.min, d.totals.max),
+        &format!("{} to {} tokens", d.totals.min, d.totals.max),
     ));
     ui.label(icons::label(
         icons::GITHUB_LOGO,
-        &format!("{}–{} GitHub calls", d.calls.min, d.calls.max),
+        &format!("{} to {} GitHub calls", d.calls.min, d.calls.max),
     ));
     for p in &d.plan {
         let mut line = format!("{} · {}", p.title, p.would);
@@ -1538,7 +1551,7 @@ fn dry_run_ui(ui: &mut egui::Ui, d: &DryRun, graph: &Graph) {
             line.push_str(&format!(" ({b} chars)"));
         }
         if p.calls.max > 0 {
-            line.push_str(&format!(" · {}–{} calls", p.calls.min, p.calls.max));
+            line.push_str(&format!(" · {} to {} calls", p.calls.min, p.calls.max));
         }
         let t = if p.default_path {
             egui::RichText::new(line)
@@ -1559,46 +1572,93 @@ fn dry_run_ui(ui: &mut egui::Ui, d: &DryRun, graph: &Graph) {
     }
 }
 
+/// A version's status as a person reads it.
+fn version_word(status: &str) -> &str {
+    match status {
+        "draft" => "Draft",
+        "published" => "Published",
+        "superseded" => "Archived",
+        s => s,
+    }
+}
+
 fn versions_window(ctx: &egui::Context, model: &Model, ed: &mut Editor, doc: &WorkflowDoc) {
     if !ed.show_versions {
         return;
     }
-    let mut open = true;
-    egui::Window::new(icons::label(icons::CLOCK, "Versions"))
-        .open(&mut open)
-        .default_width(460.0)
-        .show(ctx, |ui| {
-            for v in doc.versions.iter().rev() {
-                ui.horizontal(|ui| {
-                    ui.strong(format!("v{}", v.version));
-                    let (c, i) = match v.status.as_str() {
-                        "published" => (theme::palette(ui.ctx()).green, icons::CHECK),
-                        "draft" => (ui.visuals().warn_fg_color, icons::PENCIL_SIMPLE),
-                        _ => (ui.visuals().weak_text_color(), icons::ARCHIVE),
-                    };
-                    ui.colored_label(c, icons::label(i, &v.status));
-                    ui.weak(fmt::when(v.published_at.unwrap_or(v.updated_at)));
-                    if !v.note.is_empty() {
-                        ui.label(format!("“{}”", v.note));
+    let now = now_ms();
+    let act = Dialog::new("workflow_versions", icons::CLOCK, "Versions")
+        .width(560.0)
+        .show(ctx, |d| {
+            d.body(|ui| {
+                let p = palette(ui.ctx());
+                ui.spacing_mut().item_spacing.y = 10.0;
+                for (i, v) in doc.versions.iter().rev().enumerate() {
+                    if i > 0 {
+                        ui.separator();
                     }
-                    if v.status != "draft"
-                        && ui
-                            .small_button(icons::label(icons::ARROW_U_UP_LEFT, "Restore"))
-                            .on_hover_text("Copy into the draft")
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(32.0);
+                        ui.label(kit::mono(&format!("v{}", v.version), 14.0, p.text));
+                        let c = match v.status.as_str() {
+                            "published" => p.green,
+                            "draft" => p.gold_text,
+                            _ => p.muted,
+                        };
+                        ui.label(weight(version_word(&v.status), 500.0).color(c));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if v.status == "draft" {
+                                ui.label(RichText::new("Open now").size(13.0).color(p.muted));
+                            } else if kit::ghost_button(
+                                ui,
+                                &icons::label(icons::ARROW_U_UP_LEFT, "Copy into draft"),
+                            )
                             .clicked()
-                    {
-                        let (id, version) = (doc.workflow.id.clone(), v.version);
-                        model.act(move |m| async move {
-                            ops::restore_version(m.core(), &id, version).await?;
-                            Ok(Some(Notice::Info(format!(
-                                "v{version} copied into the draft"
-                            ))))
+                            {
+                                let (id, version) = (doc.workflow.id.clone(), v.version);
+                                model.act(move |m| async move {
+                                    ops::restore_version(m.core(), &id, version).await?;
+                                    Ok(Some(Notice::Info(format!(
+                                        "v{version} copied into the draft"
+                                    ))))
+                                });
+                            }
+                            let when = v.published_at.unwrap_or(v.updated_at);
+                            let mut say = fmt::ago(now, when);
+                            if !v.note.is_empty() {
+                                say = format!("{say}. {}", v.note);
+                            }
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(say).size(13.0).color(p.muted),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(fmt::when(when));
+                                },
+                            );
                         });
-                    }
-                });
-            }
+                    });
+                }
+            });
+            d.foot(
+                Foot::new("")
+                    .cancel("Close")
+                    .say(versions_say(doc.workflow.draft_version)),
+            )
         });
-    ed.show_versions = open;
+    ed.show_versions = act != Act::Close;
+}
+
+fn versions_say(draft: i64) -> String {
+    if draft > 0 {
+        format!("Copying a version replaces the draft, v{draft}")
+    } else {
+        "Copying a version starts a new draft".into()
+    }
 }
 
 /// The workflow as YAML or JSON, as the editor holds it now (saved or
@@ -1614,314 +1674,460 @@ fn code_window(ctx: &egui::Context, model: &Model, ed: &mut Editor, doc: &Workfl
     } else {
         (serde_json::to_string_pretty(&v).unwrap_or_default(), "json")
     };
-    let mut open = true;
-    egui::Window::new(icons::label(icons::CODE, &w.name))
-        .open(&mut open)
-        .default_width(560.0)
-        .default_height(480.0)
-        .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                for (on, label) in [(true, "YAML"), (false, "JSON")] {
-                    if kit::pill(ui, label, yaml == on).clicked() {
-                        yaml = on;
-                    }
-                }
-                if kit::ghost_button(ui, &icons::label(icons::COPY, "Copy")).clicked() {
-                    ui.ctx().copy_text(text.clone());
-                    model.notify(Notice::Info(format!("{} copied", ext.to_uppercase())));
-                }
-                if kit::ghost_button(ui, &icons::label(icons::DOWNLOAD_SIMPLE, "Download"))
-                    .on_hover_text("Save to ~/Downloads")
-                    .clicked()
-                {
-                    let path = download_path(&w.slug, ed.version, ext);
-                    let body = text.clone();
-                    let (id, version, sha) = (w.id.clone(), ed.version, ed.graph.sha256());
-                    model.act(move |m| async move {
-                        if let Some(dir) = path.parent() {
-                            std::fs::create_dir_all(dir)?;
-                        }
-                        std::fs::write(&path, body)?;
-                        // Provenance: which version, which graph, where to.
-                        m.core()
-                            .emit(
-                                "workflow.exported",
-                                &id,
-                                &json!({ "version": version, "format": ext, "graphSha256": sha, "path": path.display().to_string() }),
-                            )
-                            .await?;
-                        Ok(Some(Notice::Info(format!("Saved {}", path.display()))))
+    let title = format!("{}, version {}", w.name, ed.version);
+    let act = Dialog::new("workflow_code", icons::CODE, &title)
+        .width(640.0)
+        .show(ctx, |d| {
+            d.body(|ui| {
+                Field::new("Format").segments(ui, &mut yaml, &[(true, "YAML"), (false, "JSON")]);
+                let p = palette(ui.ctx());
+                egui::Frame::new()
+                    .fill(p.bg)
+                    .stroke(Stroke::new(1.0, p.line))
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| {
+                        let high = (ui.ctx().content_rect().height() - 360.0).clamp(160.0, 420.0);
+                        egui::ScrollArea::both()
+                            .id_salt(("workflow_code", ext))
+                            .auto_shrink([false, false])
+                            .max_height(high)
+                            .min_scrolled_height(high)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(kit::mono(&text, 12.5, p.text))
+                                        .extend()
+                                        .selectable(true),
+                                );
+                            });
                     });
-                }
             });
-            ui.add_space(6.0);
-            egui::ScrollArea::both()
-                .id_salt("workflow_code")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(RichText::new(&text).monospace().size(12.0)).selectable(true),
-                    );
-                });
+            d.foot(
+                Foot::new("Copy")
+                    .icon(icons::COPY)
+                    .also("Download")
+                    .cancel("Close")
+                    .say("As the editor holds it now, saved or not"),
+            )
         });
-    ed.code_view = open.then_some(yaml);
+    match act {
+        Act::Go => {
+            ctx.copy_text(text);
+            model.notify(Notice::Info(format!("{} copied", ext.to_uppercase())));
+        }
+        Act::Also => {
+            let path = download_path(&w.slug, ed.version, ext);
+            let (id, version, sha) = (w.id.clone(), ed.version, ed.graph.sha256());
+            model.act(move |m| async move {
+                if let Some(dir) = path.parent() {
+                    std::fs::create_dir_all(dir)?;
+                }
+                std::fs::write(&path, text)?;
+                // Provenance: which version, which graph, where to.
+                m.core()
+                    .emit(
+                        "workflow.exported",
+                        &id,
+                        &json!({ "version": version, "format": ext, "graphSha256": sha, "path": path.display().to_string() }),
+                    )
+                    .await?;
+                Ok(Some(Notice::Info(format!("Saved {}", path.display()))))
+            });
+        }
+        _ => {}
+    }
+    ed.code_view = (act != Act::Close).then_some(yaml);
 }
 
 fn rename_window(ctx: &egui::Context, model: &Model, ed: &mut Editor) {
     let Some((name, desc)) = ed.rename.as_mut() else {
         return;
     };
-    let mut open = true;
-    let mut save = false;
-    egui::Window::new(icons::label(icons::PENCIL_SIMPLE, "Rename"))
-        .collapsible(false)
-        .open(&mut open)
-        .show(ctx, |ui| {
-            ui.label("Name");
-            ui.text_edit_singleline(name);
-            ui.label("Description");
-            ui.text_edit_multiline(desc);
-            save = theme::primary_button(ui, &icons::label(icons::FLOPPY_DISK, "Save")).clicked();
+    let act =
+        Dialog::new("workflow_rename", icons::PENCIL_SIMPLE, "Rename workflow").show(ctx, |d| {
+            let opened = d.opened;
+            d.body(|ui| {
+                Field::new("Name").focus(opened).text(ui, name);
+                Field::new("Description")
+                    .optional()
+                    .hint("What this workflow is for")
+                    .area(ui, desc, 3);
+            });
+            let blank = name.trim().is_empty();
+            let say = if blank { "Give it a name" } else { "" };
+            d.foot(
+                Foot::new("Save")
+                    .icon(icons::FLOPPY_DISK)
+                    .say(say)
+                    .ready(!blank),
+            )
         });
-    if save {
+    if act == Act::Go {
         let (id, n, d) = (ed.wf_id.clone(), name.clone(), desc.clone());
         model.act(move |m| async move {
             ops::rename_workflow(m.core(), &id, &n, &d).await?;
             Ok(None)
         });
-        ed.rename = None;
-    } else if !open {
+    }
+    if act != Act::None {
         ed.rename = None;
     }
 }
 
 // ---- inspector -------------------------------------------------------------
+//
+// Every helper edits one key of a step's config. A key is written only when
+// its field is edited, and a blank field removes it.
 
-fn text(ui: &mut egui::Ui, cfg: &mut Map<String, Value>, key: &str, label: &str) {
-    kit::field_label(ui, label);
-    let w = ui.available_width();
-    text_input(ui, cfg, key, w);
-    ui.add_space(4.0);
+type Cfg = Map<String, Value>;
+/// Stored values and what they are called.
+type Opts<'a> = &'a [(&'a str, &'a str)];
+
+const ON_HOST: Opts<'static> = &[
+    ("", "Default"),
+    ("wait", "Wait"),
+    ("any", "Any node"),
+    ("fail", "Fail"),
+];
+
+fn get(cfg: &Cfg, key: &str) -> String {
+    let v = cfg.get(key).and_then(Value::as_str);
+    v.unwrap_or("").to_string()
 }
 
-fn text_input(ui: &mut egui::Ui, cfg: &mut Map<String, Value>, key: &str, width: f32) {
-    let mut s = cfg
-        .get(key)
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    if ui
-        .add(egui::TextEdit::singleline(&mut s).desired_width(width))
-        .changed()
-    {
-        if s.is_empty() {
-            cfg.remove(key);
-        } else {
-            cfg.insert(key.into(), Value::String(s));
-        }
+fn put(cfg: &mut Cfg, key: &str, s: String) {
+    if s.trim().is_empty() {
+        cfg.remove(key);
+    } else {
+        cfg.insert(key.into(), Value::String(s));
     }
 }
 
-fn multiline(ui: &mut egui::Ui, cfg: &mut Map<String, Value>, key: &str, label: &str, max: usize) {
-    let mut s = cfg
-        .get(key)
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    kit::field_label(ui, &format!("{label} ({}/{max})", s.trim().chars().count()));
-    if ui
-        .add(
-            egui::TextEdit::multiline(&mut s)
-                .desired_rows(4)
-                .desired_width(f32::INFINITY),
-        )
-        .changed()
-    {
-        if s.trim().is_empty() {
-            cfg.remove(key);
-        } else {
-            cfg.insert(key.into(), Value::String(s));
-        }
+fn is_set(cfg: &Cfg, keys: &[&str]) -> bool {
+    keys.iter().any(|k| match cfg.get(*k) {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(o)) => !o.is_empty(),
+        Some(_) => true,
+    })
+}
+
+fn text(ui: &mut egui::Ui, cfg: &mut Cfg, key: &str, f: Field<'_>) {
+    let mut s = get(cfg, key);
+    if f.salt(key).text(ui, &mut s).changed() {
+        put(cfg, key, s);
     }
 }
 
-fn combo(
+fn area(ui: &mut egui::Ui, cfg: &mut Cfg, key: &str, f: Field<'_>, rows: usize) {
+    let mut s = get(cfg, key);
+    if f.salt(key).area(ui, &mut s, rows).changed() {
+        put(cfg, key, s);
+    }
+}
+
+/// Free text with likely values (agents, crews, events).
+fn suggest<S: AsRef<str>>(ui: &mut egui::Ui, cfg: &mut Cfg, key: &str, f: Field<'_>, opts: &[S]) {
+    let mut s = get(cfg, key);
+    if f.salt(key).suggest(ui, &mut s, opts).changed() {
+        put(cfg, key, s);
+    }
+}
+
+/// Short choices in view. `unset` is the choice a missing key acts as.
+fn pick_or(ui: &mut egui::Ui, cfg: &mut Cfg, key: &str, f: Field<'_>, opts: Opts<'_>, unset: &str) {
+    let mut v = get(cfg, key);
+    if v.is_empty() {
+        v = unset.into();
+    }
+    if f.salt(key)
+        .fallback(v.clone())
+        .segments(ui, &mut v, opts)
+        .changed()
+    {
+        put(cfg, key, v);
+    }
+}
+
+fn pick(ui: &mut egui::Ui, cfg: &mut Cfg, key: &str, f: Field<'_>, opts: Opts<'_>) {
+    pick_or(ui, cfg, key, f, opts, "");
+}
+
+/// [`pick_or`] as a dropdown, for longer lists.
+fn choose_or(
     ui: &mut egui::Ui,
-    cfg: &mut Map<String, Value>,
+    cfg: &mut Cfg,
     key: &str,
-    label: &str,
-    opts: &[&str],
-    salt: &str,
+    f: Field<'_>,
+    opts: Opts<'_>,
+    unset: &str,
 ) {
-    let cur = cfg
-        .get(key)
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    kit::field_label(ui, label);
-    egui::ComboBox::from_id_salt((salt, key))
-        .width(ui.available_width() - 8.0)
-        .selected_text(if cur.is_empty() {
-            "(default)"
-        } else {
-            cur.as_str()
-        })
-        .show_ui(ui, |ui| {
-            if ui.selectable_label(cur.is_empty(), "(default)").clicked() {
-                cfg.remove(key);
-            }
-            for o in opts {
-                if ui.selectable_label(cur == *o, *o).clicked() {
-                    cfg.insert(key.into(), Value::String(o.to_string()));
-                }
-            }
-        });
-    ui.add_space(4.0);
+    let mut v = get(cfg, key);
+    if v.is_empty() {
+        v = unset.into();
+    }
+    if f.salt(key)
+        .fallback(v.clone())
+        .select(ui, &mut v, opts)
+        .changed()
+    {
+        put(cfg, key, v);
+    }
 }
 
-/// A combo that also takes free text (agents, crews).
-fn suggest(
-    ui: &mut egui::Ui,
-    cfg: &mut Map<String, Value>,
-    key: &str,
-    label: &str,
-    opts: &[&str],
-    salt: &str,
-) {
-    kit::field_label(ui, label);
-    ui.horizontal(|ui| {
-        let w = (ui.available_width() - 48.0).max(80.0);
-        text_input(ui, cfg, key, w);
-        egui::ComboBox::from_id_salt((salt, key, "s"))
-            .selected_text("…")
-            .width(24.0)
-            .show_ui(ui, |ui| {
-                for o in opts {
-                    if ui.selectable_label(false, *o).clicked() {
-                        cfg.insert(key.into(), Value::String(o.to_string()));
-                    }
-                }
-            });
-    });
+fn choose(ui: &mut egui::Ui, cfg: &mut Cfg, key: &str, f: Field<'_>, opts: Opts<'_>) {
+    choose_or(ui, cfg, key, f, opts, "");
 }
 
-fn int(ui: &mut egui::Ui, cfg: &mut Map<String, Value>, key: &str, label: &str, lo: i64, hi: i64) {
-    let cur = cfg.get(key).and_then(Value::as_i64);
-    ui.horizontal(|ui| {
-        let mut set = cur.is_some();
-        if ui.checkbox(&mut set, label).changed() {
-            if set {
-                cfg.insert(key.into(), json!(lo.max(1).min(hi)));
-            } else {
-                cfg.remove(key);
-            }
-        }
-        if let Some(mut v) = cfg.get(key).and_then(Value::as_i64)
-            && ui
-                .add(egui::DragValue::new(&mut v).range(lo..=hi))
-                .changed()
-        {
-            cfg.insert(key.into(), json!(v));
-        }
-    });
+fn int(ui: &mut egui::Ui, cfg: &mut Cfg, key: &str, f: Field<'_>, num: Num<'_>) {
+    let mut v = cfg.get(key).and_then(Value::as_i64);
+    if f.salt(key).opt_number(ui, &mut v, num.blank()).changed() {
+        match v {
+            Some(n) => cfg.insert(key.into(), json!(n)),
+            None => cfg.remove(key),
+        };
+    }
 }
 
-/// A comma-separated list held in `cfg[obj][key]` (an array of strings).
-fn list_field(ui: &mut egui::Ui, obj: &mut Map<String, Value>, key: &str, label: &str, hint: &str) {
-    let mut s = obj
-        .get(key)
-        .and_then(Value::as_array)
+/// A list of strings held in `cfg[key]`.
+fn strings(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array)
         .map(|a| {
             a.iter()
                 .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(", ")
+                .map(String::from)
+                .collect()
         })
-        .unwrap_or_default();
-    kit::field_label(ui, label);
-    if ui
-        .add(
-            egui::TextEdit::singleline(&mut s)
-                .hint_text(hint)
-                .desired_width(ui.available_width()),
-        )
-        .changed()
-    {
-        let v: Vec<Value> = s
-            .split(',')
-            .map(|t| t.trim())
-            .filter(|t| !t.is_empty())
-            .map(|t| Value::String(t.into()))
-            .collect();
-        if v.is_empty() {
-            obj.remove(key);
-        } else {
-            obj.insert(key.into(), Value::Array(v));
-        }
-    }
-    ui.add_space(4.0);
+        .unwrap_or_default()
 }
 
-/// GitHub trigger conditions (`conditions`).
-fn conditions_ui(ui: &mut egui::Ui, cfg: &mut Map<String, Value>, salt: &str) {
-    let mut c = cfg
-        .get("conditions")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    egui::CollapsingHeader::new(icons::label(icons::FUNNEL, "Conditions"))
-        .id_salt((salt, "conditions"))
-        .default_open(!c.is_empty())
-        .show(ui, |ui| {
-            list_field(ui, &mut c, "actions", "Actions", "opened, synchronize");
-            list_field(
-                ui,
-                &mut c,
-                "baseBranches",
-                "Base branches",
-                "main, release/*",
-            );
-            list_field(ui, &mut c, "headBranches", "Head branches", "feature/*");
-            list_field(ui, &mut c, "paths", "Changed paths", "src/**");
-            list_field(ui, &mut c, "ignorePaths", "Ignored paths", "docs/**");
-            list_field(ui, &mut c, "labelsAny", "Any label", "bug");
-            list_field(ui, &mut c, "labelsAll", "All labels", "");
-            combo(
-                ui,
-                &mut c,
-                "authorType",
-                "Author",
-                &kls_engine::triggers::AUTHOR_TYPES,
-                salt,
-            );
-            combo(
-                ui,
-                &mut c,
-                "senders",
-                "Senders",
-                &kls_engine::triggers::SENDERS,
-                salt,
-            );
-            list_field(ui, &mut c, "authorsAllow", "Only authors", "");
-            list_field(ui, &mut c, "authorsDeny", "Not authors", "");
-            combo(
-                ui,
-                &mut c,
-                "drafts",
-                "Drafts",
-                &kls_engine::triggers::DRAFTS,
-                salt,
-            );
-            combo(
-                ui,
-                &mut c,
-                "origin",
-                "Origin",
-                &kls_engine::triggers::ORIGINS,
-                salt,
-            );
-            list_field(ui, &mut c, "reviewStates", "Review states", "APPROVED");
+fn list_field(ui: &mut egui::Ui, cfg: &mut Cfg, key: &str, f: Field<'_>) {
+    let mut v = strings(cfg.get(key));
+    if f.salt(key).tags(ui, &mut v, Sep::Comma).changed() {
+        if v.is_empty() {
+            cfg.remove(key);
+        } else {
+            cfg.insert(key.into(), json!(v));
+        }
+    }
+}
+
+/// A list the engine reads from one comma-separated string.
+fn list_text_field(ui: &mut egui::Ui, cfg: &mut Cfg, key: &str, f: Field<'_>) {
+    if cfg.get(key).is_some_and(Value::is_array) {
+        return list_field(ui, cfg, key, f);
+    }
+    let mut s = get(cfg, key);
+    if f.salt(key).tags_str(ui, &mut s, Sep::Comma).changed() {
+        put(cfg, key, s);
+    }
+}
+
+/// A switch value as the engine reads it: a bool, or on / off in words.
+fn on_off(v: Option<&Value>) -> Option<bool> {
+    match v? {
+        Value::Bool(b) => Some(*b),
+        Value::String(s) => match s.as_str() {
+            "true" | "on" => Some(true),
+            "false" | "off" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A switch stored only when on.
+fn flag(ui: &mut egui::Ui, cfg: &mut Cfg, key: &str, f: Field<'_>) -> bool {
+    let mut on = on_off(cfg.get(key)).unwrap_or(false);
+    if f.salt(key).switch(ui, &mut on).changed() {
+        if on {
+            cfg.insert(key.into(), json!(true));
+        } else {
+            cfg.remove(key);
+        }
+    }
+    on
+}
+
+/// Default, on or off.
+fn tri(ui: &mut egui::Ui, cfg: &mut Cfg, key: &str, f: Field<'_>) {
+    let mut v = on_off(cfg.get(key));
+    if f.salt(key).tri(ui, &mut v).changed() {
+        match v {
+            Some(b) => cfg.insert(key.into(), json!(b)),
+            None => cfg.remove(key),
+        };
+    }
+}
+
+/// A heading inside a step.
+fn sub(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(4.0);
+    ui.label(weight(text, 600.0).size(14.0).color(palette(ui.ctx()).text));
+}
+
+fn note(ui: &mut egui::Ui, text: &str) {
+    let c = palette(ui.ctx()).muted;
+    help_line(ui, text, c);
+}
+
+/// The head of a repeated row: its name, and Remove. True when removed.
+fn row_head(ui: &mut egui::Ui, name: &str) -> bool {
+    ui.horizontal(|ui| {
+        ui.label(weight(name, 600.0).size(13.0));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            kit::ghost_button(ui, &icons::label(icons::TRASH, "Remove")).clicked()
+        })
+        .inner
+    })
+    .inner
+}
+
+/// Rows over a stored list: each edits its own entry, so the others and any
+/// key this form does not show stay as they are. Returns the list when it
+/// changed.
+fn rows_ui(
+    ui: &mut egui::Ui,
+    salt: &str,
+    name: &str,
+    list: &[Value],
+    new: impl FnOnce() -> Value,
+    mut add: impl FnMut(&mut egui::Ui, &mut Cfg) -> bool,
+) -> Option<Vec<Value>> {
+    let mut list = list.to_vec();
+    let (mut changed, mut drop) = (false, None);
+    for (i, v) in list.iter_mut().enumerate() {
+        ui.push_id((salt, i), |ui| {
+            kit::inset(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 10.0;
+                if row_head(ui, &format!("{name} {}", i + 1)) {
+                    drop = Some(i);
+                }
+                match v.as_object_mut() {
+                    Some(o) => changed |= add(ui, o),
+                    None => note(
+                        ui,
+                        "This entry cannot be shown here. Remove it to start again.",
+                    ),
+                }
+            });
         });
+    }
+    if let Some(i) = drop {
+        list.remove(i);
+        changed = true;
+    }
+    let label = format!("Add {}", name.to_lowercase());
+    if kit::ghost_button(ui, &icons::label(icons::PLUS, &label)).clicked() {
+        list.push(new());
+        changed = true;
+    }
+    if changed {
+        note_edit(ui.ctx());
+    }
+    changed.then_some(list)
+}
+
+fn put_list(cfg: &mut Cfg, key: &str, list: Vec<Value>) {
+    if list.is_empty() {
+        cfg.remove(key);
+    } else {
+        cfg.insert(key.into(), Value::Array(list));
+    }
+}
+
+const ONLY_WHEN_MORE: [&str; 7] = [
+    "headBranches",
+    "ignorePaths",
+    "labelsAll",
+    "authorsAllow",
+    "authorsDeny",
+    "origin",
+    "reviewStates",
+];
+
+/// GitHub trigger conditions (`conditions`).
+fn conditions_ui(ui: &mut egui::Ui, cfg: &mut Cfg) {
+    let was = cfg.get("conditions").and_then(Value::as_object).cloned();
+    let was = was.unwrap_or_default();
+    let mut c = was.clone();
+    sub(ui, "Only when");
+    list_field(ui, &mut c, "actions", Field::new("Action is"));
+    list_field(
+        ui,
+        &mut c,
+        "baseBranches",
+        Field::new("Base branch is").hint("release/*"),
+    );
+    list_field(ui, &mut c, "paths", Field::new("It changes").hint("src/**"));
+    list_field(
+        ui,
+        &mut c,
+        "labelsAny",
+        Field::new("It has any label").hint("bug"),
+    );
+    let author: Opts = &[("any", "Anyone"), ("human", "People"), ("bot", "Bots")];
+    pick_or(
+        ui,
+        &mut c,
+        "authorType",
+        Field::new("Author"),
+        author,
+        "any",
+    );
+    let senders: Opts = &[
+        ("any", "Anyone"),
+        ("team", "Team"),
+        ("outsider", "Outsiders"),
+    ];
+    pick_or(ui, &mut c, "senders", Field::new("Sender"), senders, "any");
+    let drafts: Opts = &[
+        ("include", "Include"),
+        ("exclude", "Exclude"),
+        ("only", "Only"),
+    ];
+    pick_or(
+        ui,
+        &mut c,
+        "drafts",
+        Field::new("Drafts"),
+        drafts,
+        "include",
+    );
+    let open = is_set(&c, &ONLY_WHEN_MORE);
+    let words = ("7 more conditions", "Fewer conditions");
+    disclosure(ui, "conditions", words, open, |ui| {
+        list_field(
+            ui,
+            &mut c,
+            "headBranches",
+            Field::new("Head branch is").hint("feature/*"),
+        );
+        list_field(
+            ui,
+            &mut c,
+            "ignorePaths",
+            Field::new("Ignore changes in").hint("docs/**"),
+        );
+        list_field(ui, &mut c, "labelsAll", Field::new("It has every label"));
+        list_field(ui, &mut c, "authorsAllow", Field::new("Only these authors"));
+        list_field(ui, &mut c, "authorsDeny", Field::new("Not these authors"));
+        let origin: Opts = &[
+            ("any", "Any"),
+            ("same_repo", "Same repository"),
+            ("fork", "Fork"),
+        ];
+        pick_or(ui, &mut c, "origin", Field::new("Origin"), origin, "any");
+        list_field(
+            ui,
+            &mut c,
+            "reviewStates",
+            Field::new("Review state is").hint("APPROVED"),
+        );
+    });
+    if c == was {
+        return;
+    }
     if c.is_empty() {
         cfg.remove("conditions");
     } else {
@@ -1929,74 +2135,123 @@ fn conditions_ui(ui: &mut egui::Ui, cfg: &mut Map<String, Value>, salt: &str) {
     }
 }
 
-/// Debounce, hourly cap and fan-out priority of an event trigger.
-fn safeguards_ui(ui: &mut egui::Ui, cfg: &mut Map<String, Value>) {
-    int(ui, cfg, "debounceSeconds", "Coalesce within, s", 0, 86_400);
-    int(ui, cfg, "maxRunsPerHour", "Max runs per hour", 1, 10_000);
-    int(ui, cfg, "priority", "Priority (1 high)", 1, 5);
+/// Debounce and the hourly cap of an event trigger.
+fn safeguards_ui(ui: &mut egui::Ui, cfg: &mut Cfg) {
+    sub(ui, "Safeguards");
+    row(ui, 180.0, 2, |ui, i| {
+        if i == 0 {
+            let num = Num::whole(0, 86_400).step(30.0).unit("seconds");
+            let f = Field::new("Coalesce within").help("Blank: each event starts its own run.");
+            int(ui, cfg, "debounceSeconds", f, num);
+        } else {
+            let num = Num::whole(1, 10_000).unit("an hour");
+            let f = Field::new("At most").help("Blank: 60 an hour.");
+            int(ui, cfg, "maxRunsPerHour", f, num);
+        }
+    });
+}
+
+fn percent(share: f64) -> f64 {
+    (share * 1e6).round() / 1e4
+}
+
+/// Sets a decision's outcomes by name; one that stays keeps its other keys.
+fn set_outcomes(cfg: &mut Cfg, names: &[String]) {
+    let old = cfg.get("outcomes").and_then(Value::as_array).cloned();
+    let old = old.unwrap_or_default();
+    let named = |n: &String| {
+        old.iter()
+            .find(|o| o.get("value").and_then(Value::as_str) == Some(n))
+            .cloned()
+            .unwrap_or_else(|| json!({ "value": n }))
+    };
+    let list = names.iter().map(named).collect();
+    cfg.insert("outcomes".into(), Value::Array(list));
 }
 
 /// A SystemOne decision node.
-fn decision_ui(ui: &mut egui::Ui, cfg: &mut Map<String, Value>, salt: &str) {
-    multiline(ui, cfg, "question", "Question", g::MAX_BRIEF);
+fn decision_ui(ui: &mut egui::Ui, cfg: &mut Cfg, pk: &Pickers) {
+    let f = Field::new("Question").limit(Limit::Chars(g::MAX_BRIEF));
+    area(ui, cfg, "question", f, 4);
     let mut outs: Vec<String> = cfg
         .get("outcomes")
         .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|o| o.get("value").and_then(Value::as_str))
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut s = outs.join(", ");
-    kit::field_label(ui, "Outcomes");
-    if ui
-        .add(egui::TextEdit::singleline(&mut s).desired_width(ui.available_width()))
+        .into_iter()
+        .flatten()
+        .filter_map(|o| o.get("value").and_then(Value::as_str))
+        .map(str::to_string)
+        .collect();
+    if Field::new("Outcomes")
+        .help("At least two.")
+        .tags(ui, &mut outs, Sep::Comma)
         .changed()
     {
-        outs = s
-            .split(',')
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty())
-            .collect();
-        cfg.insert(
-            "outcomes".into(),
-            Value::Array(outs.iter().map(|o| json!({ "value": o })).collect()),
-        );
+        set_outcomes(cfg, &outs);
     }
-    let mut t = cfg
-        .get("threshold")
-        .and_then(Value::as_f64)
-        .unwrap_or(kls_engine::decision::DEFAULT_THRESHOLD) as f32;
-    kit::field_label(ui, "Min confidence");
-    if ui.add(egui::Slider::new(&mut t, 0.0..=1.0)).changed() {
-        cfg.insert(
-            "threshold".into(),
-            json!((t as f64 * 100.0).round() / 100.0),
-        );
+    let mut t = cfg.get("threshold").and_then(Value::as_f64).map(percent);
+    let unset = pk
+        .confidence
+        .unwrap_or(kls_engine::decision::DEFAULT_THRESHOLD);
+    if Field::new("Least confidence")
+        .help(format!("Blank: {}%.", percent(unset)))
+        .opt_number(
+            ui,
+            &mut t,
+            Num::decimal(0.0, 100.0).step(5.0).unit("%").blank(),
+        )
+        .changed()
+    {
+        match t {
+            Some(t) => cfg.insert("threshold".into(), json!((t * 1e4).round() / 1e6)),
+            None => cfg.remove("threshold"),
+        };
     }
-    combo(
+    let below: Opts = &[
+        ("human", "Ask a person"),
+        ("route", "Own route"),
+        ("safest", "Safest outcome"),
+        ("end_run", "End the run"),
+    ];
+    pick_or(
         ui,
         cfg,
         "belowThreshold",
-        "Below it",
-        &kls_engine::decision::BELOW_ACTIONS,
-        salt,
+        Field::new("Below that"),
+        below,
+        "human",
     );
-    if cfg.get("belowThreshold").and_then(Value::as_str) == Some("safest") {
-        let opts: Vec<&str> = outs.iter().map(String::as_str).collect();
-        combo(ui, cfg, "safest", "Safest outcome", &opts, salt);
+    if get(cfg, "belowThreshold") == "safest" {
+        let opts: Vec<(&str, &str)> = outs.iter().map(|o| (o.as_str(), o.as_str())).collect();
+        choose(
+            ui,
+            cfg,
+            "safest",
+            Field::new("Safest outcome").hint("Choose an outcome"),
+            &opts,
+        );
     }
-    combo(
+    let abstain: Opts = &[
+        ("end_run", "End the run"),
+        ("human", "Ask a person"),
+        ("route", "Own route"),
+    ];
+    pick_or(
         ui,
         cfg,
         "onAbstain",
-        "If it abstains",
-        &kls_engine::decision::ABSTAIN_ACTIONS,
-        salt,
+        Field::new("If it does not answer"),
+        abstain,
+        "end_run",
     );
-    text(ui, cfg, "runOn", "Run on (node:<id>)");
+    run_on_ui(ui, cfg, pk);
+}
+
+/// Where a job or decision runs: unset and `auto` are the same here.
+fn run_on_ui(ui: &mut egui::Ui, cfg: &mut Cfg, pk: &Pickers) {
+    let nodes = pk.run_on_nodes();
+    let mut opts = vec![("auto", "Any suitable node")];
+    opts.extend(nodes.iter().map(|(v, l)| (v.as_str(), l.as_str())));
+    choose_or(ui, cfg, "runOn", Field::new("Run on"), &opts, "auto");
 }
 
 fn value_text(v: &Value) -> String {
@@ -2015,47 +2270,96 @@ fn text_value(s: &str) -> Value {
 }
 
 fn inspector_ui(ui: &mut egui::Ui, ed: &mut Editor) {
+    ui.spacing_mut().item_spacing.y = 16.0;
     match ed.sel.clone() {
         Sel::None => workflow_settings_ui(ui, ed),
-        Sel::Edge(i) => edge_ui(ui, ed, i),
-        Sel::Node(id) => node_ui(ui, ed, &id),
+        Sel::Edge(i) => {
+            ui.push_id(("edge", i), |ui| edge_ui(ui, ed, i));
+        }
+        // Half-typed text belongs to the step it was typed in.
+        Sel::Node(id) => {
+            ui.push_id(("step", &id), |ui| node_ui(ui, ed, &id));
+        }
     }
 }
 
-/// The inspector's head: "INSPECTOR · KIND" in gold and the title.
+/// The inspector's head: what is selected, over its name.
 fn inspector_head(ui: &mut egui::Ui, kind: &str, title: &str) {
     let p = palette(ui.ctx());
-    ui.label(kit::caps(&format!("Inspector · {kind}"), p.gold_text));
-    ui.add(egui::Label::new(RichText::new(title).size(18.0).strong()).truncate());
-    ui.add_space(6.0);
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.label(RichText::new(kind).size(13.0).color(p.muted));
+        ui.add(egui::Label::new(weight(title, 600.0).size(18.0).color(p.text)).wrap());
+    });
 }
 
-/// One integer limit: the field, its label and its `limits.<key>` path
-/// (what `validate::validate` names in an issue).
-type LimitRow<'a> = (&'a mut Option<i64>, String, &'static str);
+/// What a step does, as its heading.
+fn step_head(n: &Node) -> String {
+    let or = |key: &str, none: &str| match n.str(key).trim() {
+        "" => none.to_string(),
+        s => s.to_string(),
+    };
+    match n.kind.as_str() {
+        "trigger" => match n.trigger_kind() {
+            "manual" => "When you press Run".into(),
+            "cron" => "On a schedule".into(),
+            "kanban" => "When a card moves".into(),
+            "event" => format!("On {}", or("event", "a factory event")),
+            "webhook" => format!("On {}", or("event", "a GitHub event")),
+            "label" => "When a label is added".into(),
+            k => k.into(),
+        },
+        "crew" => match n.str("dispatch") {
+            "session" => "New session".into(),
+            "crew" => or("crew", "Choose a crew"),
+            _ if n.config.get("adhoc").is_some_and(|a| !a.is_null()) => "One-off worker".into(),
+            _ => or("agent", "Choose an agent"),
+        },
+        _ => n.title.clone(),
+    }
+}
+
+/// One integer limit: the field, its label, its `limits.<key>` path (what
+/// `validate::validate` names in an issue), its range and what blank means.
+type LimitRow<'a> = (
+    &'a mut Option<i64>,
+    &'static str,
+    &'static str,
+    Num<'static>,
+    &'static str,
+);
 
 /// The run-level limits.
 fn run_limit_rows(l: &mut g::Limits) -> [LimitRow<'_>; 4] {
+    let tokens = Num::whole(0, i64::MAX).step(10_000.0).unit("tokens");
     [
         (
             &mut l.run_budget_tokens,
-            icons::label(icons::COINS, "Run tokens"),
+            "Run budget",
             "runBudgetTokens",
+            tokens,
+            "",
         ),
         (
             &mut l.month_budget_tokens,
-            icons::label(icons::COINS, "Month tokens"),
+            "Month budget",
             "monthBudgetTokens",
+            tokens,
+            "",
         ),
         (
             &mut l.concurrency,
-            icons::label(icons::STACK, "Runs at once"),
+            "Runs at once",
             "concurrency",
+            Num::whole(1, 50).unit("runs"),
+            "Blank: 4.",
         ),
         (
             &mut l.stop_the_line_attempts,
-            icons::label(icons::PROHIBIT, "Stop the line after"),
+            "Stop the line after",
             "stopTheLineAttempts",
+            Num::whole(1, 10).unit("failures"),
+            "Blank: 3.",
         ),
     ]
 }
@@ -2065,44 +2369,47 @@ fn limit_rows(l: &mut g::Limits) -> [LimitRow<'_>; 6] {
     [
         (
             &mut l.finalize_at_pct,
-            icons::label(icons::PERCENT, "Finalize at"),
+            "Finalize at",
             "finalizeAtPct",
+            Num::whole(1, 100).step(5.0).unit("%"),
+            "",
         ),
         (
             &mut l.max_attempts_per_card,
-            icons::label(icons::ARROWS_CLOCKWISE, "Attempts"),
+            "Attempts",
             "maxAttemptsPerCard",
+            Num::whole(1, 20),
+            "",
         ),
         (
             &mut l.max_continuations,
-            icons::label(icons::ARROW_RIGHT, "Continuations"),
+            "Continuations",
             "maxContinuations",
+            Num::whole(0, 20),
+            "",
         ),
         (
             &mut l.max_passes,
-            icons::label(icons::CHECK, "Passes"),
+            "Passes",
             "maxPasses",
+            Num::whole(1, 20),
+            "",
         ),
         (
             &mut l.max_wall_minutes,
-            icons::label(icons::TIMER, "Wall minutes"),
+            "Wall time",
             "maxWallMinutes",
+            Num::whole(1, 10_080).step(10.0).unit("minutes"),
+            "",
         ),
         (
             &mut l.max_iterations,
-            icons::label(icons::WRENCH, "Tool rounds"),
+            "Tool rounds",
             "maxIterations",
+            Num::whole(1, 1000).step(10.0),
+            "",
         ),
     ]
-}
-
-/// A limit as typed: blank is unset, else a number (`Err` when it is not one).
-fn parse_limit<T: std::str::FromStr>(s: &str) -> Result<Option<T>, ()> {
-    let s = s.trim();
-    if s.is_empty() {
-        return Ok(None);
-    }
-    s.parse().map(Some).map_err(|_| ())
 }
 
 /// The validator's message for `limits.<key>`, if any.
@@ -2114,51 +2421,23 @@ fn limit_issue<'a>(issues: &'a [Issue], key: &str) -> Option<&'a str> {
         .map(|i| i.message.as_str())
 }
 
-/// A limit field: blank is unset. The text is kept while it is not a
-/// number; the engine's range check shows under it.
+/// A limit field: blank is unset. The engine's own check shows under it.
 fn limit_field<T>(
     ui: &mut egui::Ui,
-    salt: &str,
     v: &mut Option<T>,
-    label: &str,
     key: &str,
+    f: Field<'_>,
+    num: Num<'_>,
     issues: &[Issue],
 ) where
     T: std::str::FromStr + ToString + PartialEq + Copy,
 {
-    let id = egui::Id::unique(("wf-limit", salt, key));
-    let shown = || v.map(|x| x.to_string()).unwrap_or_default();
-    let mut text: String = ui
-        .ctx()
-        .data(|d| d.get_temp::<String>(id))
-        .filter(|t| match parse_limit::<T>(t) {
-            // Our text still says what the graph holds (or is a typo).
-            Ok(p) => p == *v,
-            Err(()) => true,
-        })
-        .unwrap_or_else(shown);
-    ui.horizontal(|ui| {
-        ui.label(label);
-        let r = ui.add(
-            egui::TextEdit::singleline(&mut text)
-                .desired_width(110.0)
-                .hint_text("—")
-                .id_salt(id),
-        );
-        if r.changed()
-            && let Ok(p) = parse_limit::<T>(&text)
-        {
-            *v = p;
-        }
-    });
-    let bad = parse_limit::<T>(&text).is_err();
-    ui.ctx().data_mut(|d| d.insert_temp(id, text));
-    let err = ui.visuals().error_fg_color;
-    if bad {
-        ui.colored_label(err, icons::label(icons::WARNING, "Not a number"));
-    } else if let Some(m) = limit_issue(issues, key) {
-        ui.colored_label(err, icons::label(icons::WARNING, m));
-    }
+    let in_range = v.as_ref().is_none_or(|v| num.ok(&v.to_string()));
+    // Out of range, the field says so itself and more briefly.
+    let said = limit_issue(issues, key).filter(|_| in_range);
+    f.salt(key)
+        .error(said.unwrap_or_default())
+        .opt_number(ui, v, num.blank());
 }
 
 /// Crews a step may start: workforce crews first, then the builtins.
@@ -2179,7 +2458,7 @@ fn crew_options(defined: &[kls_store::vault::Crew]) -> Vec<&str> {
 fn crew_member_names(
     defined: &[kls_store::vault::Crew],
     crew: &str,
-    own: Option<&Map<String, Value>>,
+    own: Option<&Cfg>,
 ) -> Vec<(String, String)> {
     let mut out = kls_engine::catalogue::crew_members(defined, crew);
     for k in own.into_iter().flat_map(|o| o.keys()) {
@@ -2190,67 +2469,98 @@ fn crew_member_names(
     out
 }
 
+/// The keys of "More options" on an agent step: it opens when one is set.
+const AGENT_MORE: [&str; 18] = [
+    "tier",
+    "memberModels",
+    "runOnFallback",
+    "continue",
+    "ownCard",
+    "dirs",
+    "workspace",
+    "gitSync",
+    "ask",
+    "effort",
+    "fill",
+    "stay",
+    "stayIdleMaxS",
+    "clone",
+    "mcp",
+    "answers",
+    "gates",
+    "adhoc",
+];
+
 /// A step's start keys (`kls_core::sessions::start::StartFields`): the
 /// fields that apply to `kind`, and the engine's own check of what is set.
-fn start_fields_ui(ui: &mut egui::Ui, cfg: &mut Map<String, Value>, kind: &str, salt: &str) {
-    use kls_core::sessions::start::EFFORTS;
+fn start_fields_ui(ui: &mut egui::Ui, cfg: &mut Cfg, kind: &str) {
     let session = kind == "session";
     let workers = matches!(kind, "worker" | "crew");
-    egui::CollapsingHeader::new(icons::label(icons::GEAR_SIX, "Start options"))
-        .id_salt((salt, "start"))
-        .show(ui, |ui| {
-            if session {
-                kit::field_label(ui, &icons::label(icons::FOLDER, "Extra directories"));
-                let mut s = dirs_text(cfg);
-                if ui
-                    .add(
-                        egui::TextEdit::multiline(&mut s)
-                            .desired_rows(2)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("/abs/path, one per line"),
-                    )
-                    .changed()
-                {
-                    set_dirs(cfg, &s);
-                }
-                text(ui, cfg, "workspace", "Workspace");
-                tri(ui, cfg, "gitSync", "Git sync", salt);
-                tri(ui, cfg, "ask", "Ask permission", salt);
-            }
-            combo(ui, cfg, "effort", "Effort", &EFFORTS, salt);
-            if workers {
-                if kind == "crew" {
-                    flag(ui, cfg, "fill", "Fill missing replicas");
-                }
-                flag(ui, cfg, "stay", "Stay for work");
-                if cfg.get("stay").and_then(Value::as_bool) == Some(true) {
-                    int(ui, cfg, "stayIdleMaxS", "Idle wait (s)", 1, 86_400);
-                } else {
-                    cfg.remove("stayIdleMaxS");
-                }
-                text(ui, cfg, "clone", "Clone (owner/name@branch)");
-            }
-            mcp_ui(ui, cfg, salt);
-            if session {
-                answers_ui(ui, cfg, salt);
-                gates_ui(ui, cfg, salt);
-            }
-            if kind == "worker" {
-                adhoc_ui(ui, cfg, salt);
-            }
-            for why in start_problems(cfg, kind) {
-                ui.colored_label(
-                    ui.visuals().error_fg_color,
-                    icons::label(icons::WARNING, &why),
-                );
-            }
-        });
+    sub(ui, "Start options");
+    let effort: Opts = &[
+        ("", "Default"),
+        ("low", "Low"),
+        ("medium", "Medium"),
+        ("high", "High"),
+        ("none", "None"),
+    ];
+    pick(ui, cfg, "effort", Field::new("Effort"), effort);
+    if session {
+        let mut dirs = dirs_list(cfg);
+        if Field::new("Extra directories")
+            .mono()
+            .hint("/srv/shared")
+            .tags(ui, &mut dirs, Sep::Comma)
+            .changed()
+        {
+            set_dirs(cfg, &dirs);
+        }
+        text(ui, cfg, "workspace", Field::new("Workspace").optional());
+        tri(ui, cfg, "gitSync", Field::new("Git sync"));
+        tri(ui, cfg, "ask", Field::new("Ask permission"));
+    }
+    if workers {
+        if kind == "crew" {
+            flag(ui, cfg, "fill", Field::new("Fill missing copies"));
+        }
+        let stayed = on_off(cfg.get("stay")) == Some(true);
+        let f = Field::new("Stay for more work");
+        if flag(ui, cfg, "stay", f) {
+            let num = Num::whole(1, 86_400).step(60.0).unit("seconds");
+            int(
+                ui,
+                cfg,
+                "stayIdleMaxS",
+                Field::new("Leave after idle for").optional(),
+                num,
+            );
+        } else if stayed {
+            cfg.remove("stayIdleMaxS");
+        }
+        let f = Field::new("Clone")
+            .optional()
+            .mono()
+            .hint("owner/name@branch");
+        text(ui, cfg, "clone", f);
+    }
+    mcp_ui(ui, cfg);
+    if session {
+        answers_ui(ui, cfg);
+        gates_ui(ui, cfg);
+    }
+    if kind == "worker" {
+        adhoc_ui(ui, cfg);
+    }
+    let red = palette(ui.ctx()).red;
+    for why in start_problems(cfg, kind) {
+        help_line(ui, &icons::label(icons::WARNING, &why), red);
+    }
 }
 
 /// The engine validator's start-field problems for a step with `cfg`
 /// (`kls_engine::validate::start_problems`): what a dry run and the
 /// dispatch refuse, so the form never disagrees with them.
-fn start_problems(cfg: &Map<String, Value>, kind: &str) -> Vec<String> {
+fn start_problems(cfg: &Cfg, kind: &str) -> Vec<String> {
     let mut n = Node::new("form", "crew", "");
     n.config = cfg.clone();
     n.config.insert("dispatch".into(), json!(kind));
@@ -2260,163 +2570,97 @@ fn start_problems(cfg: &Map<String, Value>, kind: &str) -> Vec<String> {
         .collect()
 }
 
-/// One scripted answer as the form edits it: an optional question match
-/// and one action.
-#[derive(Clone, Debug, Default, PartialEq)]
-struct AnswerRow {
-    matcher: String,
-    /// "choose", "note" or "skip".
-    action: String,
-    choose: u64,
-    note: String,
-}
-
-/// `answers` as rows; `None` when the stored value is not a list the form
+/// `answers` as a list; `None` when the stored value is not one the form
 /// can show (the validator says why).
-fn answer_rows(cfg: &Map<String, Value>) -> Option<Vec<AnswerRow>> {
-    let list = match cfg.get("answers") {
-        None | Some(Value::Null) => return Some(Vec::new()),
-        Some(Value::Array(a)) => a.clone(),
-        Some(Value::String(s)) if s.trim().is_empty() => return Some(Vec::new()),
-        Some(Value::String(s)) => serde_json::from_str::<Vec<Value>>(s).ok()?,
-        Some(_) => return None,
-    };
-    list.iter()
-        .map(|a| {
-            let o = a.as_object()?;
-            let s = |k: &str| o.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-            let (action, choose, note) = if let Some(c) = o.get("choose").and_then(Value::as_u64) {
-                ("choose", c, String::new())
-            } else if o.contains_key("note") {
-                ("note", 0, s("note"))
-            } else {
-                ("skip", 0, String::new())
-            };
-            Some(AnswerRow {
-                matcher: s("match"),
-                action: action.into(),
-                choose,
-                note,
-            })
-        })
-        .collect()
+fn answer_list(cfg: &Cfg) -> Option<Vec<Value>> {
+    match cfg.get("answers") {
+        None | Some(Value::Null) => Some(Vec::new()),
+        Some(Value::Array(a)) => Some(a.clone()),
+        Some(Value::String(s)) if s.trim().is_empty() => Some(Vec::new()),
+        Some(Value::String(s)) => serde_json::from_str(s).ok(),
+        Some(_) => None,
+    }
 }
 
-/// Stores rows as the `answers` list belai takes (`-answers` JSON).
-fn set_answers(cfg: &mut Map<String, Value>, rows: &[AnswerRow]) {
-    if rows.is_empty() {
-        cfg.remove("answers");
-        return;
+/// What an answer does: `choose`, `note` or `skip`.
+fn answer_action(a: &Cfg) -> &'static str {
+    if a.get("choose").is_some_and(|c| c.as_u64().is_some()) {
+        "choose"
+    } else if a.contains_key("note") {
+        "note"
+    } else {
+        "skip"
     }
-    let v: Vec<Value> = rows
-        .iter()
-        .map(|r| {
-            let mut o = Map::new();
-            if !r.matcher.trim().is_empty() {
-                o.insert("match".into(), json!(r.matcher.trim()));
+}
+
+fn set_answer_action(a: &mut Cfg, action: &str) {
+    for k in ["choose", "note", "skip"] {
+        a.remove(k);
+    }
+    match action {
+        "choose" => a.insert("choose".into(), json!(1)),
+        "note" => a.insert("note".into(), json!("")),
+        _ => a.insert("skip".into(), json!(true)),
+    };
+}
+
+fn answer_ui(ui: &mut egui::Ui, a: &mut Cfg) -> bool {
+    let was = a.clone();
+    let f = Field::new("When the question matches")
+        .mono()
+        .hint("Any question");
+    text(ui, a, "match", f.help("A pattern, such as deploy|release."));
+    let mut action = answer_action(a).to_string();
+    let opts = [("choose", "Choose"), ("note", "Reply"), ("skip", "Skip")];
+    if Field::new("Then")
+        .segments(ui, &mut action, &opts)
+        .changed()
+    {
+        set_answer_action(a, &action);
+    }
+    match action.as_str() {
+        "choose" => {
+            // Not blank: an answer without it would be a skip.
+            let mut n = a.get("choose").and_then(Value::as_i64);
+            if Field::new("Option number")
+                .opt_number(ui, &mut n, Num::whole(0, 99))
+                .changed()
+                && let Some(n) = n.filter(|n| *n >= 0)
+            {
+                a.insert("choose".into(), json!(n));
             }
-            match r.action.as_str() {
-                "choose" => o.insert("choose".into(), json!(r.choose)),
-                "note" => o.insert("note".into(), json!(r.note)),
-                _ => o.insert("skip".into(), json!(true)),
-            };
-            Value::Object(o)
-        })
-        .collect();
-    cfg.insert("answers".into(), Value::Array(v));
+            text(ui, a, "note", Field::new("Note").optional());
+        }
+        "note" => {
+            let mut s = get(a, "note");
+            if Field::new("Reply").text(ui, &mut s).changed() {
+                a.insert("note".into(), json!(s));
+            }
+        }
+        _ => {}
+    }
+    *a != was
 }
 
 /// Scripted answers (#52): a session answers its questions from this list,
 /// in order, instead of waiting for a person.
-fn answers_ui(ui: &mut egui::Ui, cfg: &mut Map<String, Value>, salt: &str) {
-    kit::field_label(ui, &icons::label(icons::CHAT_TEXT, "Scripted answers"));
-    let Some(mut rows) = answer_rows(cfg) else {
-        ui.horizontal(|ui| {
-            ui.weak(icons::label(icons::WARNING, "Not a list"));
-            if ui
-                .small_button(icons::label(icons::TRASH, "Clear"))
-                .clicked()
-            {
-                cfg.remove("answers");
-            }
-        });
+fn answers_ui(ui: &mut egui::Ui, cfg: &mut Cfg) {
+    sub(ui, "Scripted answers");
+    note(
+        ui,
+        "The session answers its own questions from these, in order.",
+    );
+    let Some(list) = answer_list(cfg) else {
+        note(ui, "The stored answers are not a list.");
+        if kit::ghost_button(ui, &icons::label(icons::TRASH, "Clear answers")).clicked() {
+            cfg.remove("answers");
+        }
         return;
     };
-    let mut changed = false;
-    let mut drop = None;
-    for (i, r) in rows.iter_mut().enumerate() {
-        ui.horizontal(|ui| {
-            let w = ((ui.available_width() - 150.0) / 2.0).max(60.0);
-            changed |= ui
-                .add(
-                    egui::TextEdit::singleline(&mut r.matcher)
-                        .desired_width(w)
-                        .hint_text("question match (any)")
-                        .id_salt((salt, "ans-m", i)),
-                )
-                .changed();
-            egui::ComboBox::from_id_salt((salt, "ans-a", i))
-                .width(70.0)
-                .selected_text(match r.action.as_str() {
-                    "choose" => "Choose",
-                    "note" => "Note",
-                    _ => "Skip",
-                })
-                .show_ui(ui, |ui| {
-                    for (a, l) in [("choose", "Choose"), ("note", "Note"), ("skip", "Skip")] {
-                        if ui.selectable_label(r.action == a, l).clicked() {
-                            r.action = a.into();
-                            changed = true;
-                        }
-                    }
-                });
-            match r.action.as_str() {
-                "choose" => {
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut r.choose).range(0..=99))
-                        .on_hover_text("Option number")
-                        .changed();
-                }
-                "note" => {
-                    changed |= ui
-                        .add(
-                            egui::TextEdit::singleline(&mut r.note)
-                                .desired_width(w)
-                                .hint_text("reply")
-                                .id_salt((salt, "ans-n", i)),
-                        )
-                        .changed();
-                }
-                _ => {}
-            }
-            if ui
-                .small_button(icons::TRASH)
-                .on_hover_text("Remove")
-                .clicked()
-            {
-                drop = Some(i);
-            }
-        });
+    let new = || json!({ "choose": 1 });
+    if let Some(l) = rows_ui(ui, "answers", "Answer", &list, new, answer_ui) {
+        put_list(cfg, "answers", l);
     }
-    if let Some(i) = drop {
-        rows.remove(i);
-        changed = true;
-    }
-    if ui
-        .small_button(icons::label(icons::PLUS, "Answer"))
-        .clicked()
-    {
-        rows.push(AnswerRow {
-            action: "choose".into(),
-            choose: 1,
-            ..Default::default()
-        });
-        changed = true;
-    }
-    if changed {
-        set_answers(cfg, &rows);
-    }
-    ui.add_space(4.0);
 }
 
 /// A gate's label in the form.
@@ -2432,7 +2676,7 @@ fn gate_label(key: &str) -> &str {
 }
 
 /// A gate's stored value as text (`true` reads as on).
-fn gate_value(cfg: &Map<String, Value>, key: &str) -> String {
+fn gate_value(cfg: &Cfg, key: &str) -> String {
     match cfg.get("gates").and_then(|g| g.get(key)) {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Bool(true)) => "on".into(),
@@ -2442,7 +2686,7 @@ fn gate_value(cfg: &Map<String, Value>, key: &str) -> String {
 }
 
 /// Sets one gate ("" removes it; no gate left removes `gates`).
-fn set_gate(cfg: &mut Map<String, Value>, key: &str, value: &str) {
+fn set_gate(cfg: &mut Cfg, key: &str, value: &str) {
     let mut g = cfg
         .get("gates")
         .and_then(Value::as_object)
@@ -2460,70 +2704,50 @@ fn set_gate(cfg: &mut Map<String, Value>, key: &str, value: &str) {
     }
 }
 
-/// Harness gates (#51): each only tightens what the host allows.
-fn gates_ui(ui: &mut egui::Ui, cfg: &mut Map<String, Value>, salt: &str) {
-    use kls_core::sessions::start::GATES;
-    kit::field_label(ui, &icons::label(icons::SHIELD_CHECK, "Gates"))
-        .on_hover_text("Tighten only; the host ignores a value that loosens a gate");
-    for (key, vals) in GATES {
-        let cur = gate_value(cfg, key);
-        ui.horizontal(|ui| {
-            ui.label(gate_label(key));
-            egui::ComboBox::from_id_salt((salt, "gate", key))
-                .selected_text(if cur.is_empty() {
-                    "(host default)"
-                } else {
-                    cur.as_str()
-                })
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(cur.is_empty(), "(host default)")
-                        .clicked()
-                    {
-                        set_gate(cfg, key, "");
-                    }
-                    for v in vals.iter() {
-                        if ui.selectable_label(cur == *v, *v).clicked() {
-                            set_gate(cfg, key, v);
-                        }
-                    }
-                });
-        });
+fn gate_word(v: &str) -> &str {
+    match v {
+        "on" => "On",
+        "off" => "Off",
+        "ask" => "Ask",
+        "auto" => "Automatic",
+        "none" => "None",
+        "end" => "At the end",
+        "per_task" => "Per task",
+        v => v,
     }
-    ui.add_space(4.0);
 }
 
-/// A comma list as text.
-fn list_text(v: Option<&Value>) -> String {
-    v.and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(", ")
-        })
-        .unwrap_or_default()
-}
-
-/// A comma list from text.
-fn text_list(s: &str) -> Value {
-    Value::Array(
-        s.split(',')
-            .map(str::trim)
-            .filter(|x| !x.is_empty())
-            .map(|x| json!(x))
-            .collect(),
-    )
+/// Harness gates (#51): each only tightens what the host allows.
+fn gates_ui(ui: &mut egui::Ui, cfg: &mut Cfg) {
+    sub(ui, "Gates");
+    note(
+        ui,
+        "These only tighten. The node ignores a value that loosens a gate.",
+    );
+    for (key, vals) in kls_core::sessions::start::GATES {
+        let mut v = gate_value(cfg, key);
+        let mut opts = vec![("", "Default")];
+        opts.extend(vals.iter().map(|v| (*v, gate_word(v))));
+        let f = Field::new(gate_label(key)).fallback(gate_word(&v).to_string());
+        let r = if opts.len() > 4 {
+            f.select(ui, &mut v, &opts)
+        } else {
+            f.segments(ui, &mut v, &opts)
+        };
+        if r.changed() {
+            set_gate(cfg, key, &v);
+        }
+    }
 }
 
 /// A one-off worker (#55): a worker made from a prompt, with no stored
 /// profile. Turning it on drops the agent (the two exclude each other).
-fn adhoc_ui(ui: &mut egui::Ui, cfg: &mut Map<String, Value>, salt: &str) {
-    use kls_core::sessions::start::{MAX_ADHOC_PROMPT, PUBLISH};
+fn adhoc_ui(ui: &mut egui::Ui, cfg: &mut Cfg) {
+    use kls_core::sessions::start::MAX_ADHOC_PROMPT;
     let mut on = cfg.get("adhoc").is_some_and(|a| !a.is_null());
-    if ui
-        .checkbox(&mut on, icons::label(icons::SPARKLE, "One-off worker"))
-        .on_hover_text("A worker from a prompt, no saved profile")
+    if Field::new("One-off worker")
+        .help("A worker made from a prompt, in place of a saved agent.")
+        .switch(ui, &mut on)
         .changed()
     {
         if on {
@@ -2536,289 +2760,111 @@ fn adhoc_ui(ui: &mut egui::Ui, cfg: &mut Map<String, Value>, salt: &str) {
     let Some(a) = cfg.get_mut("adhoc").and_then(Value::as_object_mut) else {
         return;
     };
-    let s = |a: &Map<String, Value>, k: &str| {
-        a.get(k).and_then(Value::as_str).unwrap_or("").to_string()
-    };
-    let mut prompt = s(a, "prompt");
-    kit::field_label(
-        ui,
-        &icons::label(
-            icons::CHAT_TEXT,
-            &format!("Prompt ({}/{MAX_ADHOC_PROMPT})", prompt.len()),
-        ),
-    );
-    if ui
-        .add(
-            egui::TextEdit::multiline(&mut prompt)
-                .desired_rows(3)
-                .desired_width(f32::INFINITY)
-                .id_salt((salt, "adhoc-prompt")),
-        )
-        .changed()
-    {
-        a.insert("prompt".into(), json!(prompt));
-    }
-    for (key, label, hint) in [
-        ("tools", icons::label(icons::WRENCH, "Tools"), "read, grep"),
-        (
-            "claim_labels",
-            icons::label(icons::TAG, "Claim labels"),
-            "bug, p1",
-        ),
-    ] {
-        kit::field_label(ui, &label);
-        let mut t = list_text(a.get(key));
-        if ui
-            .add(
-                egui::TextEdit::singleline(&mut t)
-                    .desired_width(f32::INFINITY)
-                    .hint_text(hint)
-                    .id_salt((salt, "adhoc", key)),
-            )
+    ui.push_id("adhoc", |ui| {
+        let mut prompt = get(a, "prompt");
+        if Field::new("Prompt")
+            .hint("What should this worker do?")
+            .limit(Limit::Bytes(MAX_ADHOC_PROMPT))
+            .area(ui, &mut prompt, 4)
             .changed()
         {
-            a.insert(key.into(), text_list(&t));
+            a.insert("prompt".into(), json!(prompt));
         }
-    }
-    kit::field_label(ui, &icons::label(icons::LIST_CHECKS, "Claim from list"));
-    let mut list = list_text(a.get("claim_lists"));
-    if ui
-        .add(
-            egui::TextEdit::singleline(&mut list)
-                .desired_width(f32::INFINITY)
-                .hint_text("triage")
-                .id_salt((salt, "adhoc-list")),
-        )
-        .changed()
-    {
-        a.insert("claim_lists".into(), text_list(&list));
-    }
-    kit::field_label(ui, &icons::label(icons::ARROW_RIGHT, "Move done cards to"));
-    let mut to = s(a, "to");
-    if ui
-        .add(
-            egui::TextEdit::singleline(&mut to)
-                .desired_width(f32::INFINITY)
-                .id_salt((salt, "adhoc-to")),
-        )
-        .changed()
-    {
-        a.insert("to".into(), json!(to.trim()));
-    }
-    let publish = s(a, "publish");
-    kit::field_label(ui, &icons::label(icons::ARROW_SQUARE_OUT, "Publish"));
-    egui::ComboBox::from_id_salt((salt, "adhoc-publish"))
-        .selected_text(if publish.is_empty() {
-            "(agent decides)"
+        let mut lists = strings(a.get("claim_lists"));
+        let lists_now = kls_engine::catalogue::CLAIM_LISTS;
+        if lists.len() > 1 {
+            // More than it can claim from: shown whole, so it can be fixed.
+            let f = Field::new("Claims cards from").help("Keep one list.");
+            list_field(ui, a, "claim_lists", f);
         } else {
-            publish.as_str()
-        })
-        .show_ui(ui, |ui| {
-            for v in PUBLISH {
-                let l = if v.is_empty() { "(agent decides)" } else { v };
-                if ui.selectable_label(publish == v, l).clicked() {
-                    a.insert("publish".into(), json!(v));
-                }
-            }
-        });
-    let mut ro = a.get("read_only").and_then(Value::as_bool).unwrap_or(false);
-    if ui
-        .checkbox(&mut ro, icons::label(icons::LOCK_SIMPLE, "Read only"))
-        .changed()
-    {
-        a.insert("read_only".into(), json!(ro));
-    }
-    ui.add_space(4.0);
-}
-
-/// `dirs` as editable text, one directory per line.
-fn dirs_text(cfg: &Map<String, Value>) -> String {
-    match cfg.get("dirs") {
-        Some(Value::Array(a)) => a
-            .iter()
-            .filter_map(Value::as_str)
-            .collect::<Vec<_>>()
-            .join("\n"),
-        Some(Value::String(s)) => s.clone(),
-        _ => String::new(),
-    }
-}
-
-/// Stores `dirs` as a list (an empty text removes the key).
-fn set_dirs(cfg: &mut Map<String, Value>, text: &str) {
-    let dirs: Vec<Value> = text
-        .split([',', '\n'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| Value::String(s.to_string()))
-        .collect();
-    if dirs.is_empty() {
-        cfg.remove("dirs");
-    } else {
-        cfg.insert("dirs".into(), Value::Array(dirs));
-    }
-}
-
-/// An on / off / host-default switch.
-fn tri(ui: &mut egui::Ui, cfg: &mut Map<String, Value>, key: &str, label: &str, salt: &str) {
-    let cur = cfg.get(key).and_then(Value::as_bool);
-    kit::field_label(ui, label);
-    egui::ComboBox::from_id_salt((salt, key, "tri"))
-        .selected_text(match cur {
-            None => "(host default)",
-            Some(true) => "On",
-            Some(false) => "Off",
-        })
-        .show_ui(ui, |ui| {
-            if ui
-                .selectable_label(cur.is_none(), "(host default)")
-                .clicked()
+            let mut list = lists.pop().unwrap_or_default();
+            if Field::new("Claims cards from")
+                .hint("None")
+                .suggest(ui, &mut list, &lists_now)
+                .changed()
             {
-                cfg.remove(key);
+                let l = list.trim();
+                put_list(
+                    a,
+                    "claim_lists",
+                    (!l.is_empty()).then(|| json!(l)).into_iter().collect(),
+                );
             }
-            for (v, l) in [(true, "On"), (false, "Off")] {
-                if ui.selectable_label(cur == Some(v), l).clicked() {
-                    cfg.insert(key.into(), json!(v));
-                }
-            }
-        });
-    ui.add_space(4.0);
-}
-
-/// A checkbox stored only when on.
-fn flag(ui: &mut egui::Ui, cfg: &mut Map<String, Value>, key: &str, label: &str) {
-    let mut on = cfg.get(key).and_then(Value::as_bool).unwrap_or(false);
-    if ui.checkbox(&mut on, label).changed() {
-        if on {
-            cfg.insert(key.into(), json!(true));
-        } else {
-            cfg.remove(key);
         }
-    }
-}
-
-/// MCP bindings: one row per server key, its value from a vault env secret.
-fn mcp_ui(ui: &mut egui::Ui, cfg: &mut Map<String, Value>, salt: &str) {
-    kit::field_label(ui, &icons::label(icons::PLUG, "MCP secrets"));
-    let mut rows: Vec<[String; 3]> = cfg
-        .get("mcp")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .map(|v| {
-                    let t = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-                    [t("server"), t("key"), t("secret")]
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut changed = false;
-    let mut drop = None;
-    for (i, r) in rows.iter_mut().enumerate() {
-        ui.horizontal(|ui| {
-            let w = ((ui.available_width() - 40.0) / 3.0).max(50.0);
-            for (j, hint) in ["server", "key", "secret"].iter().enumerate() {
-                changed |= ui
-                    .add(
-                        egui::TextEdit::singleline(&mut r[j])
-                            .desired_width(w)
-                            .hint_text(*hint)
-                            .id_salt((salt, "mcp", i, j)),
-                    )
-                    .changed();
-            }
-            if ui
-                .small_button(icons::TRASH)
-                .on_hover_text("Remove")
-                .clicked()
-            {
-                drop = Some(i);
-            }
-        });
-    }
-    if let Some(i) = drop {
-        rows.remove(i);
-        changed = true;
-    }
-    if ui
-        .small_button(icons::label(icons::PLUS, "Binding"))
-        .clicked()
-    {
-        rows.push(Default::default());
-        changed = true;
-    }
-    if changed {
-        set_mcp(cfg, &rows);
-    }
-}
-
-fn set_mcp(cfg: &mut Map<String, Value>, rows: &[[String; 3]]) {
-    if rows.is_empty() {
-        cfg.remove("mcp");
-        return;
-    }
-    let v: Vec<Value> = rows
-        .iter()
-        .map(|[s, k, x]| json!({ "server": s.trim(), "key": k.trim(), "secret": x.trim() }))
-        .collect();
-    cfg.insert("mcp".into(), Value::Array(v));
-}
-
-/// One member's model override: blank keeps the crew's own model (shown as
-/// the hint), else Settings `models.agents`.
-fn member_model_row(
-    ui: &mut egui::Ui,
-    mm: &mut Map<String, Value>,
-    agent: &str,
-    crew_model: &str,
-    models: &[&str],
-    salt: &str,
-) {
-    kit::field_label(ui, &icons::label(icons::ROBOT, agent));
-    ui.horizontal(|ui| {
-        let w = (ui.available_width() - 48.0).max(80.0);
-        let mut s = mm
-            .get(agent)
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let hint = if crew_model.is_empty() {
-            "inherit"
-        } else {
-            crew_model
-        };
-        if ui
-            .add(
-                egui::TextEdit::singleline(&mut s)
-                    .desired_width(w)
-                    .hint_text(hint)
-                    .id_salt((salt, "mm", agent)),
-            )
-            .changed()
-        {
-            set_member_model(mm, agent, &s);
+        if is_set(a, &["claim_lists", "claim_labels", "to"]) {
+            list_field(ui, a, "claim_labels", Field::new("With labels").optional());
+            let f = Field::new("Then moves them to")
+                .hint("Default")
+                .help("Default: review, or done for a worker that only decides.");
+            suggest(ui, a, "to", f, &lists_now);
         }
-        egui::ComboBox::from_id_salt((salt, "mm-pick", agent))
-            .selected_text("…")
-            .width(24.0)
-            .show_ui(ui, |ui| {
-                if ui
-                    .selectable_label(false, icons::label(icons::X, "inherit"))
-                    .clicked()
-                {
-                    set_member_model(mm, agent, "");
-                }
-                for o in models {
-                    if ui.selectable_label(false, *o).clicked() {
-                        set_member_model(mm, agent, o);
-                    }
-                }
-            });
+        let f = Field::new("Tools")
+            .hint("All tools")
+            .help("Leave empty for every tool.");
+        list_field(ui, a, "tools", f);
+        let publish: Opts = &[
+            ("agent", "The agent publishes"),
+            ("draft_pr", "Draft PR"),
+            ("none", "Nothing"),
+        ];
+        pick_or(ui, a, "publish", Field::new("Publish"), publish, "agent");
+        let f = Field::new("Change nothing").help("Read-only: the worker can look, not edit.");
+        flag(ui, a, "read_only", f);
     });
 }
 
+/// `dirs` as a list (stored as one, or as a comma or line separated text).
+fn dirs_list(cfg: &Cfg) -> Vec<String> {
+    match cfg.get("dirs") {
+        Some(Value::String(s)) => s
+            .split([',', '\n'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect(),
+        v => strings(v),
+    }
+}
+
+fn set_dirs(cfg: &mut Cfg, dirs: &[String]) {
+    put_list(cfg, "dirs", dirs.iter().map(|d| json!(d)).collect());
+}
+
+/// MCP bindings: one row per server key, its value from a vault env secret.
+fn mcp_ui(ui: &mut egui::Ui, cfg: &mut Cfg) {
+    sub(ui, "MCP secrets");
+    let list = cfg.get("mcp").and_then(Value::as_array).cloned();
+    let new = || json!({ "server": "", "key": "", "secret": "" });
+    let edited = rows_ui(
+        ui,
+        "mcp",
+        "Secret",
+        &list.unwrap_or_default(),
+        new,
+        |ui, o| {
+            let mut changed = false;
+            row(ui, 120.0, 3, |ui, i| {
+                let (key, label) = [
+                    ("server", "Server"),
+                    ("key", "Key"),
+                    ("secret", "Vault secret"),
+                ][i];
+                let mut s = get(o, key);
+                if Field::new(label).mono().text(ui, &mut s).changed() {
+                    o.insert(key.into(), json!(s.trim()));
+                    changed = true;
+                }
+            });
+            changed
+        },
+    );
+    if let Some(l) = edited {
+        put_list(cfg, "mcp", l);
+    }
+}
+
 /// Sets or (blank) clears one `memberModels` entry.
-fn set_member_model(mm: &mut Map<String, Value>, agent: &str, model: &str) {
+fn set_member_model(mm: &mut Cfg, agent: &str, model: &str) {
     let m = model.trim();
     if m.is_empty() {
         mm.remove(agent);
@@ -2828,78 +2874,84 @@ fn set_member_model(mm: &mut Map<String, Value>, agent: &str, model: &str) {
 }
 
 /// Per-member models of a crew step (`memberModels`: `{agent: "provider/model"}`).
-fn member_models_ui(ui: &mut egui::Ui, cfg: &mut Map<String, Value>, models: &[&str], salt: &str) {
-    let crew = cfg
-        .get("crew")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let mut mm = cfg
-        .get("memberModels")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let names = crew_member_names(&defined_crews(), &crew, Some(&mm));
-    egui::CollapsingHeader::new(icons::label(icons::USERS, "Member models"))
-        .id_salt((salt, "memberModels"))
-        .default_open(!mm.is_empty())
-        .show(ui, |ui| {
-            if names.is_empty() {
-                ui.weak(icons::label(icons::INFO, "Pick a crew"));
-            }
-            for (a, crew_model) in &names {
-                member_model_row(ui, &mut mm, a, crew_model, models, salt);
-            }
-        });
-    if mm.is_empty() {
-        cfg.remove("memberModels");
-    } else {
-        cfg.insert("memberModels".into(), Value::Object(mm));
+/// Blank keeps the crew's own model (the hint), else Settings `models.agents`.
+fn member_models_ui(ui: &mut egui::Ui, cfg: &mut Cfg, models: &[String]) {
+    let was = cfg.get("memberModels").and_then(Value::as_object).cloned();
+    let was = was.unwrap_or_default();
+    let mut mm = was.clone();
+    let names = crew_member_names(&defined_crews(), &get(cfg, "crew"), Some(&mm));
+    sub(ui, "Member models");
+    if names.is_empty() {
+        note(ui, "Choose a crew to set a model for each member.");
+    }
+    for (agent, own) in &names {
+        let mut s = get(&mm, agent);
+        let hint = if own.is_empty() { "Inherit" } else { own };
+        if Field::new(agent)
+            .salt("memberModels")
+            .mono()
+            .hint(hint)
+            .suggest(ui, &mut s, models)
+            .changed()
+        {
+            set_member_model(&mut mm, agent, &s);
+        }
+    }
+    if mm != was {
+        if mm.is_empty() {
+            cfg.remove("memberModels");
+        } else {
+            cfg.insert("memberModels".into(), Value::Object(mm));
+        }
     }
 }
 
 fn workflow_settings_ui(ui: &mut egui::Ui, ed: &mut Editor) {
-    inspector_head(ui, "Workflow", &icons::label(icons::SLIDERS, "Settings"));
+    inspector_head(ui, "Workflow", "Settings");
     // The engine's own check of `limits` (validate.rs `check_limits`),
     // shown under the field it names.
     let issues = validate::validate(&ed.graph, Mode::Publish);
-    let salt = ed.wf_id.clone();
-    let l = &mut ed.graph.limits;
-    for (v, label, key) in run_limit_rows(l) {
-        limit_field(ui, &salt, v, &label, key, &issues);
-    }
-    ui.add_space(6.0);
-    kit::field_label(ui, &icons::label(icons::ROBOT, "Per card"));
-    limit_field(
-        ui,
-        &salt,
-        &mut l.max_cost_usd_per_card,
-        &icons::label(icons::CURRENCY_DOLLAR, "Cost"),
-        "maxCostUsdPerCard",
-        &issues,
-    );
-    for (v, label, key) in limit_rows(l) {
-        limit_field(ui, &salt, v, &label, key, &issues);
-    }
-    ui.add_space(6.0);
-    kit::field_label(ui, &icons::label(icons::GIT_BRANCH, "Scope"));
-    let mut repos = ed.graph.scope.repos.join(", ");
-    if ui
-        .add(
-            egui::TextEdit::singleline(&mut repos)
-                .hint_text("owner/name, …")
-                .desired_width(f32::INFINITY),
-        )
-        .on_hover_text(
-            "Comma-separated repositories. Empty: the triggering repository, or any repository an online node has.",
-        )
-        .changed()
-    {
-        ed.graph.scope.repos = repos
-            .split(',')
-            .map(|s| s.trim().to_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect();
+    ui.push_id(ed.wf_id.clone(), |ui| {
+        let l = &mut ed.graph.limits;
+        let rows = run_limit_rows(l).into_iter();
+        limits_ui(ui, rows, &issues);
+        sub(ui, "Per card");
+        note(ui, "A blank limit comes from Settings.");
+        let usd = Num::decimal(0.0, 10_000.0).unit("USD");
+        let cost = &mut l.max_cost_usd_per_card;
+        limit_field(
+            ui,
+            cost,
+            "maxCostUsdPerCard",
+            Field::new("Cost"),
+            usd,
+            &issues,
+        );
+        let rows = limit_rows(l).into_iter();
+        limits_ui(ui, rows, &issues);
+        sub(ui, "Scope");
+        let repos = &mut ed.graph.scope.repos;
+        if Field::new("Repositories")
+            .mono()
+            .hint("owner/name")
+            .help("Empty: the repository that started the run, or any that an online node has.")
+            .tags(ui, repos, Sep::Comma)
+            .changed()
+        {
+            for r in repos.iter_mut() {
+                *r = r.to_lowercase();
+            }
+        }
+    });
+}
+
+fn limits_ui<'a>(
+    ui: &mut egui::Ui,
+    rows: impl ExactSizeIterator<Item = LimitRow<'a>>,
+    issues: &[Issue],
+) {
+    for (v, label, key, num, help) in rows {
+        limit_field(ui, v, key, Field::new(label).help(help), num, issues);
     }
 }
 
@@ -2914,631 +2966,839 @@ fn edge_ui(ui: &mut egui::Ui, ed: &mut Editor, i: usize) {
         .node(&e.to)
         .map(|n| n.title.clone())
         .unwrap_or_default();
-    inspector_head(
-        ui,
-        "Connection",
-        &format!("{} {} {}", from.title, icons::ARROW_RIGHT, to_title),
-    );
+    let title = format!("{} {} {}", from.title, icons::ARROW_RIGHT, to_title);
+    inspector_head(ui, "Connection", &title);
     let edge = &mut ed.graph.edges[i];
     let outcomes = from.outcomes();
     if !outcomes.is_empty() {
-        kit::field_label(ui, "Outcome");
-        egui::ComboBox::from_id_salt(("edge-outcome", i))
-            .width(ui.available_width() - 8.0)
-            .selected_text(if edge.outcome.is_empty() {
-                "(none)"
-            } else {
-                edge.outcome.as_str()
-            })
-            .show_ui(ui, |ui| {
-                for o in &outcomes {
-                    ui.selectable_value(&mut edge.outcome, o.value.clone(), &o.value);
-                }
-            });
+        let opts: Vec<(&str, &str)> = outcomes
+            .iter()
+            .map(|o| (o.value.as_str(), o.value.as_str()))
+            .collect();
+        Field::new("Outcome")
+            .hint("Choose an outcome")
+            .fallback(edge.outcome.clone())
+            .select(ui, &mut edge.outcome, &opts);
     }
-    kit::field_label(ui, "Label").on_hover_text("The artifact it carries");
-    ui.add(egui::TextEdit::singleline(&mut edge.label).desired_width(f32::INFINITY));
-    ui.checkbox(
-        &mut edge.is_loop,
-        icons::label(icons::ARROWS_CLOCKWISE, "Loop"),
-    )
-    .on_hover_text("Send work back to a crew");
-    ui.add_space(6.0);
-    if kit::danger_button(ui, &icons::label(icons::TRASH, "Remove"))
-        .on_hover_text("Remove connection")
-        .clicked()
-    {
+    Field::new("Label")
+        .optional()
+        .help("What it carries to the next step.")
+        .text(ui, &mut edge.label);
+    Field::new("Loop")
+        .help("Sends work back to an earlier agent step.")
+        .switch(ui, &mut edge.is_loop);
+    if kit::danger_button(ui, &icons::label(icons::TRASH, "Remove connection")).clicked() {
         ed.graph.edges.remove(i);
         ed.sel = Sel::None;
     }
 }
 
-fn node_ui(ui: &mut egui::Ui, ed: &mut Editor, id: &str) {
-    let Some(idx) = ed.graph.nodes.iter().position(|n| n.id == id) else {
-        ed.sel = Sel::None;
+const LISTS: Opts<'static> = &[
+    ("triage", "Triage"),
+    ("backlog", "Backlog"),
+    ("todo", "To do"),
+    ("doing", "Doing"),
+    ("review", "Review"),
+    ("done", "Done"),
+];
+
+/// Factory events a person is likely to start on (any event kind works).
+const EVENTS: [&str; 6] = [
+    "session.ended",
+    "session.finished",
+    "run.finished",
+    "run.*",
+    "card.moved",
+    "card.created",
+];
+const GITHUB_EVENTS: [&str; 9] = [
+    "pull_request.opened",
+    "pull_request.ready_for_review",
+    "pull_request_review.submitted",
+    "issues.opened",
+    "issue_comment.created",
+    "push",
+    "check_suite.completed",
+    "workflow_run.completed",
+    "release.published",
+];
+
+fn any_list() -> Vec<(&'static str, &'static str)> {
+    std::iter::once(("", "Any list"))
+        .chain(LISTS.iter().copied())
+        .collect()
+}
+
+/// When a cron schedule fires: in words, then the next three times.
+fn cron_preview(ui: &mut egui::Ui, cron: &str, tz: &str) {
+    if cron.trim().is_empty() || kls_engine::cron::parse(cron).is_err() {
         return;
-    };
-    let mut remove = false;
-    let json_buf = &mut ed.json_buf;
-    let node = &mut ed.graph.nodes[idx];
-    inspector_head(
-        ui,
-        type_label(&node.kind),
-        &icons::label(type_icon(&node.kind), &node.title),
-    );
-    ui.label(
-        RichText::new(&node.id)
-            .monospace()
-            .size(11.0)
-            .color(palette(ui.ctx()).muted),
-    );
-    kit::field_label(ui, "Title");
-    ui.add(egui::TextEdit::singleline(&mut node.title).desired_width(f32::INFINITY));
-    ui.add_space(4.0);
-    let salt = node.id.clone();
-    let cfg = &mut node.config;
-    match node.kind.as_str() {
-        "trigger" => {
-            combo(ui, cfg, "kind", "Starts on", &g::TRIGGER_KINDS, &salt);
-            match cfg.get("kind").and_then(Value::as_str).unwrap_or("manual") {
-                "cron" => {
-                    text(ui, cfg, "cron", "Cron (m h dom mon dow)");
-                    text(ui, cfg, "tz", "Time zone (IANA)");
-                    let c = cfg
-                        .get("cron")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let tz = cfg
-                        .get("tz")
-                        .and_then(Value::as_str)
-                        .unwrap_or("UTC")
-                        .to_string();
-                    ui.weak(kls_engine::cron::describe(&c, &tz));
-                    for t in kls_engine::cron::upcoming(&c, &tz, now_ms(), 3) {
-                        ui.weak(icons::label(icons::CLOCK, &fmt::when(t)));
-                    }
-                    combo(
-                        ui,
-                        cfg,
-                        "overlap",
-                        "If a run is still going",
-                        &g::OVERLAP,
-                        &salt,
-                    );
-                    combo(
-                        ui,
-                        cfg,
-                        "catchUp",
-                        "Missed while closed",
-                        &g::CATCH_UP,
-                        &salt,
-                    );
-                }
-                "kanban" => {
-                    combo(
-                        ui,
-                        cfg,
-                        "fromList",
-                        "From list (empty: any)",
-                        &g::CARD_STATUSES,
-                        &salt,
-                    );
-                    combo(
-                        ui,
-                        cfg,
-                        "toList",
-                        "To list (empty: any)",
-                        &g::CARD_STATUSES,
-                        &salt,
-                    );
-                    combo(
-                        ui,
-                        cfg,
-                        "overlap",
-                        "If a run is still going",
-                        &g::OVERLAP,
-                        &salt,
-                    );
-                }
-                "event" => {
-                    text(ui, cfg, "event", "Event (session.ended, run.*)");
-                    combo(
-                        ui,
-                        cfg,
-                        "overlap",
-                        "If a run is still going",
-                        &g::OVERLAP,
-                        &salt,
-                    );
-                    safeguards_ui(ui, cfg);
-                }
-                "webhook" => {
-                    text(ui, cfg, "event", "GitHub event");
-                    conditions_ui(ui, cfg, &salt);
-                    flag(
-                        ui,
-                        cfg,
-                        "onFactoryBranches",
-                        "Comments on the factory's own pull requests start it too",
-                    );
-                    safeguards_ui(ui, cfg);
-                    needs_github(ui);
-                }
-                "label" => {
-                    text(ui, cfg, "label", "Label");
-                    conditions_ui(ui, cfg, &salt);
-                    safeguards_ui(ui, cfg);
-                    needs_github(ui);
-                }
-                _ => {
-                    ui.weak(icons::label(icons::HAND, "Manual"))
-                        .on_hover_text("Starts when you press Run");
-                }
-            }
-            also_ui(ui, cfg, &salt);
+    }
+    if !tz.trim().is_empty() && kls_engine::cron::zone(tz).is_none() {
+        return;
+    }
+    let zone = zone_of(tz);
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        note(ui, &kls_engine::cron::describe(cron, &zone));
+        for t in kls_engine::cron::upcoming(cron, &zone, now_ms(), 3) {
+            note(ui, &icons::label(icons::CLOCK, &fmt::when(t)));
         }
-        "read" => {
-            combo(ui, cfg, "source", "Reads from", &g::READ_SOURCES, &salt);
-            combo(ui, cfg, "what", "Reads", &g::READ_WHAT, &salt);
-            if cfg.get("source").and_then(Value::as_str) == Some("api") {
-                combo(
-                    ui,
-                    cfg,
-                    "onQuotaLow",
-                    "If the live read fails",
-                    &g::ON_QUOTA_LOW,
-                    &salt,
-                );
-                needs_github(ui);
-            }
-            text(ui, cfg, "number", "Pull request (empty: the run's)");
-            ui.weak(icons::label(icons::INFO, "Next steps read steps.<id>.data"))
-                .on_hover_text(
-                    "Mirror and webhook reads cost no GitHub call; a live read costs one.",
-                );
-        }
-        "crew" => {
-            combo(ui, cfg, "dispatch", "Start", &g::DISPATCH_KINDS, &salt);
-            match cfg
-                .get("dispatch")
-                .and_then(Value::as_str)
-                .unwrap_or("worker")
-            {
-                "crew" => {
-                    let defined = defined_crews();
-                    let opts = crew_options(&defined);
-                    suggest(ui, cfg, "crew", "Crew", &opts, &salt);
+    });
+}
+
+/// Why a schedule cannot be read ("" when it can, or is blank).
+fn cron_problem(cron: &str) -> String {
+    if cron.trim().is_empty() || kls_engine::cron::parse(cron).is_ok() {
+        return String::new();
+    }
+    let why = kls_engine::cron::describe(cron, "UTC");
+    format!("{}.", why.trim_end_matches('.'))
+}
+
+fn zone_problem(tz: &str) -> &'static str {
+    if tz.trim().is_empty() || kls_engine::cron::zone(tz).is_some() {
+        ""
+    } else {
+        "Use a time zone name, such as Australia/Melbourne."
+    }
+}
+
+/// The schedule and time zone boxes, and when they fire.
+fn cron_fields(ui: &mut egui::Ui, cron: &mut String, tz: &mut String) -> bool {
+    let zone = zone_of("");
+    let mut zones = vec![zone.as_str(), "UTC"];
+    zones.dedup();
+    let a = Field::new("Schedule")
+        .mono()
+        .icon(icons::CALENDAR)
+        .hint("0 9 * * 1-5")
+        .help("Minute, hour, day, month, weekday")
+        .error(cron_problem(cron))
+        .text(ui, cron)
+        .changed();
+    let b = Field::new("Time zone")
+        .mono()
+        .hint("Factory time zone")
+        .help(format!("Blank: the factory's, {zone}."))
+        .error(zone_problem(tz))
+        .suggest(ui, tz, &zones)
+        .changed();
+    cron_preview(ui, cron, tz);
+    a || b
+}
+
+fn overlap_ui(ui: &mut egui::Ui, cfg: &mut Cfg) {
+    let opts: Opts = &[
+        ("skip_if_running", "Skip this one"),
+        ("queue", "Queue"),
+        ("cancel_previous", "Cancel it"),
+    ];
+    let f = Field::new("If a run is still going");
+    pick_or(ui, cfg, "overlap", f, opts, "skip_if_running");
+}
+
+fn trigger_ui(ui: &mut egui::Ui, cfg: &mut Cfg, pk: &Pickers) {
+    let kinds: Opts = &[
+        ("manual", "Run button"),
+        ("cron", "Schedule"),
+        ("kanban", "Card moved"),
+        ("event", "Factory event"),
+        ("webhook", "GitHub event"),
+        ("label", "GitHub label"),
+    ];
+    choose_or(ui, cfg, "kind", Field::new("Starts on"), kinds, "manual");
+    match get(cfg, "kind").as_str() {
+        "cron" => {
+            let (mut cron, mut tz) = (get(cfg, "cron"), get(cfg, "tz"));
+            let was = (cron.clone(), tz.clone());
+            if cron_fields(ui, &mut cron, &mut tz) {
+                if cron != was.0 {
+                    put(cfg, "cron", cron);
                 }
-                "session" => {}
-                _ if cfg.get("adhoc").is_some_and(|a| !a.is_null()) => {
-                    ui.weak(icons::label(icons::SPARKLE, "One-off worker"))
-                        .on_hover_text("Set under Start options");
-                }
-                _ => suggest(ui, cfg, "agent", "Agent", &g::workers(), &salt),
-            }
-            combo(ui, cfg, "mode", "Mode", &g::MODES, &salt);
-            multiline(ui, cfg, "brief", "Brief", g::MAX_BRIEF);
-            let (models, nodes) = pickers();
-            let models: Vec<&str> = models.iter().map(String::as_str).collect();
-            suggest(ui, cfg, "model", "Model (empty: inherit)", &models, &salt);
-            combo(
-                ui,
-                cfg,
-                "tier",
-                "Model tier (models.yaml)",
-                &["", "smart", "fast", "decide"],
-                &salt,
-            );
-            if cfg.get("dispatch").and_then(Value::as_str) == Some("crew") {
-                member_models_ui(ui, cfg, &models, &salt);
-            }
-            let nodes: Vec<String> = nodes.iter().map(|n| format!("node:{n}")).collect();
-            let mut opts: Vec<&str> = vec!["auto"];
-            opts.extend(nodes.iter().map(String::as_str));
-            suggest(ui, cfg, "runOn", "Run on", &opts, &salt);
-            combo(
-                ui,
-                cfg,
-                "runOnFallback",
-                "If that node is offline",
-                &["wait", "any", "fail"],
-                &salt,
-            );
-            text(ui, cfg, "cwd", "Working directory");
-            combo(ui, cfg, "await", "Wait for", &g::AWAIT, &salt);
-            int(ui, cfg, "maxAttempts", "Attempts", 1, 10);
-            int(ui, cfg, "timeoutMinutes", "Time limit (min)", 1, 10_080);
-            text(
-                ui,
-                cfg,
-                "continue",
-                "Continue the work of follow-up step (id)",
-            );
-            flag(
-                ui,
-                cfg,
-                "ownCard",
-                "Own card and branch, even in a run tied to a card",
-            );
-            let kind = cfg
-                .get("dispatch")
-                .and_then(Value::as_str)
-                .unwrap_or("worker")
-                .to_string();
-            start_fields_ui(ui, cfg, &kind, &salt);
-        }
-        "job" => {
-            text(ui, cfg, "job", "Job kind");
-            text(ui, cfg, "runOn", "Run on (auto, node:<id>)");
-            let mut gh = cfg.get("needsGh").and_then(Value::as_bool).unwrap_or(false);
-            if ui.checkbox(&mut gh, "Needs gh signed in").changed() {
-                cfg.insert("needsGh".into(), json!(gh));
-            }
-            int(ui, cfg, "timeoutSeconds", "Time limit (s)", 1, 86_400);
-            int(ui, cfg, "maxAttempts", "Attempts", 1, 10);
-            kit::field_label(ui, "Payload (JSON)");
-            if json_buf.as_ref().is_none_or(|(n, _)| *n != salt) {
-                let cur = cfg.get("payload").cloned().unwrap_or_else(|| json!({}));
-                *json_buf = Some((
-                    salt.clone(),
-                    serde_json::to_string_pretty(&cur).unwrap_or_default(),
-                ));
-            }
-            if let Some((_, buf)) = json_buf.as_mut() {
-                let r = ui.add(egui::TextEdit::multiline(buf).code_editor().desired_rows(4));
-                match serde_json::from_str::<Value>(buf) {
-                    Ok(v) if v.is_object() => {
-                        if r.changed() {
-                            cfg.insert("payload".into(), v);
-                        }
-                    }
-                    _ => {
-                        ui.colored_label(
-                            ui.visuals().error_fg_color,
-                            icons::label(icons::X_CIRCLE, "Not a JSON object"),
-                        );
-                    }
+                if tz != was.1 {
+                    put(cfg, "tz", tz);
                 }
             }
+            let missed: Opts = &[
+                ("", "Default"),
+                ("skip", "Skip"),
+                ("once", "Run once"),
+                ("all", "Run all"),
+            ];
+            let unset = match pk.missed.as_str() {
+                "skip" => "skip",
+                "run_all" => "run all",
+                _ => "run once",
+            };
+            let f = Field::new("Missed while closed")
+                .help(format!("Default follows Settings: {unset}."));
+            pick(ui, cfg, "catchUp", f, missed);
+            overlap_ui(ui, cfg);
         }
-        "condition" => condition_ui(ui, cfg, &salt),
-        "decision" => decision_ui(ui, cfg, &salt),
-        "provision" => {
-            text(ui, cfg, "planId", "Host plan id");
-            let (_, nodes) = pickers();
-            let opts: Vec<&str> = nodes.iter().map(String::as_str).collect();
-            suggest(ui, cfg, "node", "Node", &opts, &salt);
-            text(ui, cfg, "confirmName", "Type the host name to confirm");
-            ui.weak(icons::label(
-                icons::SHIELD_CHECK,
-                "Previewed, then run; held by the kill switch",
-            ));
+        "kanban" => {
+            row(ui, 180.0, 2, |ui, i| {
+                let (key, label) = [("fromList", "From list"), ("toList", "To list")][i];
+                choose(ui, cfg, key, Field::new(label), &any_list());
+            });
+            overlap_ui(ui, cfg);
         }
-        "human" => {
-            let mut s = cfg
-                .get("approvers")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
-                .unwrap_or_default();
-            kit::field_label(ui, "Approvers").on_hover_text("Comma-separated; owner is you");
-            if ui
-                .add(egui::TextEdit::singleline(&mut s).hint_text("owner, …"))
-                .changed()
-            {
-                let v: Vec<Value> = s
-                    .split(',')
-                    .map(|x| x.trim())
-                    .filter(|x| !x.is_empty())
-                    .map(|x| json!(x))
-                    .collect();
-                cfg.insert("approvers".into(), Value::Array(v));
-            }
-            text(ui, cfg, "message", "Message");
-            int(ui, cfg, "slaHours", "Answer within (hours)", 1, 720);
-            combo(
-                ui,
-                cfg,
-                "onTimeout",
-                "If nobody answers",
-                &g::ON_TIMEOUT,
-                &salt,
-            );
+        "event" => {
+            let f = Field::new("Event").mono().hint("session.ended");
+            suggest(ui, cfg, "event", f, &EVENTS);
+            overlap_ui(ui, cfg);
+            safeguards_ui(ui, cfg);
         }
-        "gate" => {
-            combo(ui, cfg, "check", "Checked by", &g::GATE_CHECKS, &salt);
-            combo(ui, cfg, "onFail", "On fail", &g::GATE_ON_FAIL, &salt);
-            ui.weak(icons::label(icons::INFO, "Manual gates wait in Checkpoints"))
-                .on_hover_text(
-                    "A manual gate waits in Checkpoints for you to pass or fail it. Connect its fail port back to a crew as a loop to retry the work.",
-                );
+        "webhook" => {
+            let f = Field::new("GitHub event")
+                .mono()
+                .hint("pull_request.opened");
+            suggest(ui, cfg, "event", f, &GITHUB_EVENTS);
+            conditions_ui(ui, cfg);
+            safeguards_ui(ui, cfg);
+            needs_github(ui);
         }
-        "wait" => {
-            int(ui, cfg, "minutes", "Wait (minutes)", 0, 10_080);
-            text(ui, cfg, "event", "Or until event");
-            int(ui, cfg, "timeoutMinutes", "Give up after (min)", 1, 10_080);
-        }
-        "card" => {
-            combo(ui, cfg, "action", "Action", &g::CARD_ACTIONS, &salt);
-            match cfg.get("action").and_then(Value::as_str).unwrap_or("move") {
-                "label" | "unlabel" => text(ui, cfg, "label", "Label"),
-                "assign" => text(ui, cfg, "assignee", "Assignee"),
-                "ensure" => text(ui, cfg, "ref", "Card ref"),
-                _ => combo(ui, cfg, "status", "To list", &g::CARD_STATUSES, &salt),
-            }
-            if cfg.get("action").and_then(Value::as_str) != Some("ensure") {
-                text(ui, cfg, "card", "Card (empty: the run's card)");
-            }
-        }
-        "notify" => {
-            multiline(ui, cfg, "message", "Message", g::MAX_MESSAGE);
-            ui.weak(icons::label(icons::INFO, "Placeholders"))
-                .on_hover_text("{workflow}, {run}, {repo}, {node} and {status} are filled in.");
-            combo(ui, cfg, "severity", "Severity", &g::SEVERITIES, &salt);
-        }
-        "github" => {
-            combo(
-                ui,
-                cfg,
-                "action",
-                "GitHub action",
-                &g::GITHUB_ACTIONS,
-                &salt,
-            );
-            match cfg.get("action").and_then(Value::as_str).unwrap_or("") {
-                "draft_pr" => {
-                    combo(ui, cfg, "prState", "Opens as", &["draft", "ready"], &salt);
-                    text(ui, cfg, "reviewers", "Reviewers (codeowners, logins)");
-                    combo(ui, cfg, "base", "Base", &["default", "pr_head"], &salt);
-                    combo(
-                        ui,
-                        cfg,
-                        "ifNoBranch",
-                        "If the crew pushed no branch",
-                        &["skip", "fail"],
-                        &salt,
-                    );
-                    text(ui, cfg, "from", "Branch from crew step (id)");
-                    text(ui, cfg, "refs", "Refers to the issue of step (id)");
-                    text(ui, cfg, "strategy", "Strategy (candidate pull requests)");
-                }
-                "file_issues" => {
-                    text(ui, cfg, "label", "Label");
-                    text(ui, cfg, "title", "Title");
-                    combo(
-                        ui,
-                        cfg,
-                        "minSeverity",
-                        "Min severity",
-                        &["low", "medium", "high", "critical"],
-                        &salt,
-                    );
-                    combo(
-                        ui,
-                        cfg,
-                        "group",
-                        "One issue per",
-                        &["run", "finding"],
-                        &salt,
-                    );
-                    int(ui, cfg, "maxIssues", "Max issues", 1, 100);
-                }
-                "create_issue" => {
-                    text(ui, cfg, "title", "Title (default: from the findings)");
-                    multiline(ui, cfg, "body", "Body", g::MAX_MESSAGE);
-                    text(ui, cfg, "label", "Labels (comma separated)");
-                    let mut new = cfg.get("adopt").and_then(Value::as_bool) == Some(false);
-                    if ui
-                        .checkbox(
-                            &mut new,
-                            "Open a new issue even when an issue started the run",
-                        )
-                        .changed()
-                    {
-                        if new {
-                            cfg.insert("adopt".into(), json!(false));
-                        } else {
-                            cfg.remove("adopt");
-                        }
-                    }
-                }
-                "issue_candidates" => {
-                    text(ui, cfg, "issue", "Issue step (id)");
-                }
-                "check_run" => {
-                    text(ui, cfg, "name", "Check name");
-                    combo(ui, cfg, "when", "When", &["always", "on_findings"], &salt);
-                }
-                _ => text(ui, cfg, "message", "Text (comments)"),
-            }
-            ui.weak(icons::label(
-                icons::SHIELD_CHECK,
-                "Needs the repo's autonomy",
-            ));
+        "label" => {
+            text(ui, cfg, "label", Field::new("Label").hint("factory"));
+            conditions_ui(ui, cfg);
+            safeguards_ui(ui, cfg);
             needs_github(ui);
         }
         _ => {}
     }
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        let mut set = node.budget.is_some();
-        if ui
-            .checkbox(&mut set, icons::label(icons::COINS, "Token budget"))
-            .changed()
-        {
-            node.budget = set.then_some(g::Budget { tokens: 100_000 });
-        }
-        if let Some(b) = node.budget.as_mut() {
-            ui.add(egui::DragValue::new(&mut b.tokens).range(0..=100_000_000));
-        }
-    });
-    ui.collapsing(icons::label(icons::CODE, "JSON"), |ui| {
-        let mut s = serde_json::to_string_pretty(&node.config).unwrap_or_default();
-        ui.add(
-            egui::TextEdit::multiline(&mut s)
-                .code_editor()
-                .interactive(false),
-        );
-    });
-    ui.add_space(6.0);
-    let mut add_approval = false;
-    ui.horizontal(|ui| {
-        if ed.graph.node(id).is_some_and(|n| n.kind != "human")
-            && kit::ghost_button(ui, &icons::label(icons::HAND_PALM, "Approval after"))
-                .on_hover_text("Insert an approval between this step and the next")
-                .clicked()
-        {
-            add_approval = true;
-        }
-        if kit::danger_button(ui, &icons::label(icons::TRASH, "Remove"))
-            .on_hover_text("Remove step")
-            .clicked()
-        {
-            remove = true;
-        }
-    });
-    if add_approval {
-        insert_approval_after(&mut ed.graph, id);
+}
+
+fn trigger_more_ui(ui: &mut egui::Ui, cfg: &mut Cfg) {
+    let kind = get(cfg, "kind");
+    if matches!(kind.as_str(), "event" | "webhook" | "label") {
+        let f = Field::new("Priority").help("1 goes first. Blank: 3.");
+        int(ui, cfg, "priority", f, Num::whole(1, 5));
     }
-    if remove {
-        ed.graph.remove_node(id);
-        ed.sel = Sel::None;
+    if kind == "webhook" {
+        let f = Field::new("Comments on the factory's own pull requests start it too");
+        flag(ui, cfg, "onFactoryBranches", f);
+    }
+    also_ui(ui, cfg);
+}
+
+/// Changes what an agent step starts. A step may name an agent or a crew,
+/// not both, so the one that is no longer shown goes.
+fn set_dispatch(cfg: &mut Cfg, kind: &str) {
+    cfg.insert("dispatch".into(), json!(kind));
+    if kind != "worker" {
+        cfg.remove("agent");
+    }
+    if kind != "crew" {
+        cfg.remove("crew");
     }
 }
 
-fn condition_ui(ui: &mut egui::Ui, cfg: &mut Map<String, Value>, salt: &str) {
-    let mut outcomes: Vec<g::Outcome> = cfg
-        .get("outcomes")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or_default();
-    let mut rules: Vec<g::Rule> = cfg
-        .get("rules")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or_default();
-    let mut changed = false;
-    kit::field_label(ui, "Outcomes");
-    let mut drop = None;
-    for (i, o) in outcomes.iter_mut().enumerate() {
-        ui.horizontal(|ui| {
-            changed |= ui
-                .add(egui::TextEdit::singleline(&mut o.value).desired_width(120.0))
-                .changed();
-            changed |= ui
-                .checkbox(&mut o.end, icons::label(icons::FLAG, "End"))
-                .on_hover_text("Ends the run")
-                .changed();
-            if ui
-                .small_button(icons::X)
-                .on_hover_text("Remove outcome")
-                .clicked()
-            {
-                drop = Some(i);
-            }
-        });
-    }
-    if let Some(i) = drop {
-        outcomes.remove(i);
-        changed = true;
-    }
-    if ui
-        .small_button(icons::label(icons::PLUS, "Outcome"))
-        .clicked()
+fn agent_ui(ui: &mut egui::Ui, cfg: &mut Cfg, pk: &Pickers) {
+    let mut kind = agent_kind(cfg);
+    let opts = [
+        ("session", "Session"),
+        ("worker", "Worker"),
+        ("crew", "Crew"),
+    ];
+    if Field::new("Start")
+        .fallback(kind.clone())
+        .segments(ui, &mut kind, &opts)
+        .changed()
     {
-        outcomes.push(g::Outcome {
-            value: format!("outcome_{}", outcomes.len() + 1),
-            end: false,
-        });
-        changed = true;
+        set_dispatch(cfg, &kind);
     }
-    let names: Vec<String> = outcomes.iter().map(|o| o.value.clone()).collect();
-    kit::field_label(ui, "Rules").on_hover_text(
-        "First match wins. Paths read run.*, event.*, inputs.* and steps.<step id>.* (status, route, output...).",
+    match kind.as_str() {
+        "crew" => {
+            let defined = defined_crews();
+            suggest(ui, cfg, "crew", Field::new("Crew"), &crew_options(&defined));
+        }
+        "session" => {}
+        _ if cfg.get("adhoc").is_some_and(|a| !a.is_null()) => {
+            note(
+                ui,
+                "Starts a one-off worker. Its prompt is under More options.",
+            );
+        }
+        _ => suggest(ui, cfg, "agent", Field::new("Agent"), &g::workers()),
+    }
+    let f = Field::new("Brief")
+        .hint("What should this step do?")
+        .limit(Limit::Chars(g::MAX_BRIEF));
+    area(ui, cfg, "brief", f, 5);
+    let modes: Opts = &[
+        ("agent", "Agent"),
+        ("plan", "Plan"),
+        ("goal", "Goal"),
+        ("auto", "Auto"),
+    ];
+    pick_or(ui, cfg, "mode", Field::new("Mode"), modes, "agent");
+    row(ui, 180.0, 2, |ui, i| {
+        if i == 0 {
+            let f = Field::new("Model").mono().hint("Inherit");
+            suggest(ui, cfg, "model", f, &pk.models);
+        } else {
+            // Unset follows Settings; `auto` does not.
+            let nodes = pk.run_on_nodes();
+            let unset = format!("Default ({})", pk.run_on_word());
+            let mut opts = vec![("", unset.as_str()), ("auto", "Any suitable node")];
+            opts.extend(nodes.iter().map(|(v, l)| (v.as_str(), l.as_str())));
+            choose(ui, cfg, "runOn", Field::new("Run on"), &opts);
+        }
+    });
+    let f = Field::new("Working directory")
+        .optional()
+        .mono()
+        .icon(icons::FOLDER);
+    text(ui, cfg, "cwd", f);
+    let mut wait = get(cfg, "await") != "none";
+    if Field::new("Wait for it to finish")
+        .help("Off: the next step starts at once.")
+        .switch(ui, &mut wait)
+        .changed()
+    {
+        let v = if wait { "session" } else { "none" };
+        cfg.insert("await".into(), json!(v));
+    }
+    row(ui, 180.0, 2, |ui, i| {
+        if i == 0 {
+            let f = Field::new("Attempts").help("Blank: 1.");
+            int(ui, cfg, "maxAttempts", f, Num::whole(1, 10));
+        } else {
+            let f = Field::new("Time limit").help("Blank: 240 minutes.");
+            let num = Num::whole(1, 10_080).step(10.0).unit("minutes");
+            int(ui, cfg, "timeoutMinutes", f, num);
+        }
+    });
+}
+
+/// What an agent step starts (`worker` when unset).
+fn agent_kind(cfg: &Cfg) -> String {
+    match get(cfg, "dispatch") {
+        k if k.is_empty() => "worker".into(),
+        k => k,
+    }
+}
+
+fn agent_more_ui(ui: &mut egui::Ui, cfg: &mut Cfg, pk: &Pickers) {
+    let kind = agent_kind(cfg);
+    let tiers: Opts = &[
+        ("", "Default"),
+        ("smart", "Smart"),
+        ("fast", "Fast"),
+        ("decide", "Decide"),
+    ];
+    let f = Field::new("Model tier").help("From models.yaml, when no model is set.");
+    pick(ui, cfg, "tier", f, tiers);
+    pick(
+        ui,
+        cfg,
+        "runOnFallback",
+        Field::new("If that node is offline").help("Default follows Settings."),
+        ON_HOST,
     );
-    let mut drop = None;
-    for (i, r) in rules.iter_mut().enumerate() {
-        ui.horizontal_wrapped(|ui| {
-            changed |= ui
-                .add(
-                    egui::TextEdit::singleline(&mut r.path)
-                        .hint_text("steps.n2.output.x")
-                        .desired_width(120.0),
-                )
-                .changed();
-            egui::ComboBox::from_id_salt((salt, "op", i))
-                .selected_text(&r.op)
-                .width(60.0)
-                .show_ui(ui, |ui| {
-                    for op in g::RULE_OPS {
-                        changed |= ui.selectable_value(&mut r.op, op.to_string(), op).changed();
-                    }
-                });
-            let mut v = value_text(&r.value);
-            if ui
-                .add(egui::TextEdit::singleline(&mut v).desired_width(70.0))
+    let f = Field::new("Continue follow-up step")
+        .optional()
+        .mono()
+        .help("The id of the step whose work this one continues.");
+    text(ui, cfg, "continue", f);
+    let f = Field::new("Own card and branch").help("Even in a run that is tied to a card.");
+    flag(ui, cfg, "ownCard", f);
+    if kind == "crew" {
+        member_models_ui(ui, cfg, &pk.models);
+    }
+    start_fields_ui(ui, cfg, &kind);
+}
+
+fn job_ui(
+    ui: &mut egui::Ui,
+    cfg: &mut Cfg,
+    pk: &Pickers,
+    id: &str,
+    json_buf: &mut Option<(String, String)>,
+) {
+    text(ui, cfg, "job", Field::new("Job kind").mono());
+    run_on_ui(ui, cfg, pk);
+    flag(ui, cfg, "needsGh", Field::new("Needs gh signed in"));
+    row(ui, 180.0, 2, |ui, i| {
+        if i == 0 {
+            let f = Field::new("Attempts").help("Blank: 1.");
+            int(ui, cfg, "maxAttempts", f, Num::whole(1, 10));
+        } else {
+            let f = Field::new("Time limit").help("Blank: 600 seconds.");
+            let num = Num::whole(1, 86_400).step(60.0).unit("seconds");
+            int(ui, cfg, "timeoutSeconds", f, num);
+        }
+    });
+    if json_buf.as_ref().is_none_or(|(n, _)| n != id) {
+        let cur = cfg.get("payload").cloned().unwrap_or_else(|| json!({}));
+        let text = serde_json::to_string_pretty(&cur).unwrap_or_default();
+        *json_buf = Some((id.to_string(), text));
+    }
+    let Some((_, buf)) = json_buf.as_mut() else {
+        return;
+    };
+    let read = |s: &str| {
+        serde_json::from_str::<Value>(s)
+            .ok()
+            .filter(Value::is_object)
+    };
+    let bad = if read(buf).is_some() {
+        ""
+    } else {
+        "Not a JSON object. The last good one is kept."
+    };
+    if Field::new("Payload")
+        .mono()
+        .help("A JSON object.")
+        .error(bad)
+        .area(ui, buf, 4)
+        .changed()
+        && let Some(v) = read(buf)
+    {
+        cfg.insert("payload".into(), v);
+    }
+}
+
+fn github_action(a: &str) -> &str {
+    match a {
+        "draft_pr" => "Open a pull request",
+        "issue_comment" => "Comment",
+        "pr_review" => "Review a pull request",
+        "approve_ready" => "Approve and mark ready",
+        "check_run" => "Report a check",
+        "file_issues" => "File issues from findings",
+        "add_label" => "Add a label",
+        "conflict_cards" => "Make cards for conflicts",
+        "vex" => "Write the OpenVEX document",
+        "create_issue" => "Open an issue",
+        "issue_candidates" => "List candidates on the issue",
+        "follow_up" => "Follow up",
+        a => a,
+    }
+}
+
+fn github_ui(ui: &mut egui::Ui, cfg: &mut Cfg) {
+    let actions: Vec<(&str, &str)> = g::GITHUB_ACTIONS
+        .iter()
+        .map(|a| (*a, github_action(a)))
+        .collect();
+    let f = Field::new("GitHub action").hint("Choose an action");
+    choose(ui, cfg, "action", f, &actions);
+    match get(cfg, "action").as_str() {
+        "draft_pr" => {
+            let state: Opts = &[("", "Default"), ("draft", "Draft"), ("ready", "Ready")];
+            let f = Field::new("Opens as").help("Default follows Settings.");
+            pick(ui, cfg, "prState", f, state);
+            let f = Field::new("Reviewers")
+                .hint("codeowners")
+                .help("Logins, or codeowners.");
+            list_text_field(ui, cfg, "reviewers", f);
+            let base: Opts = &[
+                ("default", "Default branch"),
+                ("pr_head", "The pull request's branch"),
+            ];
+            pick_or(ui, cfg, "base", Field::new("Base"), base, "default");
+            let none: Opts = &[("fail", "Fail"), ("skip", "Skip")];
+            let f = Field::new("If no branch was pushed");
+            pick_or(ui, cfg, "ifNoBranch", f, none, "fail");
+            let f = Field::new("Branch from step").optional().mono();
+            text(ui, cfg, "from", f.help("The id of an agent step."));
+            let f = Field::new("Refers to the issue of step").optional().mono();
+            text(
+                ui,
+                cfg,
+                "refs",
+                f.help("The id of the step that opened it."),
+            );
+            let f = Field::new("Strategy").optional();
+            text(ui, cfg, "strategy", f.help("For candidate pull requests."));
+        }
+        "file_issues" => {
+            text(ui, cfg, "label", Field::new("Label").hint("sf:profile"));
+            let f = Field::new("Title").hint("From the scan");
+            text(ui, cfg, "title", f);
+            let sev: Opts = &[
+                ("any", "Any"),
+                ("low", "Low"),
+                ("medium", "Medium"),
+                ("high", "High"),
+                ("critical", "Critical"),
+            ];
+            let f = Field::new("Least severity");
+            choose_or(ui, cfg, "minSeverity", f, sev, "high");
+            let group: Opts = &[("run", "Run"), ("id", "Finding")];
+            pick_or(ui, cfg, "group", Field::new("One issue per"), group, "run");
+            let unset = if get(cfg, "group") == "id" { 5 } else { 1 };
+            let f = Field::new("Most issues").help(format!("Blank: {unset}."));
+            int(ui, cfg, "maxIssues", f, Num::whole(1, 10));
+        }
+        "create_issue" => {
+            let f = Field::new("Title").hint("From the findings");
+            text(ui, cfg, "title", f);
+            let f = Field::new("Body").limit(Limit::Chars(g::MAX_MESSAGE));
+            area(ui, cfg, "body", f, 4);
+            list_text_field(ui, cfg, "label", Field::new("Labels"));
+            let mut new = cfg.get("adopt").and_then(Value::as_bool) == Some(false);
+            if Field::new("Always open a new issue")
+                .help("Even when an issue started the run.")
+                .switch(ui, &mut new)
                 .changed()
             {
-                r.value = text_value(&v);
-                changed = true;
+                if new {
+                    cfg.insert("adopt".into(), json!(false));
+                } else {
+                    cfg.remove("adopt");
+                }
             }
-            ui.label("→");
-            egui::ComboBox::from_id_salt((salt, "out", i))
-                .selected_text(&r.outcome)
-                .width(80.0)
-                .show_ui(ui, |ui| {
-                    for n in &names {
-                        changed |= ui.selectable_value(&mut r.outcome, n.clone(), n).changed();
-                    }
-                });
-            if ui
-                .small_button(icons::X)
-                .on_hover_text("Remove rule")
+        }
+        "issue_candidates" => {
+            let f = Field::new("Issue step").mono();
+            text(
+                ui,
+                cfg,
+                "issue",
+                f.help("The id of the step that opened it."),
+            );
+        }
+        "check_run" => {
+            text(ui, cfg, "name", Field::new("Check name"));
+            let when: Opts = &[("always", "Always"), ("on_findings", "Only on findings")];
+            pick_or(ui, cfg, "when", Field::new("Report"), when, "always");
+        }
+        _ => {
+            let comment = cfg["action"] == "comment";
+            let f = Field::new("Text");
+            let f = if comment {
+                f
+            } else {
+                f.help("Only a comment uses it.")
+            };
+            area(ui, cfg, "message", f, 3);
+        }
+    }
+    note(
+        ui,
+        "It acts only as far as the repository's autonomy allows.",
+    );
+    needs_github(ui);
+}
+
+fn card_ui(ui: &mut egui::Ui, cfg: &mut Cfg) {
+    let actions: Opts = &[
+        ("move", "Move"),
+        ("label", "Add a label"),
+        ("unlabel", "Remove a label"),
+        ("assign", "Assign"),
+        ("ensure", "Make sure it exists"),
+    ];
+    choose_or(ui, cfg, "action", Field::new("Action"), actions, "move");
+    let action = get(cfg, "action");
+    match action.as_str() {
+        "label" | "unlabel" => text(ui, cfg, "label", Field::new("Label")),
+        "assign" => text(ui, cfg, "assignee", Field::new("Assignee")),
+        "ensure" => text(ui, cfg, "ref", Field::new("Card reference").mono()),
+        _ => choose(
+            ui,
+            cfg,
+            "status",
+            Field::new("To list").hint("Choose a list"),
+            LISTS,
+        ),
+    }
+    if action != "ensure" {
+        text(
+            ui,
+            cfg,
+            "card",
+            Field::new("Card").mono().hint("The run's card"),
+        );
+    }
+}
+
+/// The fields of a step, by type.
+fn step_ui(
+    ui: &mut egui::Ui,
+    node: &mut Node,
+    pk: &Pickers,
+    json_buf: &mut Option<(String, String)>,
+) {
+    let id = node.id.clone();
+    let cfg = &mut node.config;
+    match node.kind.as_str() {
+        "trigger" => trigger_ui(ui, cfg, pk),
+        "crew" => agent_ui(ui, cfg, pk),
+        "job" => job_ui(ui, cfg, pk, &id, json_buf),
+        "condition" => condition_ui(ui, cfg),
+        "decision" => decision_ui(ui, cfg, pk),
+        "github" => github_ui(ui, cfg),
+        "card" => card_ui(ui, cfg),
+        "read" => {
+            let source: Opts = &[
+                ("mirror", "Local mirror"),
+                ("webhook", "The event"),
+                ("api", "GitHub, live"),
+            ];
+            let f = Field::new("Reads from").help("Only a live read costs a GitHub call.");
+            pick_or(ui, cfg, "source", f, source, "mirror");
+            let what: Opts = &[
+                ("pull", "Pull request"),
+                ("repo", "Repository"),
+                ("issues", "Open issues"),
+            ];
+            pick_or(ui, cfg, "what", Field::new("Reads"), what, "pull");
+            if get(cfg, "source") == "api" {
+                let low: Opts = &[("use_cached", "Use the mirror"), ("fail", "Fail")];
+                let f = Field::new("If the live read fails");
+                pick_or(ui, cfg, "onQuotaLow", f, low, "use_cached");
+                needs_github(ui);
+            }
+            let f = Field::new("Pull request").hint("The run's pull request");
+            text(ui, cfg, "number", f);
+            note(ui, &format!("Later steps read it as steps.{id}.data."));
+        }
+        "provision" => {
+            text(ui, cfg, "planId", Field::new("Host plan id").mono());
+            let nodes: Vec<(&str, &str)> = pk
+                .nodes
+                .iter()
+                .map(|(id, name)| (id.as_str(), name.as_str()))
+                .collect();
+            if nodes.is_empty() {
+                text(ui, cfg, "node", Field::new("Node").mono());
+            } else {
+                choose(
+                    ui,
+                    cfg,
+                    "node",
+                    Field::new("Node").hint("Choose a node"),
+                    &nodes,
+                );
+            }
+            let f = Field::new("Host name").help("Type it to confirm.");
+            text(ui, cfg, "confirmName", f);
+            note(ui, "Previewed first, then run. The kill switch holds it.");
+        }
+        "human" => {
+            let f = Field::new("Approvers").help("owner is you.");
+            list_field(ui, cfg, "approvers", f);
+            area(ui, cfg, "message", Field::new("Message").optional(), 3);
+            let f = Field::new("Answer within").help("Blank: 24 hours.");
+            int(ui, cfg, "slaHours", f, Num::whole(1, 720).unit("hours"));
+            let late: Opts = &[
+                ("park_and_renotify", "Wait and ask again"),
+                ("end_run", "End the run"),
+            ];
+            let f = Field::new("If nobody answers");
+            pick_or(ui, cfg, "onTimeout", f, late, "park_and_renotify");
+        }
+        "gate" => {
+            let by: Opts = &[("manual", "A person"), ("forge", "GitHub checks")];
+            let f = Field::new("Checked by").help("A person passes or fails it in Checkpoints.");
+            pick_or(ui, cfg, "check", f, by, "manual");
+            let fail: Opts = &[
+                ("return_to_crew", "Send it back"),
+                ("end_run", "End the run"),
+                ("human_approval", "Ask a person"),
+            ];
+            let f = Field::new("If it fails")
+                .help("To send it back, connect the fail port to an agent step as a loop.");
+            pick_or(ui, cfg, "onFail", f, fail, "return_to_crew");
+        }
+        "wait" => {
+            let num = Num::whole(0, 10_080).unit("minutes");
+            int(ui, cfg, "minutes", Field::new("Wait"), num);
+            let f = Field::new("Or until this event").optional().mono();
+            suggest(ui, cfg, "event", f, &EVENTS);
+            let f = Field::new("Give up after").help("Blank: waits for the event with no limit.");
+            int(
+                ui,
+                cfg,
+                "timeoutMinutes",
+                f,
+                Num::whole(1, 10_080).unit("minutes"),
+            );
+        }
+        "notify" => {
+            let f = Field::new("Message")
+                .help("You can use {workflow}, {run}, {repo}, {node} and {status}.")
+                .limit(Limit::Chars(g::MAX_MESSAGE));
+            area(ui, cfg, "message", f, 4);
+            let sev: Opts = &[
+                ("info", "Info"),
+                ("notice", "Notice"),
+                ("warning", "Warning"),
+                ("critical", "Critical"),
+            ];
+            pick_or(ui, cfg, "severity", Field::new("Severity"), sev, "info");
+        }
+        _ => {}
+    }
+}
+
+/// What few people set: the type's own extras, the token budget and the
+/// step as it is stored.
+fn step_more_ui(ui: &mut egui::Ui, node: &mut Node, pk: &Pickers) {
+    let open = node.budget.is_some()
+        || match node.kind.as_str() {
+            "trigger" => is_set(&node.config, &["priority", "onFactoryBranches", "also"]),
+            "crew" => is_set(&node.config, &AGENT_MORE),
+            _ => false,
+        };
+    disclosure(ui, "more", ("More options", "Fewer options"), open, |ui| {
+        match node.kind.as_str() {
+            "trigger" => trigger_more_ui(ui, &mut node.config),
+            "crew" => agent_more_ui(ui, &mut node.config, pk),
+            _ => {}
+        }
+        let mut tokens = node.budget.as_ref().map(|b| b.tokens);
+        let num = Num::whole(0, i64::MAX)
+            .step(10_000.0)
+            .unit("tokens")
+            .blank();
+        if Field::new("Token budget")
+            .optional()
+            .opt_number(ui, &mut tokens, num)
+            .changed()
+        {
+            node.budget = tokens.map(|tokens| g::Budget { tokens });
+        }
+        let json = serde_json::to_string_pretty(&node.config).unwrap_or_default();
+        Field::new("Step as JSON").mono().read_only(ui, &json);
+    });
+}
+
+fn node_ui(ui: &mut egui::Ui, ed: &mut Editor, id: &str) {
+    let Some(node) = ed.graph.nodes.iter_mut().find(|n| n.id == id) else {
+        ed.sel = Sel::None;
+        return;
+    };
+    let pk = pickers();
+    inspector_head(
+        ui,
+        &match type_label(&node.kind) {
+            "Step" => "Step".to_string(),
+            t => format!("{t} step"),
+        },
+        &step_head(node),
+    );
+    Field::new("Title")
+        .help(format!("Other steps refer to it as {id}."))
+        .text(ui, &mut node.title);
+    step_ui(ui, node, &pk, &mut ed.json_buf);
+    step_more_ui(ui, node, &pk);
+    let human = node.kind == "human";
+    ui.horizontal_wrapped(|ui| {
+        if !human
+            && kit::ghost_button(ui, &icons::label(icons::HAND_PALM, "Add approval after"))
                 .clicked()
-            {
-                drop = Some(i);
+        {
+            insert_approval_after(&mut ed.graph, id);
+        }
+        if kit::danger_button(ui, &icons::label(icons::TRASH, "Remove step")).clicked() {
+            ed.graph.remove_node(id);
+            ed.sel = Sel::None;
+        }
+    });
+}
+
+fn op_word(op: &str) -> &str {
+    match op {
+        "eq" => "is",
+        "ne" => "is not",
+        "contains" => "contains",
+        "exists" => "is set",
+        "missing" => "is missing",
+        "gt" => "is more than",
+        "gte" => "is at least",
+        "lt" => "is less than",
+        "lte" => "is at most",
+        "in" => "is one of",
+        o => o,
+    }
+}
+
+fn outcome_ui(ui: &mut egui::Ui, o: &mut Cfg) -> bool {
+    let was = o.clone();
+    let mut s = get(o, "value");
+    if Field::new("Name").mono().text(ui, &mut s).changed() {
+        o.insert("value".into(), json!(s));
+    }
+    flag(ui, o, "end", Field::new("Ends the run"));
+    *o != was
+}
+
+fn rule_ui(ui: &mut egui::Ui, r: &mut Cfg, names: &[String]) -> bool {
+    let was = r.clone();
+    let mut s = get(r, "path");
+    if Field::new("If")
+        .mono()
+        .hint("steps.n2.output.x")
+        .text(ui, &mut s)
+        .changed()
+    {
+        r.insert("path".into(), json!(s));
+    }
+    let ops: Vec<(&str, &str)> = g::RULE_OPS.iter().map(|o| (*o, op_word(o))).collect();
+    let bare = matches!(get(r, "op").as_str(), "exists" | "missing");
+    row(ui, 120.0, if bare { 1 } else { 2 }, |ui, i| {
+        if i == 0 {
+            choose(ui, r, "op", Field::new("Test"), &ops);
+        } else {
+            let mut v = value_text(r.get("value").unwrap_or(&Value::Null));
+            if Field::new("Value").text(ui, &mut v).changed() {
+                r.insert("value".into(), text_value(&v));
             }
-        });
+        }
+    });
+    let outs: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), n.as_str())).collect();
+    let f = Field::new("Then take").hint("Choose an outcome");
+    choose(ui, r, "outcome", f, &outs);
+    *r != was
+}
+
+fn condition_ui(ui: &mut egui::Ui, cfg: &mut Cfg) {
+    let list = |cfg: &Cfg, key: &str| {
+        let l = cfg.get(key).and_then(Value::as_array).cloned();
+        l.unwrap_or_default()
+    };
+    sub(ui, "Outcomes");
+    let outs = list(cfg, "outcomes");
+    let new = json!({ "value": format!("outcome_{}", outs.len() + 1) });
+    if let Some(l) = rows_ui(ui, "outcomes", "Outcome", &outs, || new, outcome_ui) {
+        cfg.insert("outcomes".into(), Value::Array(l));
     }
-    if let Some(i) = drop {
-        rules.remove(i);
-        changed = true;
+    let names: Vec<String> = list(cfg, "outcomes")
+        .iter()
+        .filter_map(|o| o.get("value").and_then(Value::as_str))
+        .map(String::from)
+        .collect();
+    sub(ui, "Rules");
+    note(
+        ui,
+        "The first match wins. A rule reads run, event, inputs or steps.<id>, such as steps.n2.status.",
+    );
+    let first = names.first().cloned().unwrap_or_default();
+    let new = || json!({ "path": "event.data.", "op": "eq", "value": null, "outcome": first });
+    let rules = list(cfg, "rules");
+    if let Some(l) = rows_ui(ui, "rules", "Rule", &rules, new, |ui, r| {
+        rule_ui(ui, r, &names)
+    }) {
+        cfg.insert("rules".into(), Value::Array(l));
     }
-    if ui.small_button(icons::label(icons::PLUS, "Rule")).clicked() {
-        rules.push(g::Rule {
-            path: "event.data.".into(),
-            op: "eq".into(),
-            value: Value::Null,
-            outcome: names.first().cloned().unwrap_or_default(),
-        });
-        changed = true;
-    }
-    let names_ref: Vec<&str> = names.iter().map(String::as_str).collect();
-    combo(ui, cfg, "default", "Default outcome", &names_ref, salt);
-    if changed {
-        cfg.insert(
-            "outcomes".into(),
-            serde_json::to_value(&outcomes).unwrap_or_default(),
-        );
-        cfg.insert(
-            "rules".into(),
-            serde_json::to_value(&rules).unwrap_or_default(),
-        );
-    }
+    let mut outs = vec![("", "None")];
+    outs.extend(names.iter().map(|n| (n.as_str(), n.as_str())));
+    choose(ui, cfg, "default", Field::new("If no rule matches"), &outs);
 }
 
 /// Amber "Needs GitHub" chip for steps that do nothing until it is connected.
 fn needs_github(ui: &mut egui::Ui) {
     let p = palette(ui.ctx());
-    kit::chip(
-        ui,
-        &icons::label(icons::GITHUB_LOGO, "Needs GitHub"),
-        p.amber,
-    )
-    .on_hover_text("Does nothing until GitHub is connected");
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        let label = icons::label(icons::GITHUB_LOGO, "Needs GitHub");
+        kit::chip(ui, &label, p.amber);
+        note(ui, "It does nothing until GitHub is connected.");
+    });
 }
 
 fn type_icon(kind: &str) -> &'static str {
@@ -3745,7 +4005,7 @@ fn draw_node(
     );
     let (sub, sub_color) = match status {
         Some(s) => (s.replace('_', " "), status_color(ui, s)),
-        None => (n.summary(), p.muted),
+        None => (step_summary(n), p.muted),
     };
     text_fit(
         painter,
@@ -4112,18 +4372,90 @@ fn out_port_pos_scaled(r: Rect, n: &Node, outcome: &str, scale: f32) -> Pos2 {
     Pos2::new(r.right(), top + i * PORT_GAP * scale)
 }
 
-/// Models (`provider/model`) and node ids the crew inspector suggests,
-/// refreshed by the screen from the vault and the fleet.
-static PICKERS: std::sync::Mutex<(Vec<String>, Vec<String>)> =
-    std::sync::Mutex::new((Vec::new(), Vec::new()));
+/// What the inspector offers and the settings a blank field follows,
+/// refreshed by the screen.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Pickers {
+    /// `provider/model`.
+    models: Vec<String>,
+    /// (id, name).
+    nodes: Vec<(String, String)>,
+    /// `schedules.tz`, `schedules.missed`, `hosts.run_on`.
+    tz: String,
+    missed: String,
+    run_on: String,
+    /// `systemone.min_confidence`.
+    confidence: Option<f64>,
+}
 
-fn pickers() -> (Vec<String>, Vec<String>) {
+impl Pickers {
+    /// Nodes as `runOn` stores them.
+    fn run_on_nodes(&self) -> Vec<(String, String)> {
+        self.nodes
+            .iter()
+            .map(|(id, name)| (format!("node:{id}"), name.clone()))
+            .collect()
+    }
+
+    /// Where Settings sends a step that names no node.
+    fn run_on_word(&self) -> &str {
+        match self.run_on.strip_prefix("node:") {
+            Some(id) => self
+                .nodes
+                .iter()
+                .find(|(n, _)| n == id)
+                .map_or(id, |(_, name)| name),
+            None => "any node",
+        }
+    }
+}
+
+static PICKERS: std::sync::Mutex<Pickers> = std::sync::Mutex::new(Pickers {
+    models: Vec::new(),
+    nodes: Vec::new(),
+    tz: String::new(),
+    missed: String::new(),
+    run_on: String::new(),
+    confidence: None,
+});
+
+fn pickers() -> Pickers {
     PICKERS.lock().map(|p| p.clone()).unwrap_or_default()
 }
 
-fn set_pickers(models: Vec<String>, nodes: Vec<String>) {
+fn set_pickers(new: Pickers) {
     if let Ok(mut p) = PICKERS.lock() {
-        *p = (models, nodes);
+        *p = new;
+    }
+}
+
+/// The zone a schedule runs in: its own, else the factory's.
+fn zone_of(own: &str) -> String {
+    let set = PICKERS.lock().map(|p| p.tz.clone()).unwrap_or_default();
+    ops::schedule_zone(own, &set)
+}
+
+/// Whether a schedule can be sent.
+fn schedule_ok(cron: &str, tz: &str) -> bool {
+    !cron.trim().is_empty() && cron_problem(cron).is_empty() && zone_problem(tz).is_empty()
+}
+
+/// The zone to store for a schedule set on the Schedules tab, where the
+/// engine takes a blank for UTC. What was typed goes as it is.
+fn zone_to_store(typed: &str) -> String {
+    match typed.trim() {
+        "" => zone_of(""),
+        t => t.to_string(),
+    }
+}
+
+/// A step in a few words. A schedule with no zone of its own runs in the
+/// factory's, not in UTC.
+fn step_summary(n: &Node) -> String {
+    if n.kind == "trigger" && n.trigger_kind() == "cron" {
+        kls_engine::cron::describe(n.str("cron"), &zone_of(n.str("tz")))
+    } else {
+        n.summary()
     }
 }
 
@@ -4207,90 +4539,65 @@ fn insert_approval_after(g: &mut Graph, id: &str) {
 
 // ---- extra triggers, quick fixes, YAML ------------------------------------
 
-/// A trigger's extra triggers as (kind, detail) rows.
-fn also_rows(cfg: &Map<String, Value>) -> Vec<(String, String)> {
-    cfg.get("also")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .map(|v| {
-                    let kind = v
-                        .get("kind")
-                        .and_then(Value::as_str)
-                        .filter(|k| !k.is_empty())
-                        .unwrap_or("manual")
-                        .to_string();
-                    let key = g::also_detail_key(&kind);
-                    let detail = v.get(key).and_then(Value::as_str).unwrap_or("").to_string();
-                    (kind, detail)
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+/// The kind of an extra trigger (`manual` when unset).
+fn also_kind(o: &Cfg) -> String {
+    match get(o, "kind") {
+        k if k.is_empty() => "manual".into(),
+        k => k,
+    }
 }
 
-/// Writes the rows back as `also` (removed when there are none).
-fn set_also(cfg: &mut Map<String, Value>, rows: &[(String, String)]) {
-    if rows.is_empty() {
-        cfg.remove("also");
-        return;
+fn also_row_ui(ui: &mut egui::Ui, o: &mut Cfg) -> bool {
+    let was = o.clone();
+    let mut kind = also_kind(o);
+    let kinds = [
+        ("manual", "Run button"),
+        ("kanban", "Card moved"),
+        ("event", "Factory event"),
+        ("webhook", "GitHub event"),
+        ("label", "GitHub label"),
+    ];
+    if Field::new("Starts on")
+        .fallback(kind.clone())
+        .select(ui, &mut kind, &kinds)
+        .changed()
+    {
+        // What the old kind held means nothing to the new one.
+        o.clear();
+        o.insert("kind".into(), json!(kind));
     }
-    let list = rows
-        .iter()
-        .map(|(kind, detail)| {
-            let mut o = Map::new();
-            o.insert("kind".into(), json!(kind));
-            let key = g::also_detail_key(kind);
-            if !key.is_empty() {
-                o.insert(key.into(), json!(detail.trim()));
-            }
-            Value::Object(o)
-        })
-        .collect();
-    cfg.insert("also".into(), Value::Array(list));
+    let key = g::also_detail_key(&kind);
+    match kind.as_str() {
+        "event" => suggest(ui, o, key, Field::new("Event").mono(), &EVENTS),
+        "webhook" => {
+            let f = Field::new("GitHub event").mono();
+            suggest(ui, o, key, f, &GITHUB_EVENTS);
+        }
+        "kanban" => {
+            // Unlike the main trigger, an extra one must name its list.
+            let f = Field::new("To list").hint("Choose a list");
+            choose(ui, o, key, f, LISTS);
+        }
+        "label" => text(ui, o, key, Field::new("Label").hint("factory")),
+        _ => {}
+    }
+    *o != was
 }
 
 /// "Also start on": more triggers that start the same steps.
-fn also_ui(ui: &mut egui::Ui, cfg: &mut Map<String, Value>, salt: &str) {
-    let mut rows = also_rows(cfg);
-    let before = rows.clone();
-    let mut remove = None;
-    ui.add_space(4.0);
-    kit::field_label(ui, &icons::label(icons::PLUS_CIRCLE, "Also start on"));
-    for (i, (kind, detail)) in rows.iter_mut().enumerate() {
-        ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt((salt, "also", i))
-                .width(90.0)
-                .selected_text(kind.as_str())
-                .show_ui(ui, |ui| {
-                    for k in g::ALSO_KINDS {
-                        if ui.selectable_label(kind == k, k).clicked() && kind != k {
-                            *kind = k.to_string();
-                            detail.clear();
-                        }
-                    }
-                });
-            let key = g::also_detail_key(kind);
-            if !key.is_empty() {
-                ui.add(
-                    egui::TextEdit::singleline(detail)
-                        .desired_width(ui.available_width() - 30.0)
-                        .hint_text(key),
-                );
-            }
-            if ui.small_button(icons::X).on_hover_text("Remove").clicked() {
-                remove = Some(i);
-            }
-        });
-    }
-    if let Some(i) = remove {
-        rows.remove(i);
-    }
-    if kit::ghost_button(ui, &icons::label(icons::PLUS, "Trigger")).clicked() {
-        rows.push(("event".into(), String::new()));
-    }
-    if rows != before {
-        set_also(cfg, &rows);
+fn also_ui(ui: &mut egui::Ui, cfg: &mut Cfg) {
+    sub(ui, "Also start on");
+    let list = cfg.get("also").and_then(Value::as_array).cloned();
+    let new = || json!({ "kind": "event" });
+    if let Some(l) = rows_ui(
+        ui,
+        "also",
+        "Trigger",
+        &list.unwrap_or_default(),
+        new,
+        also_row_ui,
+    ) {
+        put_list(cfg, "also", l);
     }
 }
 
@@ -4435,73 +4742,323 @@ fn download_path(slug: &str, version: i64, ext: &str) -> std::path::PathBuf {
 mod parity_ui_tests {
     use super::*;
 
+    /// Two frames of the inspector, with nothing pressed.
+    fn show(mut add: impl FnMut(&mut egui::Ui)) {
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| add(ui));
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    /// Every field of a step, the ones under "More options" too.
+    fn show_step(n: &mut Node) {
+        let pk = Pickers {
+            models: vec!["a/b".into()],
+            nodes: vec![("n1".into(), "box".into())],
+            ..Default::default()
+        };
+        show(|ui| {
+            let mut buf = None;
+            step_ui(ui, n, &pk, &mut buf);
+            match n.kind.as_str() {
+                "trigger" => trigger_more_ui(ui, &mut n.config),
+                "crew" => agent_more_ui(ui, &mut n.config, &pk),
+                _ => {}
+            }
+            step_more_ui(ui, n, &pk);
+        });
+    }
+
+    fn cfg(v: Value) -> Cfg {
+        v.as_object().cloned().unwrap()
+    }
+
+    #[test]
+    fn opening_a_step_changes_nothing() {
+        let mut nodes: Vec<Node> = Vec::new();
+        for item in g::PALETTE {
+            nodes.push(g::node_from_palette(
+                &Graph::default(),
+                item,
+                Pos::default(),
+            ));
+        }
+        for t in kls_engine::templates::templates() {
+            nodes.extend(t.graph.nodes.clone());
+        }
+        for d in kls_engine::defaults::entries() {
+            let g = kls_engine::defaults::graph(d.key, "acme/api");
+            nodes.extend(g.into_iter().flat_map(|g| g.nodes));
+        }
+        assert!(nodes.len() > 50, "{}", nodes.len());
+        for n in nodes {
+            let mut shown = n.clone();
+            show_step(&mut shown);
+            assert_eq!(shown, n);
+        }
+    }
+
+    #[test]
+    fn opening_a_step_keeps_odd_values() {
+        // Empty values, values from a newer version, numbers out of range
+        // and keys the form does not show.
+        for (kind, c) in [
+            ("trigger", json!({})),
+            (
+                "trigger",
+                json!({"kind":"webhook","event":"x","conditions":{},"priority":9,"maxRunsPerHour":0}),
+            ),
+            (
+                "trigger",
+                json!({"kind":"label","label":" a ","conditions":{"profile":"p","drafts":"later","origin":"","paths":[]},"debounceSeconds":99999999}),
+            ),
+            (
+                "trigger",
+                json!({"kind":"cron","cron":"nope","tz":"Mars/Base","overlap":"later","catchUp":"","also":[
+                    {"kind":"webhook","event":"push","conditions":{"paths":["a"]},"overlap":"queue"},{"event":"x"},7]}),
+            ),
+            ("trigger", json!({"kind":"later","fromList":"blocked"})),
+            (
+                "crew",
+                json!({"dispatch":"later","mode":"x","runOn":"node:gone","await":"later","tier":"huge","memberModels":{},"stayIdleMaxS":5,"gates":{}}),
+            ),
+            (
+                "crew",
+                json!({"dispatch":"worker","crew":"belai:feature","stay":"on","stayIdleMaxS":600,"maxAttempts":99,"adhoc":{"prompt":"x","claim_lists":["a","b"],"publish":"","more":1}}),
+            ),
+            (
+                "crew",
+                json!({"dispatch":"session","dirs":"/a, /b","gitSync":"off","ask":"true","gates":{"lint_loop":true,"code_mode":"new"},
+                       "answers":"[{\"choose\":1}]","mcp":[{"server":" s ","key":"k","secret":"v","scope":"x"}]}),
+            ),
+            (
+                "crew",
+                json!({"dispatch":"session","answers":[{"match":"a","choose":0,"note":"b"},{"skip":true},{"choose":"x"}]}),
+            ),
+            (
+                "decision",
+                json!({"question":"","outcomes":[{"value":"a","end":true,"why":1}],"threshold":0.333,"belowThreshold":"later","safest":"gone"}),
+            ),
+            (
+                "condition",
+                json!({"outcomes":[{"value":"a","why":1}],"rules":[{"path":"p","op":"later","value":[1,2],"outcome":"gone"}],"default":"gone"}),
+            ),
+            ("job", json!({"runOn":"","needsGh":false,"payload":null})),
+            (
+                "github",
+                json!({"action":"file_issues","group":"finding","maxIssues":50,"minSeverity":"any"}),
+            ),
+            (
+                "github",
+                json!({"action":"draft_pr","reviewers":["@a"],"base":"later"}),
+            ),
+            (
+                "github",
+                json!({"action":"create_issue","label":"a ,b","adopt":true}),
+            ),
+            ("card", json!({"status":"blocked"})),
+            ("provision", json!({"node":"gone"})),
+            ("human", json!({"approvers":[]})),
+        ] {
+            let mut n = Node::new("n1", kind, "T");
+            n.config = cfg(c);
+            n.budget = Some(g::Budget { tokens: 0 });
+            let was = n.clone();
+            show_step(&mut n);
+            assert_eq!(n, was);
+        }
+    }
+
+    #[test]
+    fn opening_settings_changes_nothing() {
+        let mut l = kls_engine::graph::Limits {
+            max_passes: Some(99),
+            max_cost_usd_per_card: Some(2.5),
+            ..Default::default()
+        };
+        let before = l.clone();
+        let mut g = Graph::starter();
+        g.limits = l.clone();
+        let issues = validate::validate(&g, Mode::Publish);
+        assert!(limit_issue(&issues, "maxPasses").is_some());
+        show(|ui| {
+            limits_ui(ui, run_limit_rows(&mut l).into_iter(), &issues);
+            limits_ui(ui, limit_rows(&mut l).into_iter(), &issues);
+            let cost = &mut l.max_cost_usd_per_card;
+            let num = Num::decimal(0.0, 10_000.0);
+            limit_field(ui, cost, "c", Field::new("Cost"), num, &issues);
+        });
+        assert_eq!(l, before);
+    }
+
+    #[test]
+    fn a_blank_zone_is_the_factorys() {
+        // The only test that sets the pickers.
+        set_pickers(Pickers {
+            tz: "Australia/Melbourne".into(),
+            ..Default::default()
+        });
+        let mut n = Node::new("n1", "trigger", "T");
+        n.config = cfg(json!({"kind":"cron","cron":"0 9 * * *"}));
+        assert!(step_summary(&n).ends_with("(Australia/Melbourne)"));
+        // A schedule saved with the box blank keeps running in that zone.
+        assert_eq!(zone_to_store(" "), "Australia/Melbourne");
+        assert_eq!(zone_to_store(" UTC "), "UTC");
+        // A typing mistake is sent, so the engine can refuse it.
+        assert_eq!(zone_to_store("Mars/Base"), "Mars/Base");
+        n.config.insert("tz".into(), json!("UTC"));
+        assert!(step_summary(&n).ends_with("(UTC)"));
+        assert!(schedule_ok("0 9 * * *", "") && !schedule_ok("0 9", "UTC"));
+        assert!(!schedule_ok("", "") && !schedule_ok("0 9 * * *", "Mars/Base"));
+    }
+
+    #[test]
+    fn one_row_edited_leaves_the_others() {
+        use egui::{Event, Modifiers, PointerButton};
+        // Remove the first of two: the second keeps the keys no field shows.
+        let list = [
+            json!({"kind":"event","event":"a"}),
+            json!({"kind":"webhook","event":"push","conditions":{"paths":["src/**"]},"overlap":"queue"}),
+        ];
+        let ctx = egui::Context::default();
+        let frame = |events: Vec<Event>| {
+            let mut got = None;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 900.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let r = rows_ui(ui, "also", "Trigger", &list, || json!({}), also_row_ui);
+                got = got.take().or(r);
+            });
+            out.textures_delta.clear();
+            got
+        };
+        assert_eq!(frame(vec![]), None);
+        // Remove is at the right of the first row's head.
+        let pos = Pos2::new(360.0, 26.0);
+        let b = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(vec![Event::PointerMoved(pos)]);
+        frame(vec![b(true)]);
+        assert_eq!(frame(vec![b(false)]), Some(list[1..].to_vec()));
+    }
+
+    #[test]
+    fn outcomes_that_stay_keep_their_end() {
+        let mut c = cfg(json!({"outcomes":[{"value":"a","end":true},{"value":"b"}]}));
+        set_outcomes(&mut c, &["a".into(), "c".into()]);
+        assert_eq!(
+            c["outcomes"],
+            json!([{"value":"a","end":true},{"value":"c"}])
+        );
+    }
+
+    #[test]
+    fn switching_what_a_step_starts_drops_the_other_name() {
+        let mut n = Node::new("n1", "crew", "T");
+        n.config = cfg(json!({"dispatch":"worker","agent":"belai:builder"}));
+        set_dispatch(&mut n.config, "crew");
+        n.config.insert("crew".into(), json!("belai:feature"));
+        let mut g = Graph::starter();
+        n.id = "n2".into();
+        g.nodes.push(n.clone());
+        let both = |i: &Issue| i.message.contains("both a crew and an agent");
+        assert!(!validate::validate(&g, Mode::Publish).iter().any(both));
+        set_dispatch(&mut n.config, "worker");
+        assert!(!n.config.contains_key("crew"));
+    }
+
+    #[test]
+    fn headings_say_what_a_step_does() {
+        let head = |kind: &str, c: Value| {
+            let mut n = Node::new("n1", kind, "Mine");
+            n.config = cfg(c);
+            step_head(&n)
+        };
+        assert_eq!(head("trigger", json!({})), "When you press Run");
+        assert_eq!(head("trigger", json!({"kind":"cron"})), "On a schedule");
+        assert_eq!(
+            head("trigger", json!({"kind":"webhook","event":"push"})),
+            "On push"
+        );
+        assert_eq!(head("crew", json!({})), "Choose an agent");
+        assert_eq!(head("crew", json!({"dispatch":"session"})), "New session");
+        assert_eq!(head("crew", json!({"dispatch":"crew","crew":"x"})), "x");
+        assert_eq!(head("notify", json!({})), "Mine");
+    }
+
+    #[test]
+    fn every_stored_choice_has_a_name() {
+        for a in g::GITHUB_ACTIONS {
+            assert_ne!(github_action(a), a);
+        }
+        for o in g::RULE_OPS.iter().filter(|o| **o != "contains") {
+            assert_ne!(op_word(o), *o);
+        }
+        let lists: Vec<&str> = LISTS.iter().map(|l| l.0).collect();
+        assert_eq!(lists, g::CARD_STATUSES);
+        assert_eq!(version_word("superseded"), "Archived");
+        assert!(versions_say(4).ends_with("the draft, v4"));
+    }
+
     #[test]
     fn start_field_editors_write_what_the_engine_reads() {
         use kls_core::sessions::start::StartFields;
-        let mut cfg = Map::new();
-        set_dirs(&mut cfg, "/srv/a\n /srv/b ,");
-        assert_eq!(dirs_text(&cfg), "/srv/a\n/srv/b");
-        cfg.insert("effort".into(), json!("high"));
-        cfg.insert("gitSync".into(), json!(false));
-        let f = StartFields::from_config(&cfg).unwrap();
+        let mut c = cfg(json!({"dirs":"/srv/a\n /srv/b ,"}));
+        assert_eq!(dirs_list(&c), ["/srv/a", "/srv/b"]);
+        let dirs = dirs_list(&c);
+        set_dirs(&mut c, &dirs);
+        assert_eq!(c["dirs"], json!(["/srv/a", "/srv/b"]));
+        c.insert("effort".into(), json!("high"));
+        c.insert("gitSync".into(), json!(false));
+        let f = StartFields::from_config(&c).unwrap();
         assert_eq!(f.dirs, vec!["/srv/a", "/srv/b"]);
         assert!(f.validate("session").is_ok());
         // Session-only keys are refused on a worker; the form shows why.
         assert!(f.validate("worker").is_err());
-        let mut w = Map::new();
-        w.insert("stay".into(), json!(true));
-        w.insert("stayIdleMaxS".into(), json!(600));
-        w.insert("clone".into(), json!("acme/api@main"));
-        set_mcp(
-            &mut w,
-            &[["gh".into(), "GITHUB_TOKEN".into(), "GH_PAT".into()]],
-        );
+        let mut w = cfg(json!({"stay":true,"stayIdleMaxS":600,"clone":"acme/api@main"}));
+        let mcp = json!({"server":"gh","key":"GITHUB_TOKEN","secret":"GH_PAT"});
+        put_list(&mut w, "mcp", vec![mcp]);
         let f = StartFields::from_config(&w).unwrap();
         assert_eq!(f.mcp.len(), 1);
         assert_eq!(f.clone.as_ref().unwrap().branch, "main");
         assert!(f.validate("worker").is_ok());
-        set_dirs(&mut w, "  ");
-        set_mcp(&mut w, &[]);
+        set_dirs(&mut w, &[]);
+        put_list(&mut w, "mcp", vec![]);
         assert!(!w.contains_key("dirs") && !w.contains_key("mcp"));
+        // Switches read the words the engine takes.
+        assert_eq!(on_off(Some(&json!("off"))), Some(false));
+        assert_eq!(on_off(Some(&json!("later"))), None);
     }
 
     #[test]
     fn answers_gates_and_adhoc_forms_write_what_the_engine_reads() {
         use kls_core::sessions::start::StartFields;
-        // Answers: rows round-trip and land as the list belai takes.
-        let mut cfg = Map::new();
-        let rows = vec![
-            AnswerRow {
-                matcher: " Proceed? ".into(),
-                action: "choose".into(),
-                choose: 2,
-                ..Default::default()
-            },
-            AnswerRow {
-                action: "note".into(),
-                note: "use main".into(),
-                ..Default::default()
-            },
-            AnswerRow {
-                action: "skip".into(),
-                ..Default::default()
-            },
-        ];
-        set_answers(&mut cfg, &rows);
-        assert_eq!(
-            cfg["answers"],
-            json!([{"match":"Proceed?","choose":2},{"note":"use main"},{"skip":true}])
-        );
-        let back = answer_rows(&cfg).unwrap();
-        assert_eq!(back[0].matcher, "Proceed?");
-        assert_eq!(back[1].note, "use main");
-        assert_eq!(back[2].action, "skip");
+        let mut a = cfg(json!({"match":"Go?","choose":2,"note":"b"}));
+        assert_eq!(answer_action(&a), "choose");
+        set_answer_action(&mut a, "note");
+        assert_eq!(Value::Object(a.clone()), json!({"match":"Go?","note":""}));
+        assert_eq!(answer_action(&a), "note");
+        set_answer_action(&mut a, "skip");
+        assert_eq!(Value::Object(a), json!({"match":"Go?","skip":true}));
         // A stored JSON string reads too; a non-list does not.
-        cfg.insert("answers".into(), json!("[{\"choose\":1}]"));
-        assert_eq!(answer_rows(&cfg).unwrap()[0].choose, 1);
+        let mut cfg = cfg(json!({"answers":"[{\"choose\":1}]"}));
+        assert_eq!(answer_list(&cfg).unwrap(), [json!({"choose":1})]);
         cfg.insert("answers".into(), json!(7));
-        assert!(answer_rows(&cfg).is_none());
-        set_answers(&mut cfg, &rows);
+        assert!(answer_list(&cfg).is_none());
+        cfg.insert(
+            "answers".into(),
+            json!([{"match":"Proceed?","choose":2},{"note":"use main"},{"skip":true}]),
+        );
         // Gates: set, read back (a stored bool reads as on), clear.
         set_gate(&mut cfg, "commit_mode", "ask");
         set_gate(&mut cfg, "finish_review", "on");
@@ -4535,10 +5092,9 @@ mod parity_ui_tests {
         let mut w = Map::new();
         w.insert(
             "adhoc".into(),
-            json!({"prompt":"triage","tools": text_list("read, grep ,"),
-                   "claim_lists": text_list("triage"), "publish":"none","read_only":true}),
+            json!({"prompt":"triage","tools": ["read", "grep"],
+                   "claim_lists": ["triage"], "publish":"none","read_only":true}),
         );
-        assert_eq!(list_text(w["adhoc"].get("tools")), "read, grep");
         let f = StartFields::from_config(&w).unwrap();
         let a = f.adhoc.clone().unwrap();
         assert_eq!(a.tools, ["read", "grep"]);
@@ -4558,29 +5114,6 @@ mod parity_ui_tests {
                 .iter()
                 .any(|x| x.contains("needs a prompt"))
         );
-    }
-
-    #[test]
-    fn start_options_render_for_each_kind() {
-        let ctx = egui::Context::default();
-        let mut session = Map::new();
-        session.insert("answers".into(), json!([{"choose":1}]));
-        session.insert("gates".into(), json!({"lint_loop": true}));
-        let mut worker = Map::new();
-        worker.insert("adhoc".into(), json!({"prompt":"x","tools":["read"]}));
-        let before = (session.clone(), worker.clone());
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            egui::CentralPanel::default().show(ui, |ui| {
-                start_fields_ui(ui, &mut session, "session", "s");
-                start_fields_ui(ui, &mut worker, "worker", "w");
-                answers_ui(ui, &mut session, "s2");
-                gates_ui(ui, &mut session, "s2");
-                adhoc_ui(ui, &mut worker, "w2");
-            });
-        });
-        out.textures_delta.clear();
-        // Rendering alone changes nothing.
-        assert_eq!((session, worker), before);
     }
 
     #[test]
@@ -4644,10 +5177,10 @@ mod parity_ui_tests {
     #[test]
     fn limit_rows_cover_every_limit_and_name_the_validator_paths() {
         let mut g = Graph::starter();
-        for (v, _, _) in run_limit_rows(&mut g.limits) {
+        for (v, ..) in run_limit_rows(&mut g.limits) {
             *v = Some(-1);
         }
-        for (v, _, _) in limit_rows(&mut g.limits) {
+        for (v, ..) in limit_rows(&mut g.limits) {
             *v = Some(-1);
         }
         g.limits.max_cost_usd_per_card = Some(-1.0);
@@ -4677,56 +5210,8 @@ mod parity_ui_tests {
         for k in &keys {
             assert!(limit_issue(&issues, k).is_none(), "{k}");
         }
-        let labels: Vec<String> = limit_rows(&mut g.limits).into_iter().map(|r| r.1).collect();
-        assert!(labels.iter().any(|l| l.ends_with("Tool rounds")));
-    }
-
-    #[test]
-    fn limit_fields_and_member_models_render_without_changing_anything() {
-        let ctx = egui::Context::default();
-        let mut l = kls_engine::graph::Limits {
-            max_passes: Some(99),
-            max_cost_usd_per_card: Some(2.5),
-            ..Default::default()
-        };
-        let mut cfg = Map::new();
-        cfg.insert("crew".into(), json!("belai:feature"));
-        cfg.insert("memberModels".into(), json!({"belai:builder": "a/b"}));
-        let before = (l.clone(), cfg.clone());
-        for _ in 0..2 {
-            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-                egui::CentralPanel::default().show(ui, |ui| {
-                    let mut g = Graph::starter();
-                    g.limits = l.clone();
-                    let issues = validate::validate(&g, Mode::Publish);
-                    assert!(limit_issue(&issues, "maxPasses").is_some());
-                    for (v, label, key) in limit_rows(&mut l) {
-                        limit_field(ui, "t", v, &label, key, &issues);
-                    }
-                    limit_field(
-                        ui,
-                        "t",
-                        &mut l.max_cost_usd_per_card,
-                        "Cost",
-                        "maxCostUsdPerCard",
-                        &issues,
-                    );
-                    member_models_ui(ui, &mut cfg, &["a/b", "c/d"], "t");
-                });
-            });
-            out.textures_delta.clear();
-        }
-        assert_eq!((l, cfg), before);
-    }
-
-    #[test]
-    fn limit_text_blank_is_unset() {
-        assert_eq!(parse_limit::<i64>(""), Ok(None));
-        assert_eq!(parse_limit::<i64>("  "), Ok(None));
-        assert_eq!(parse_limit::<i64>(" 12 "), Ok(Some(12)));
-        assert_eq!(parse_limit::<i64>("1.5"), Err(()));
-        assert_eq!(parse_limit::<f64>("2.5"), Ok(Some(2.5)));
-        assert_eq!(parse_limit::<f64>("abc"), Err(()));
+        let labels: Vec<&str> = limit_rows(&mut g.limits).into_iter().map(|r| r.1).collect();
+        assert!(labels.contains(&"Tool rounds"));
     }
 
     #[test]
@@ -4781,24 +5266,13 @@ mod sf_p2_ui_tests {
     use super::*;
 
     #[test]
-    fn extra_trigger_rows_round_trip_and_validate() {
-        let mut cfg = Map::new();
-        assert!(also_rows(&cfg).is_empty());
-        let rows = vec![
-            ("event".to_string(), "session.ended".to_string()),
-            ("label".to_string(), " sf:fix ".to_string()),
-            ("manual".to_string(), String::new()),
-        ];
-        set_also(&mut cfg, &rows);
-        assert_eq!(
-            cfg["also"],
-            json!([{"kind":"event","event":"session.ended"},{"kind":"label","label":"sf:fix"},{"kind":"manual"}])
-        );
-        let back = also_rows(&cfg);
-        assert_eq!(back[1], ("label".to_string(), "sf:fix".to_string()));
+    fn extra_triggers_validate() {
         // What the editor writes is what the validator accepts.
         let mut g = Graph::starter();
-        g.nodes[0].config.extend(cfg.clone());
+        g.nodes[0].config.insert(
+            "also".into(),
+            json!([{"kind":"event","event":"session.ended"},{"kind":"label","label":"sf:fix"},{"kind":"manual"},{"kind":"kanban","toList":"todo"}]),
+        );
         let mut n = Node::new("n2", "notify", "Say");
         n.config.insert("message".into(), json!("hi"));
         g.nodes.push(n);
@@ -4811,8 +5285,7 @@ mod sf_p2_ui_tests {
             &g,
             Mode::Publish
         )));
-        set_also(&mut cfg, &[]);
-        assert!(!cfg.contains_key("also"));
+        assert_eq!(also_kind(&Map::new()), "manual");
     }
 
     fn unrouted(cfg: Value, kind: &str) -> Graph {

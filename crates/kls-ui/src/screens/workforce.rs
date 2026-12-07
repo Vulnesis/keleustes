@@ -1,7 +1,7 @@
 //! Workforce screen. Owner: M5 vault and workforce workstream.
 //!
 //! Agents and crews tabs (card grids), the agent builder (new or edit; a
-//! draft comes from a node, every field stays editable) and the crew
+//! draft comes from a node, every field stays editable) as a dialog, the crew
 //! drawer as a highlighted side panel, and a live workers table per node.
 //!
 //! `focus` ids: `new` (builder), `edit=<name>` or an agent name/id,
@@ -10,6 +10,8 @@
 use crate::loader::Loader;
 use crate::model::{Model, Notice};
 
+use crate::kit::dialog::{self, Act, Dialog, Foot};
+use crate::kit::field::{Field, GAP, Num, Sep, disclosure, help_line, note_edit, row, weight};
 use crate::theme::{self, palette};
 use crate::{icons, kit};
 use egui::{Color32, RichText, Stroke, Vec2};
@@ -59,16 +61,30 @@ enum Tab {
 
 type DraftSlot = Arc<Mutex<Option<Result<AgentDraft, String>>>>;
 
+/// What happens to the kept draft when the builder closes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Leftover {
+    Nothing,
+    Clear,
+    Keep,
+}
+
 struct Builder {
     profile: AgentProfile,
     tools: String,
+    section: spec::Section,
     brief: String,
     draft_provider: String,
+    /// The builtin picked to start from.
+    builtin: String,
     drafting: bool,
     slot: DraftSlot,
-    show_svg: bool,
     spec: spec::SpecForm,
     offers: offers::Offers,
+    /// The content it opened with.
+    opened: String,
+    /// It opened from the kept draft.
+    from_draft: bool,
     /// Autosave: the last JSON kept and when.
     saved_json: String,
     saved_at: i64,
@@ -85,16 +101,19 @@ struct Builder {
 
 impl Builder {
     fn new(profile: AgentProfile) -> Self {
-        Self {
+        let mut b = Self {
             tools: profile.tools.join(", "),
             spec: spec::SpecForm::from_meta(&profile.meta_json),
             profile,
+            section: Default::default(),
             brief: String::new(),
             draft_provider: String::new(),
+            builtin: String::new(),
             drafting: false,
             slot: Arc::default(),
-            show_svg: false,
             offers: offers::Offers::default(),
+            opened: String::new(),
+            from_draft: false,
             saved_json: String::new(),
             saved_at: 0,
             targets: Vec::new(),
@@ -102,7 +121,10 @@ impl Builder {
             avatar_busy: false,
             import: None,
             files: Default::default(),
-        }
+        };
+        b.opened = b.content();
+        b.saved_json = b.opened.clone();
+        b
     }
 
     /// A builder restored from autosave.
@@ -110,7 +132,143 @@ impl Builder {
         let mut b = Builder::new(s.profile);
         b.tools = s.tools;
         b.spec = spec::SpecForm::from_meta(&s.meta_json);
+        b.opened = b.content();
+        b.saved_json = b.opened.clone();
+        b.from_draft = true;
         b
+    }
+
+    /// The form as autosave keeps it.
+    fn content(&self) -> String {
+        offers::Saved {
+            profile: self.profile.clone(),
+            tools: self.tools.clone(),
+            meta_json: self.spec.meta_json(),
+            at: 0,
+        }
+        .to_json()
+    }
+
+    fn has_content(&self) -> bool {
+        !self.profile.name.is_empty() || !self.profile.prompt.is_empty()
+    }
+
+    /// Closing without saving keeps edits as the draft: Esc is easy to
+    /// press. Closing a draft nobody edited since it was opened drops it.
+    fn leftover(&self, content: &str) -> Leftover {
+        if content != self.opened && self.has_content() {
+            Leftover::Keep
+        } else if self.from_draft || self.saved_json != self.opened {
+            Leftover::Clear
+        } else {
+            Leftover::Nothing
+        }
+    }
+
+    fn tool_list(&self) -> Vec<String> {
+        self.tools
+            .split([',', '\n'])
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect()
+    }
+
+    /// The profile Save sends.
+    fn to_save(&self) -> AgentProfile {
+        AgentProfile {
+            meta_json: self.spec.meta_json(),
+            tools: self.tool_list(),
+            ..self.profile.clone()
+        }
+    }
+
+    /// The whole agent as a belai profile.
+    fn belai_profile(&self) -> kls_engine::catalogue::ProfileSpec {
+        kls_engine::catalogue::ProfileSpec {
+            name: self.profile.name.clone(),
+            display_name: self.profile.display_name.clone(),
+            description: self.profile.description.clone(),
+            system_prompt: self.profile.prompt.clone(),
+            provider: self.profile.provider.clone(),
+            model: self.profile.model.clone(),
+            tools: self.tool_list(),
+            ..self.spec.spec.clone()
+        }
+    }
+
+    /// Takes in an agent read from Markdown, keeping which agent this is.
+    fn imported(&mut self, (prof, tools, meta): (AgentProfile, String, String)) {
+        self.profile = AgentProfile {
+            id: self.profile.id.clone(),
+            version: self.profile.version,
+            avatar_svg: self.profile.avatar_svg.clone(),
+            ..prof
+        };
+        self.tools = tools;
+        if !meta.is_empty() {
+            self.spec = spec::SpecForm::from_meta(&meta);
+        }
+        self.import = None;
+    }
+
+    /// Takes a finished draft (as offers; the person edits from there) and a
+    /// finished avatar.
+    fn take_answers(&mut self, model: &Model) {
+        let done = self.slot.lock().unwrap().take();
+        if let Some(res) = done {
+            self.drafting = false;
+            match res {
+                Ok(d) => {
+                    if self.profile.avatar_svg.is_empty() && !d.avatar_svg.is_empty() {
+                        self.profile.avatar_svg = d.avatar_svg.clone();
+                    }
+                    self.offers = offers::Offers {
+                        draft: Some(d),
+                        ..Default::default()
+                    };
+                }
+                Err(e) => model.notify(Notice::Error(e)),
+            }
+        }
+        let drawn = self.avatar.lock().unwrap().take();
+        if let Some(r) = drawn {
+            self.avatar_busy = false;
+            match r {
+                Ok(svg) => self.profile.avatar_svg = svg,
+                Err(e) => model.notify(Notice::Error(e)),
+            }
+        }
+    }
+
+    fn draw_avatar(&mut self, model: &Model) {
+        self.avatar_busy = true;
+        let pr = &self.profile;
+        let brief = v::workforce::AvatarBrief {
+            display_name: if pr.display_name.is_empty() {
+                pr.name.clone()
+            } else {
+                pr.display_name.clone()
+            },
+            palette: self.spec.spec.palette.clone(),
+            focus: pr.description.clone(),
+            ..Default::default()
+        };
+        let (name, provider, slot) = (pr.name.clone(), pr.provider.clone(), self.avatar.clone());
+        model.act(move |m| async move {
+            let r = v::draw_avatar(
+                m.core(),
+                &name,
+                &brief,
+                Some(&provider),
+                "owner",
+                DRAFT_TIMEOUT_MS,
+            )
+            .await
+            .map_err(|e| format!("{e:#}"));
+            *slot.lock().unwrap() = Some(r);
+            m.egui_ctx().request_repaint();
+            Ok(None)
+        });
     }
 
     /// Starts from a builtin profile: its routing and settings, and its
@@ -296,7 +454,14 @@ impl Screen {
                     }
                 }
                 Tab::Crews => {
-                    if theme::primary_button(ui, &icons::label(icons::PLUS, "New crew")).clicked() {
+                    let label = icons::label(icons::PLUS, "New crew");
+                    // Save is the main action while a crew is open.
+                    let new = if drawer.is_some() {
+                        kit::ghost_button(ui, &label)
+                    } else {
+                        theme::primary_button(ui, &label)
+                    };
+                    if new.clicked() {
                         *builder = None;
                         *drawer = Some(new_crew());
                     }
@@ -327,16 +492,14 @@ impl Screen {
             }
         });
 
+        Field::search("Filter")
+            .width(260.0)
+            .text(ui, &mut self.filter);
+        ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.filter)
-                    .hint_text(icons::label(icons::FUNNEL, "Filter"))
-                    .desired_width(220.0),
-            );
             let p = palette(ui.ctx());
             let live: usize = data.workers.iter().map(|w| w.live_workers).sum();
             let online = data.workers.iter().filter(|w| w.online).count();
-            ui.add_space(8.0);
             kit::chip(
                 ui,
                 &icons::label(icons::LIGHTNING, &format!("{live} live")),
@@ -358,7 +521,7 @@ impl Screen {
             wall_ui(ui, model, &data);
             return;
         }
-        let side_open = self.builder.is_some() || self.drawer.is_some();
+        let side_open = self.drawer.is_some();
         let side_w = (ui.available_width() * 0.4).clamp(380.0, 560.0);
         kit::split_scroll(
             ui,
@@ -384,14 +547,9 @@ impl Screen {
                     );
                 }
             },
-            |ui, s| {
-                if s.builder.is_some() {
-                    s.builder_ui(ui, model, &data);
-                } else {
-                    s.drawer_ui(ui, model, &data);
-                }
-            },
+            |ui, s| s.drawer_ui(ui, model, &data),
         );
+        self.builder_ui(ui.ctx(), model, &data);
         self.confirm_ui(ui.ctx(), model);
     }
 
@@ -780,76 +938,10 @@ impl Screen {
             },
             |ui| {
                 let p = palette(ui.ctx());
-                let full = ui.available_width();
-                kit::field_label(ui, "Name");
-                ui.add(egui::TextEdit::singleline(&mut c.name).desired_width(full));
-                ui.add_space(6.0);
-                kit::field_label(ui, "Description");
-                ui.add(
-                    egui::TextEdit::multiline(&mut c.description)
-                        .desired_rows(2)
-                        .desired_width(full),
-                );
-                ui.add_space(6.0);
-                kit::field_label(ui, "Process");
-                ui.horizontal(|ui| {
-                    for pr in ["sequential", "parallel", "hierarchical"] {
-                        if kit::pill(ui, pr, c.process == pr).clicked() {
-                            c.process = pr.to_string();
-                        }
-                    }
+                ui.push_id(c.id.clone(), |ui| {
+                    ui.spacing_mut().item_spacing.y = GAP;
+                    crew_fields(ui, c, data);
                 });
-                ui.add_space(10.0);
-                ui.label(kit::caps(&icons::label(icons::USERS, "Members"), p.muted));
-                let mut remove = None;
-                for (i, m) in c.members.iter_mut().enumerate() {
-                    ui.horizontal(|ui| {
-                        avatar(ui, &m.agent, 18.0);
-                        egui::ComboBox::from_id_salt(("crew_member", i))
-                            .selected_text(if m.agent.is_empty() {
-                                "agent"
-                            } else {
-                                m.agent.as_str()
-                            })
-                            .show_ui(ui, |ui| {
-                                for a in &data.agents {
-                                    ui.selectable_value(&mut m.agent, a.name.clone(), &a.name);
-                                }
-                            });
-                        ui.add(
-                            egui::TextEdit::singleline(&mut m.role)
-                                .hint_text("role")
-                                .desired_width(90.0),
-                        );
-                        ui.add(
-                            egui::TextEdit::singleline(&mut m.model)
-                                .hint_text("provider/model")
-                                .desired_width(130.0),
-                        )
-                        .on_hover_text("Model for this member");
-                        ui.add(
-                            egui::DragValue::new(&mut m.count)
-                                .range(1..=v::workforce::MAX_REPLICAS)
-                                .prefix("×"),
-                        );
-                        if ui
-                            .small_button(icons::TRASH)
-                            .on_hover_text("Remove member")
-                            .clicked()
-                        {
-                            remove = Some(i);
-                        }
-                    });
-                }
-                if let Some(i) = remove {
-                    c.members.remove(i);
-                }
-                if kit::ghost_button(ui, &icons::label(icons::USER_PLUS, "Add")).clicked() {
-                    c.members.push(CrewMember {
-                        count: 1,
-                        ..Default::default()
-                    });
-                }
                 if !c.id.is_empty() {
                     ui.add_space(10.0);
                     ui.label(kit::caps(&icons::label(icons::PLAY, "Working"), p.muted));
@@ -918,7 +1010,7 @@ impl Screen {
                     {
                         save = true;
                     }
-                    if kit::ghost_button(ui, &icons::label(icons::X, "Cancel")).clicked() {
+                    if kit::ghost_button(ui, "Cancel").clicked() {
                         close.set(true);
                     }
                     if !c.id.is_empty()
@@ -951,493 +1043,115 @@ impl Screen {
         }
     }
 
-    fn builder_ui(&mut self, ui: &mut egui::Ui, model: &Model, data: &Data) {
+    fn builder_ui(&mut self, ctx: &egui::Context, model: &Model, data: &Data) {
         let Some(b) = &mut self.builder else {
             return;
         };
-        // A finished draft fills the form; the person edits from there.
-        let done = b.slot.lock().unwrap().take();
-        if let Some(res) = done {
-            b.drafting = false;
-            match res {
-                Ok(d) => {
-                    if b.profile.avatar_svg.is_empty() && !d.avatar_svg.is_empty() {
-                        b.profile.avatar_svg = d.avatar_svg.clone();
-                    }
-                    b.offers = offers::Offers {
-                        draft: Some(d),
-                        ..Default::default()
-                    };
-                }
-                Err(e) => model.notify(Notice::Error(e)),
-            }
-        }
-        let close = std::cell::Cell::new(false);
+        b.take_answers(model);
         let title = if b.profile.id.is_empty() {
-            "Agent builder".to_string()
+            "New agent"
         } else {
-            format!("Edit {}", b.profile.name)
+            "Edit agent"
         };
-        let version = b.profile.version;
-        kit::section(
-            ui,
-            icons::ROBOT,
-            &title,
-            true,
-            |ui| {
-                if ui.button(icons::X).on_hover_text("Close").clicked() {
-                    close.set(true);
-                }
-                if version > 0 {
-                    ui.label(
-                        RichText::new(format!("v{version}"))
-                            .monospace()
-                            .size(12.0)
-                            .color(palette(ui.ctx()).muted),
-                    );
-                }
-            },
-            |ui| {
-                let p = palette(ui.ctx());
-                let full = ui.available_width();
-                kit::field_label(ui, &icons::label(icons::SPARKLE, "Brief"))
-                    .on_hover_text("A node drafts the profile; nothing is saved until you save");
-                ui.add(
-                    egui::TextEdit::multiline(&mut b.brief)
-                        .hint_text("Patch vulnerable npm deps")
-                        .desired_rows(3)
-                        .desired_width(full),
-                );
-                ui.horizontal_wrapped(|ui| {
-                    egui::ComboBox::from_id_salt("draft_provider")
-                        .selected_text(if b.draft_provider.is_empty() {
-                            "routed provider"
-                        } else {
-                            b.draft_provider.as_str()
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut b.draft_provider,
-                                String::new(),
-                                "routed provider",
-                            );
-                            for pr in data.providers.iter().filter(|x| x.factory) {
-                                ui.selectable_value(&mut b.draft_provider, pr.id.clone(), &pr.name);
-                            }
-                        });
-                    let can = !b.drafting && !b.brief.trim().is_empty();
-                    let label = if b.profile.name.is_empty() && b.profile.prompt.is_empty() {
-                        "Draft from brief"
+        let mut checks = checks(&b.profile, &b.tools, data);
+        checks.extend(b.spec.problems().into_iter().map(|t| (false, t)));
+        let act = Dialog::new("agent_builder", icons::ROBOT, title)
+            .width(760.0)
+            .show(ctx, |d| {
+                d.body(|ui| {
+                    b.spec.mode_ui(ui);
+                    Field::new("Section").segments(ui, &mut b.section, &spec::Section::ALL);
+                    if b.section == spec::Section::Profile {
+                        profile_ui(ui, model, b, data);
                     } else {
-                        "Redraft from brief"
-                    };
-                    if ui
-                        .add_enabled_ui(can, |ui| {
-                            gold_outline_button(ui, &icons::label(icons::SPARKLE, label))
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        b.drafting = true;
-                        let (brief, prov, slot) =
-                            (b.brief.clone(), b.draft_provider.clone(), b.slot.clone());
-                        model.act(move |m| async move {
-                            let pr = (!prov.is_empty()).then_some(prov.as_str());
-                            let r = v::draft_agent(m.core(), &brief, pr, DRAFT_TIMEOUT_MS)
-                                .await
-                                .map_err(|e| format!("{e:#}"));
-                            *slot.lock().unwrap() = Some(r);
-                            m.egui_ctx().request_repaint();
-                            Ok(None)
-                        });
+                        b.spec.ui(ui, b.section);
                     }
-                    if let Some(bp) = spec::builtin_picker(ui) {
-                        b.seed(bp);
-                    }
-                    if b.drafting {
-                        ui.spinner();
-                        ui.label(
-                            RichText::new(icons::label(icons::CLOCK, "Waiting…")).color(p.muted),
-                        );
-                    }
-                });
-                ui.add_space(10.0);
-                b.offers.ui(ui, &mut b.profile, &mut b.tools);
-                let pr = &mut b.profile;
-                kit::field_label(ui, "Name");
-                ui.add(
-                    egui::TextEdit::singleline(&mut pr.name)
-                        .hint_text("patcher")
-                        .desired_width(full),
-                );
-                ui.add_space(6.0);
-                kit::field_label(ui, "Display name");
-                ui.add(egui::TextEdit::singleline(&mut pr.display_name).desired_width(full));
-                ui.add_space(6.0);
-                kit::field_label(ui, "Description");
-                ui.add(
-                    egui::TextEdit::multiline(&mut pr.description)
-                        .desired_rows(2)
-                        .desired_width(full),
-                );
-                ui.add_space(6.0);
-                let models: Vec<String> = data
-                    .providers
-                    .iter()
-                    .find(|x| x.id == pr.provider)
-                    .map(|x| x.models.clone())
-                    .unwrap_or_default();
-                ui.columns(2, |cols| {
-                    kit::field_label(&mut cols[0], "Provider");
-                    let w0 = cols[0].available_width() - 8.0;
-                    egui::ComboBox::from_id_salt("agent_provider")
-                        .width(w0)
-                        .selected_text(if pr.provider.is_empty() {
-                            "routed"
-                        } else {
-                            pr.provider.as_str()
-                        })
-                        .show_ui(&mut cols[0], |ui| {
-                            ui.selectable_value(&mut pr.provider, String::new(), "routed");
-                            for x in &data.providers {
-                                ui.selectable_value(&mut pr.provider, x.id.clone(), &x.name);
-                            }
-                        });
-                    kit::field_label(&mut cols[1], "Model");
-                    cols[1].horizontal(|ui| {
-                        let w = ui.available_width() - if models.is_empty() { 0.0 } else { 32.0 };
-                        ui.add(
-                            egui::TextEdit::singleline(&mut pr.model)
-                                .hint_text("provider default")
-                                .desired_width(w),
-                        );
-                        if !models.is_empty() {
-                            ui.menu_button(icons::CARET_DOWN, |ui| {
-                                for m in &models {
-                                    if ui.button(m).clicked() {
-                                        pr.model = m.clone();
-                                        ui.close();
-                                    }
-                                }
-                            })
-                            .response
-                            .on_hover_text("Pick model");
-                        }
-                    });
-                });
-                ui.add_space(6.0);
-                kit::field_label(ui, "System prompt");
-                ui.add(
-                    egui::TextEdit::multiline(&mut pr.prompt)
-                        .desired_rows(8)
-                        .desired_width(full)
-                        .font(egui::TextStyle::Monospace),
-                );
-                ui.add_space(6.0);
-                kit::field_label(ui, "Tools");
-                ui.add(
-                    egui::TextEdit::singleline(&mut b.tools)
-                        .hint_text("Bash, Edit, Read")
-                        .desired_width(full),
-                );
-                ui.horizontal_wrapped(|ui| {
-                    for (name, group) in markdown::TOOL_GROUPS {
-                        if kit::ghost_button(ui, &icons::label(icons::PLUS, name))
-                            .on_hover_text(group.join(", "))
-                            .clicked()
-                        {
-                            b.tools = markdown::add_group(&b.tools, group);
-                        }
-                    }
-                });
-                b.spec.ui(ui);
-                ui.add_space(6.0);
-                kit::field_label(ui, &icons::label(icons::SPARKLE, "Palette"));
-                ui.horizontal(|ui| {
-                    let pal = &mut b.spec.spec.palette;
-                    pal.resize(4, String::new());
-                    for c in pal.iter_mut() {
-                        let mut rgb = hex_color(c)
-                            .map(|x| [x.r(), x.g(), x.b()])
-                            .unwrap_or([128; 3]);
-                        if ui.color_edit_button_srgb(&mut rgb).changed() {
-                            *c = format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
-                        }
-                    }
-                    if ui.small_button(icons::X).on_hover_text("Clear").clicked() {
-                        pal.iter_mut().for_each(String::clear);
-                    }
-                    pal.retain(|c| !c.is_empty());
-                });
-                ui.add_space(6.0);
-                let agent_id = b.profile.id.clone();
-                b.files.ui(ui, model, &agent_id, full);
-                let pr = &mut b.profile;
-                ui.add_space(6.0);
-                kit::field_label(ui, "Avatar");
-                ui.horizontal(|ui| {
-                    avatar_tile(ui, &pr.name, 32.0);
-                    ui.label(
-                        RichText::new(if pr.avatar_svg.is_empty() {
-                            "initials"
-                        } else {
-                            "SVG set"
-                        })
-                        .color(p.muted),
-                    );
-                    ui.checkbox(&mut b.show_svg, icons::label(icons::CODE, "SVG"));
-                    if let Some(r) = b.avatar.lock().unwrap().take() {
-                        b.avatar_busy = false;
-                        match r {
-                            Ok(svg) => pr.avatar_svg = svg,
-                            Err(e) => model.notify(Notice::Error(e)),
-                        }
-                    }
-                    if b.avatar_busy {
-                        ui.spinner();
-                    } else if ui
-                        .add_enabled_ui(kls_core::vault::valid_name(&pr.name), |ui| {
-                            gold_outline_button(ui, &icons::label(icons::SPARKLE, "Draw"))
-                        })
-                        .inner
-                        .on_hover_text("A node draws an avatar (5 an hour)")
-                        .clicked()
-                    {
-                        b.avatar_busy = true;
-                        let brief = kls_core::vault::workforce::AvatarBrief {
-                            display_name: if pr.display_name.is_empty() {
-                                pr.name.clone()
-                            } else {
-                                pr.display_name.clone()
-                            },
-                            palette: b.spec.spec.palette.clone(),
-                            focus: pr.description.clone(),
-                            ..Default::default()
-                        };
-                        let (name, provider, slot) =
-                            (pr.name.clone(), pr.provider.clone(), b.avatar.clone());
-                        model.act(move |m| async move {
-                            let r = kls_core::vault::draw_avatar(
-                                m.core(),
-                                &name,
-                                &brief,
-                                Some(&provider),
-                                "owner",
-                                DRAFT_TIMEOUT_MS,
-                            )
-                            .await
-                            .map_err(|e| format!("{e:#}"));
-                            *slot.lock().unwrap() = Some(r);
-                            m.egui_ctx().request_repaint();
-                            Ok(None)
-                        });
-                    }
-                });
-                if b.show_svg {
-                    ui.add(
-                        egui::TextEdit::multiline(&mut pr.avatar_svg)
-                            .desired_rows(4)
-                            .desired_width(full)
-                            .font(egui::TextStyle::Monospace),
-                    );
-                }
-                let mut checks = checks(&b.profile, &b.tools, data);
-                checks.extend(b.spec.problems().into_iter().map(|t| (false, t)));
-                if !checks.is_empty() {
-                    ui.add_space(8.0);
-                    for (warn, text) in &checks {
-                        let (color, glyph) = if *warn {
-                            (p.amber, icons::WARNING)
-                        } else {
-                            (p.red, icons::X_CIRCLE)
-                        };
-                        ui.label(RichText::new(icons::label(glyph, text)).color(color));
-                    }
-                }
-                ui.add_space(12.0);
-                let installers: Vec<&kls_store::Node> = data
-                    .nodes
-                    .iter()
-                    .filter(|n| {
-                        n.revoked_at.is_none()
-                            && n.host.capabilities.takes_dispatch("library_install")
-                    })
-                    .collect();
-                if !installers.is_empty() {
-                    ui.add_space(8.0);
-                    kit::field_label(ui, &icons::label(icons::DOWNLOAD_SIMPLE, "Install on"))
-                        .on_hover_text("None picked: the nodes that already hold it");
-                    ui.horizontal_wrapped(|ui| {
-                        for n in installers {
-                            let on = b.targets.contains(&n.id);
-                            if kit::toggle_chip(ui, &icons::label(icons::HARD_DRIVES, &n.name), on)
-                                .clicked()
-                            {
-                                if on {
-                                    b.targets.retain(|t| t != &n.id);
+                    if !checks.is_empty() {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            let p = palette(ui.ctx());
+                            for (warn, text) in &checks {
+                                let (color, glyph) = if *warn {
+                                    (p.amber, icons::WARNING)
                                 } else {
-                                    b.targets.push(n.id.clone());
-                                }
+                                    (p.red, icons::X_CIRCLE)
+                                };
+                                ui.label(RichText::new(icons::label(glyph, text)).color(color));
                             }
-                        }
-                    });
-                }
-                if let Some(text) = b.import.as_mut() {
-                    ui.add_space(8.0);
-                    kit::field_label(ui, &icons::label(icons::UPLOAD_SIMPLE, "Markdown"));
-                    ui.add(
-                        egui::TextEdit::multiline(text)
-                            .desired_rows(6)
-                            .desired_width(full)
-                            .font(egui::TextStyle::Monospace),
-                    );
-                    let mut done = false;
-                    ui.horizontal(|ui| {
-                        if kit::ghost_button(ui, &icons::label(icons::CHECK, "Import")).clicked() {
-                            match markdown::from_markdown(text) {
-                                Some((prof, tools, meta)) => {
-                                    let keep = (b.profile.id.clone(), b.profile.version);
-                                    b.profile = AgentProfile {
-                                        id: keep.0,
-                                        version: keep.1,
-                                        avatar_svg: b.profile.avatar_svg.clone(),
-                                        ..prof
-                                    };
-                                    b.tools = tools;
-                                    if !meta.is_empty() {
-                                        b.spec = spec::SpecForm::from_meta(&meta);
-                                    }
-                                    done = true;
-                                }
-                                None => model.notify(Notice::Error(
-                                    "Not an agent: front matter with a name".into(),
-                                )),
-                            }
-                        }
-                        if kit::ghost_button(ui, &icons::label(icons::X, "Cancel")).clicked() {
-                            done = true;
-                        }
-                    });
-                    if done {
-                        b.import = None;
-                    }
-                }
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    let blocking = checks.iter().any(|(w, _)| !w);
-                    let save = ui
-                        .add_enabled_ui(!blocking, |ui| {
-                            theme::primary_button(
-                                ui,
-                                &icons::label(icons::FLOPPY_DISK, "Save agent"),
-                            )
-                        })
-                        .inner
-                        .on_hover_text("Save, back up to the library, install on its nodes")
-                        .clicked();
-                    if save {
-                        let mut prof = b.profile.clone();
-                        prof.meta_json = b.spec.meta_json();
-                        prof.tools = b
-                            .tools
-                            .split([',', '\n'])
-                            .map(|t| t.trim().to_string())
-                            .filter(|t| !t.is_empty())
-                            .collect();
-                        let targets = b.targets.clone();
-                        model.act(move |m| async move {
-                            let t = (!targets.is_empty()).then_some(targets.as_slice());
-                            let (a, p) = v::save_and_publish_agent(
-                                m.core(),
-                                &prof,
-                                t,
-                                kls_core::hosts::Origin::fleet("workforce"),
-                            )
-                            .await?;
-                            Ok(Some(publish_notice(&a.name, a.version, &p)))
                         });
-                        close.set(true);
-                    }
-                    if kit::ghost_button(ui, icons::FILE_TEXT)
-                        .on_hover_text("Copy as Markdown")
-                        .clicked()
-                    {
-                        ui.ctx().copy_text(markdown::to_markdown(
-                            &b.profile,
-                            &b.tools,
-                            &b.spec.meta_json(),
-                        ));
-                    }
-                    if kit::ghost_button(ui, icons::UPLOAD_SIMPLE)
-                        .on_hover_text("Import Markdown")
-                        .clicked()
-                    {
-                        b.import = Some(String::new());
-                    }
-                    if kit::ghost_button(ui, icons::CODE)
-                        .on_hover_text("Copy as belai profile JSON")
-                        .clicked()
-                    {
-                        let mut s = b.spec.build();
-                        s.name = b.profile.name.clone();
-                        s.display_name = b.profile.display_name.clone();
-                        s.description = b.profile.description.clone();
-                        s.system_prompt = b.profile.prompt.clone();
-                        s.provider = b.profile.provider.clone();
-                        s.model = b.profile.model.clone();
-                        s.tools = b
-                            .tools
-                            .split([',', '\n'])
-                            .map(|t| t.trim().to_string())
-                            .filter(|t| !t.is_empty())
-                            .collect();
-                        ui.ctx()
-                            .copy_text(serde_json::to_string_pretty(&s).unwrap_or_default());
-                    }
-                    if kit::ghost_button(ui, &icons::label(icons::X, "Cancel")).clicked() {
-                        close.set(true);
                     }
                 });
-            },
-        );
-        if close.get() {
+                let bad = checks.iter().filter(|(warn, _)| !warn).count();
+                let say = if bad > 0 {
+                    format!("{bad} to fix before saving")
+                } else {
+                    b.spec.summary()
+                };
+                d.foot(
+                    Foot::new("Save agent")
+                        .icon(icons::FLOPPY_DISK)
+                        .say(say)
+                        .ready(bad == 0),
+                )
+            });
+        let content = b.content();
+        let after = match act {
+            Act::Go => {
+                let prof = b.to_save();
+                let targets = b.targets.clone();
+                model.act(move |m| async move {
+                    let t = (!targets.is_empty()).then_some(targets.as_slice());
+                    let (a, p) = v::save_and_publish_agent(
+                        m.core(),
+                        &prof,
+                        t,
+                        kls_core::hosts::Origin::fleet("workforce"),
+                    )
+                    .await?;
+                    Ok(Some(publish_notice(&a.name, a.version, &p)))
+                });
+                Some(Leftover::Clear)
+            }
+            Act::Close => Some(b.leftover(&content)),
+            _ => None,
+        };
+        if let Some(after) = after {
             self.builder = None;
-            // Saved or cancelled: nothing to continue.
-            model.act(|m| async move {
-                m.core().store().set_setting(offers::DRAFT_KEY, "").await?;
+            let json = match after {
+                Leftover::Nothing => return,
+                Leftover::Clear => String::new(),
+                Leftover::Keep => content,
+            };
+            model.act(move |m| async move {
+                let kept = !json.is_empty();
+                m.core()
+                    .store()
+                    .set_setting(offers::DRAFT_KEY, &json)
+                    .await?;
                 m.core()
                     .emit(
                         "agent.draft",
                         "builder",
-                        &serde_json::json!({ "cleared": true }),
+                        &serde_json::json!({ "cleared": !kept }),
                     )
                     .await?;
-                Ok(None)
+                Ok(kept.then(|| Notice::Info("Not saved. Continue draft opens it again.".into())))
             });
-        } else if let Some(b) = self.builder.as_mut() {
-            // Autosave the unsaved builder (debounced).
-            let now = kls_store::now_ms();
-            if now - b.saved_at >= offers::AUTOSAVE_MS {
-                let s = offers::Saved {
-                    profile: b.profile.clone(),
-                    tools: b.tools.clone(),
-                    meta_json: b.spec.meta_json(),
-                    at: 0,
-                };
-                let json = s.to_json();
-                b.saved_at = now;
-                if json != b.saved_json
-                    && (!s.profile.name.is_empty() || !s.profile.prompt.is_empty())
-                {
-                    b.saved_json = json.clone();
-                    model.act(move |m| async move {
-                        m.core()
-                            .store()
-                            .set_setting(offers::DRAFT_KEY, &json)
-                            .await?;
-                        Ok(None)
-                    });
-                }
+            return;
+        }
+        // Autosave the unsaved builder (debounced).
+        let now = kls_store::now_ms();
+        if now - b.saved_at >= offers::AUTOSAVE_MS {
+            b.saved_at = now;
+            if content != b.saved_json && b.has_content() {
+                b.saved_json = content.clone();
+                model.act(move |m| async move {
+                    m.core()
+                        .store()
+                        .set_setting(offers::DRAFT_KEY, &content)
+                        .await?;
+                    Ok(None)
+                });
             }
         }
     }
@@ -1446,39 +1160,396 @@ impl Screen {
         let Some((is_agent, id, name)) = self.confirm_delete.clone() else {
             return;
         };
-        let mut done = false;
-        egui::Window::new(icons::label(icons::TRASH, "Delete"))
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.label(format!(
-                    "Delete {} {name}?",
-                    if is_agent { "agent" } else { "crew" }
-                ));
-                ui.add_space(6.0);
+        let (verb, lost) = if is_agent {
+            (
+                "Delete agent",
+                "The agent and its files are removed here. Copies on nodes and in the library stay.",
+            )
+        } else {
+            ("Delete crew", "The crew is removed here. Its agents stay.")
+        };
+        let title = format!("Delete {name}?");
+        let act = dialog::confirm(ctx, "workforce_delete", icons::TRASH, &title, verb, |ui| {
+            ui.label(lost);
+        });
+        if act == Act::Go {
+            model.act(move |m| async move {
+                if is_agent {
+                    v::delete_agent(m.core(), &id).await?;
+                } else {
+                    v::delete_crew(m.core(), &id).await?;
+                }
+                Ok(None)
+            });
+            if !is_agent {
+                self.drawer = None;
+            }
+        }
+        if act != Act::None {
+            self.confirm_delete = None;
+        }
+    }
+}
+
+/// A crew's name, description, process and members.
+fn crew_fields(ui: &mut egui::Ui, c: &mut Crew, data: &Data) {
+    let p = palette(ui.ctx());
+    Field::new("Name").text(ui, &mut c.name);
+    Field::new("Description").area(ui, &mut c.description, 2);
+    Field::new("Process").fallback(c.process.clone()).segments(
+        ui,
+        &mut c.process,
+        &[
+            ("sequential", "Sequential"),
+            ("parallel", "Parallel"),
+            ("hierarchical", "Hierarchical"),
+        ],
+    );
+    ui.label(kit::caps(&icons::label(icons::USERS, "Members"), p.muted));
+    let agents: Vec<(&str, &str)> = data
+        .agents
+        .iter()
+        .map(|a| (a.name.as_str(), a.name.as_str()))
+        .collect();
+    let models: Vec<String> = data
+        .providers
+        .iter()
+        .flat_map(|x| x.models.iter().map(|m| format!("{}/{m}", x.id)))
+        .collect();
+    let mut remove = None;
+    for (i, m) in c.members.iter_mut().enumerate() {
+        ui.push_id(i, |ui| {
+            kit::inset(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 12.0;
                 ui.horizontal(|ui| {
-                    if kit::danger_button(ui, &icons::label(icons::TRASH, "Delete")).clicked() {
-                        model.act(move |m| async move {
-                            if is_agent {
-                                v::delete_agent(m.core(), &id).await?;
-                            } else {
-                                v::delete_crew(m.core(), &id).await?;
-                            }
-                            Ok(None)
-                        });
-                        if !is_agent {
-                            self.drawer = None;
+                    avatar(ui, &m.agent, 18.0);
+                    ui.label(weight(format!("Member {}", i + 1), 600.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if kit::ghost_button(ui, &icons::label(icons::TRASH, "Remove")).clicked() {
+                            remove = Some(i);
                         }
-                        done = true;
+                    });
+                });
+                row(ui, 160.0, 4, |ui, f| match f {
+                    0 => {
+                        Field::new("Agent")
+                            .hint("Choose an agent")
+                            .fallback(m.agent.clone())
+                            .select(ui, &mut m.agent, &agents);
                     }
-                    if kit::ghost_button(ui, &icons::label(icons::X, "Cancel")).clicked() {
-                        done = true;
+                    1 => {
+                        Field::new("Role").optional().text(ui, &mut m.role);
+                    }
+                    2 => {
+                        Field::new("Model").mono().hint("Inherit").suggest(
+                            ui,
+                            &mut m.model,
+                            &models,
+                        );
+                    }
+                    _ => {
+                        // Blank is 0, which the crew's own check refuses.
+                        let mut n = (m.count != 0).then_some(m.count);
+                        let num = Num::whole(1, v::workforce::MAX_REPLICAS).blank();
+                        if Field::new("Copies").opt_number(ui, &mut n, num).changed() {
+                            m.count = n.unwrap_or(0);
+                        }
                     }
                 });
             });
-        if done {
-            self.confirm_delete = None;
+        });
+    }
+    if let Some(i) = remove {
+        c.members.remove(i);
+    }
+    if kit::ghost_button(ui, &icons::label(icons::USER_PLUS, "Add member")).clicked() {
+        c.members.push(CrewMember {
+            count: 1,
+            ..Default::default()
+        });
+    }
+}
+
+/// The builder's first section: who the agent is and what it is told.
+fn profile_ui(ui: &mut egui::Ui, model: &Model, b: &mut Builder, data: &Data) {
+    let p = palette(ui.ctx());
+    let new = b.profile.id.is_empty();
+    disclosure(
+        ui,
+        "draft",
+        ("Start from a brief or a builtin", "Hide brief and builtin"),
+        new,
+        |ui| draft_ui(ui, model, b, data),
+    );
+    b.offers.ui(ui, &mut b.profile, &mut b.tools);
+    let pr = &mut b.profile;
+    row(ui, 260.0, 2, |ui, i| {
+        if i == 0 {
+            let mut help = "Use a-z, 0-9, - _ : and .".to_string();
+            if pr.version > 0 {
+                help.push_str(&format!(" This is version {}.", pr.version));
+            }
+            Field::new("Name")
+                .mono()
+                .hint("patcher")
+                .help(help)
+                .text(ui, &mut pr.name);
+        } else {
+            Field::new("Display name")
+                .optional()
+                .text(ui, &mut pr.display_name);
         }
+    });
+    Field::new("Description")
+        .optional()
+        .area(ui, &mut pr.description, 2);
+    let providers: Vec<(&str, &str)> = std::iter::once(("", "Routed"))
+        .chain(
+            data.providers
+                .iter()
+                .map(|x| (x.id.as_str(), x.name.as_str())),
+        )
+        .collect();
+    row(ui, 260.0, 2, |ui, i| {
+        if i == 0 {
+            Field::new("Provider").fallback(pr.provider.clone()).select(
+                ui,
+                &mut pr.provider,
+                &providers,
+            );
+        } else {
+            let models = data
+                .providers
+                .iter()
+                .find(|x| x.id == pr.provider)
+                .map(|x| x.models.as_slice())
+                .unwrap_or_default();
+            Field::new("Model")
+                .mono()
+                .hint("Provider default")
+                .suggest(ui, &mut pr.model, models);
+        }
+    });
+    Field::new("System prompt")
+        .mono()
+        .area(ui, &mut pr.prompt, 8);
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        Field::new("Tools").tags_str(ui, &mut b.tools, Sep::Comma);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Add").size(13.0).color(p.muted));
+            for (name, group) in markdown::TOOL_GROUPS {
+                if kit::ghost_button(ui, &icons::label(icons::PLUS, name))
+                    .on_hover_text(group.join(", "))
+                    .clicked()
+                {
+                    b.tools = markdown::add_group(&b.tools, group);
+                    note_edit(ui.ctx());
+                }
+            }
+        });
+    });
+    let installers: Vec<(&str, &str)> = data
+        .nodes
+        .iter()
+        .filter(|n| n.revoked_at.is_none() && n.host.capabilities.takes_dispatch("library_install"))
+        .map(|n| (n.id.as_str(), n.name.as_str()))
+        .collect();
+    if !installers.is_empty() {
+        Field::new("Install on")
+            .help("None chosen: the nodes that already have it. Saving also keeps a copy in the library.")
+            .choices(ui, &mut b.targets, &installers);
+    }
+    disclosure(
+        ui,
+        "more",
+        ("More options", "Fewer options"),
+        b.import.is_some(),
+        |ui| more_ui(ui, model, b),
+    );
+}
+
+/// A draft written by a node from a brief, or a builtin to start from.
+fn draft_ui(ui: &mut egui::Ui, model: &Model, b: &mut Builder, data: &Data) {
+    let p = palette(ui.ctx());
+    let again = !(b.profile.name.is_empty() && b.profile.prompt.is_empty());
+    let mut draft = false;
+    let (drafting, ready) = (b.drafting, !b.drafting && !b.brief.trim().is_empty());
+    Field::new("Brief")
+        .hint("Patch vulnerable npm deps")
+        .help("A node drafts the profile from this. Nothing is saved until you save.")
+        .area_with(ui, &mut b.brief, 3, |ui, _| {
+            let label = if again { "Redraft" } else { "Draft" };
+            draft = ui
+                .add_enabled_ui(ready, |ui| {
+                    kit::ghost_button(ui, &icons::label(icons::SPARKLE, label))
+                })
+                .inner
+                .clicked();
+            if drafting {
+                ui.spinner();
+                ui.label(RichText::new("Waiting for a node").color(p.muted));
+            }
+        });
+    let providers: Vec<(&str, &str)> = std::iter::once(("", "Routed provider"))
+        .chain(
+            data.providers
+                .iter()
+                .filter(|x| x.factory)
+                .map(|x| (x.id.as_str(), x.name.as_str())),
+        )
+        .collect();
+    let builtins: Vec<(&str, String)> = kls_engine::catalogue::profiles()
+        .iter()
+        .filter(|p| p.is_worker())
+        .map(|p| {
+            let label = if p.display_name.is_empty() {
+                p.name.clone()
+            } else {
+                format!("{} · {}", p.name, p.display_name)
+            };
+            (p.name.as_str(), label)
+        })
+        .collect();
+    let mut seed = false;
+    row(ui, 260.0, 2, |ui, i| {
+        if i == 0 {
+            Field::new("Draft with").select(ui, &mut b.draft_provider, &providers);
+        } else {
+            seed = Field::new("Start from a builtin")
+                .hint("Choose an agent")
+                .help("Takes its settings, and fills only the texts that are empty.")
+                .select(ui, &mut b.builtin, &builtins)
+                .changed();
+        }
+    });
+    if seed && let Some(s) = kls_engine::catalogue::profile(&b.builtin) {
+        b.seed(s);
+    }
+    if draft {
+        b.drafting = true;
+        let (brief, prov, slot) = (b.brief.clone(), b.draft_provider.clone(), b.slot.clone());
+        model.act(move |m| async move {
+            let pr = (!prov.is_empty()).then_some(prov.as_str());
+            let r = v::draft_agent(m.core(), &brief, pr, DRAFT_TIMEOUT_MS)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            *slot.lock().unwrap() = Some(r);
+            m.egui_ctx().request_repaint();
+            Ok(None)
+        });
+    }
+}
+
+/// Palette, avatar, files, and the agent as text.
+fn more_ui(ui: &mut egui::Ui, model: &Model, b: &mut Builder) {
+    let p = palette(ui.ctx());
+    let head = |ui: &mut egui::Ui, text: &str| {
+        ui.label(weight(text, 500.0).size(13.0).color(p.text));
+    };
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        head(ui, "Palette");
+        ui.horizontal(|ui| palette_ui(ui, &mut b.spec.spec.palette));
+    });
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        head(ui, "Avatar");
+        ui.horizontal(|ui| {
+            let pr = &b.profile;
+            avatar_tile(ui, &pr.name, 32.0);
+            let state = if pr.avatar_svg.is_empty() {
+                "Initials"
+            } else {
+                "SVG set"
+            };
+            ui.label(RichText::new(state).color(p.muted));
+            if b.avatar_busy {
+                ui.spinner();
+            } else if ui
+                .add_enabled_ui(v::valid_name(&pr.name), |ui| {
+                    kit::ghost_button(ui, &icons::label(icons::SPARKLE, "Draw"))
+                })
+                .inner
+                .clicked()
+            {
+                b.draw_avatar(model);
+            }
+            help_line(ui, "A node draws it, up to 5 an hour.", p.muted);
+        });
+    });
+    disclosure(ui, "svg", ("Show SVG", "Hide SVG"), false, |ui| {
+        Field::new("Avatar SVG")
+            .mono()
+            .area(ui, &mut b.profile.avatar_svg, 4);
+    });
+    b.files.ui(ui, model, &b.profile.id);
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 6.0;
+        head(ui, "As text");
+        ui.horizontal_wrapped(|ui| {
+            if kit::ghost_button(ui, &icons::label(icons::FILE_TEXT, "Copy as Markdown")).clicked()
+            {
+                ui.ctx().copy_text(markdown::to_markdown(
+                    &b.profile,
+                    &b.tools,
+                    &b.spec.meta_json(),
+                ));
+            }
+            if kit::ghost_button(ui, &icons::label(icons::CODE, "Copy as belai JSON")).clicked() {
+                let json = serde_json::to_string_pretty(&b.belai_profile());
+                ui.ctx().copy_text(json.unwrap_or_default());
+            }
+            if b.import.is_none()
+                && kit::ghost_button(ui, &icons::label(icons::UPLOAD_SIMPLE, "Import Markdown"))
+                    .clicked()
+            {
+                b.import = Some(String::new());
+            }
+        });
+    });
+    let Some(text) = b.import.as_mut() else {
+        return;
+    };
+    Field::new("Markdown")
+        .mono()
+        .help("Replaces what is in the form. It needs front matter with a name.")
+        .area(ui, text, 6);
+    let text = text.clone();
+    ui.horizontal(|ui| {
+        if kit::ghost_button(ui, &icons::label(icons::CHECK, "Import")).clicked() {
+            match markdown::from_markdown(&text) {
+                Some(got) => b.imported(got),
+                None => model.notify(Notice::Error(
+                    "Not an agent: front matter with a name".into(),
+                )),
+            }
+        } else if kit::ghost_button(ui, "Cancel import").clicked() {
+            b.import = None;
+        }
+    });
+}
+
+/// Four swatches, or as many as are stored.
+fn palette_ui(ui: &mut egui::Ui, colors: &mut Vec<String>) {
+    let mut set = None;
+    for i in 0..colors.len().max(4) {
+        let now = colors.get(i).and_then(|c| hex_color(c));
+        let mut rgb = now.map_or([128; 3], |x| [x.r(), x.g(), x.b()]);
+        if ui.color_edit_button_srgb(&mut rgb).changed() {
+            set = Some((i, format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])));
+        }
+    }
+    if let Some((i, c)) = set {
+        match colors.get_mut(i) {
+            Some(old) => *old = c,
+            None => colors.push(c),
+        }
+        note_edit(ui.ctx());
+    }
+    if !colors.is_empty() && kit::ghost_button(ui, "Clear").clicked() {
+        colors.clear();
+        note_edit(ui.ctx());
     }
 }
 
@@ -1506,16 +1577,6 @@ fn new_crew() -> Crew {
         process: "sequential".into(),
         ..Default::default()
     }
-}
-
-/// Outline button in gold (the builder's draft action).
-fn gold_outline_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    let p = palette(ui.ctx());
-    ui.add(
-        egui::Button::new(RichText::new(text).color(p.gold_text).strong())
-            .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::new(1.0, p.gold)),
-    )
 }
 
 /// Builder side checks: `(is_warning, text)`; an error blocks saving.
@@ -1869,5 +1930,92 @@ mod tests {
                 assert_ne!(ink(&p, dark, bg), bg);
             }
         }
+    }
+
+    fn show(mut add: impl FnMut(&mut egui::Ui)) {
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| add(ui));
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    fn agent() -> AgentProfile {
+        AgentProfile {
+            id: "a1".into(),
+            name: "patcher".into(),
+            prompt: "Patch.\n".into(),
+            provider: "gone".into(),
+            tools: vec!["Read".into(), "Bash".into()],
+            meta_json: r##"{"mode":"worker","kanban":{"lists":["backlog"],"labels":["x"],"lease":"90s"},"budget":{"max_wall_per_item":"2h"},"palette":["#111111","#222222","#333333","#444444","#555555"]}"##.into(),
+            version: 3,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn opening_and_saving_an_agent_changes_nothing() {
+        let was = agent();
+        let mut b = Builder::new(was.clone());
+        show(|ui| {
+            b.spec.mode_ui(ui);
+            for (s, _) in spec::Section::ALL {
+                ui.push_id(s as u8, |ui| b.spec.ui(ui, s));
+            }
+            // Five colours stay five.
+            palette_ui(ui, &mut b.spec.spec.palette);
+        });
+        let saved = b.to_save();
+        let json = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+        let stored = kls_engine::catalogue::ProfileSpec::parse(&was.meta_json).to_json();
+        assert_eq!(json(&saved.meta_json), json(&stored));
+        assert_eq!(
+            AgentProfile {
+                meta_json: was.meta_json.clone(),
+                ..saved
+            },
+            was
+        );
+        assert_eq!(b.leftover(&b.content()), Leftover::Nothing);
+    }
+
+    #[test]
+    fn closing_keeps_edits_as_the_draft() {
+        let mut b = Builder::new(agent());
+        b.profile.prompt.push_str("More.");
+        assert_eq!(b.leftover(&b.content()), Leftover::Keep);
+        // Autosaved, then undone by hand: nothing is left to continue.
+        b.saved_json = b.content();
+        b.profile.prompt = agent().prompt;
+        assert_eq!(b.leftover(&b.content()), Leftover::Clear);
+
+        let saved = offers::Saved::parse(&Builder::new(agent()).content()).unwrap();
+        let b = Builder::restore(saved);
+        assert_eq!(b.leftover(&b.content()), Leftover::Clear);
+        let b = Builder::new(AgentProfile::default());
+        assert_eq!(b.leftover(&b.content()), Leftover::Nothing);
+    }
+
+    #[test]
+    fn opening_a_crew_changes_nothing() {
+        let was = Crew {
+            name: "night".into(),
+            process: "relay".into(),
+            members: vec![
+                CrewMember {
+                    agent: "gone".into(),
+                    role: "lead".into(),
+                    model: "x/y".into(),
+                    count: 12,
+                },
+                CrewMember::default(),
+            ],
+            ..Default::default()
+        };
+        let mut c = was.clone();
+        show(|ui| crew_fields(ui, &mut c, &Data::default()));
+        assert_eq!(c, was);
     }
 }
