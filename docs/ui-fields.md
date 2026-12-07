@@ -31,6 +31,14 @@ Every form in the desktop app uses the fields in `crates/kls-ui/src/kit/field.rs
 - A dialog has one main action, named with a verb. Its footer says what will happen, or what is missing while the action is off.
 - Esc, Cancel and X close a dialog. A click outside closes it only while nothing in it has been edited. Esc closes an open dropdown first.
 
+## Settings
+
+The Settings screen is built from `config::sections()` in `kls-core/src/audit/config.rs`. A setting's kind picks its control, so a new setting needs no UI code. Keep the unit out of the label and give it as `.unit("minutes")`; `.step()` sets how far - and + move, and `.hint()` gives an example for an empty box.
+
+- Each section is its own page. Edits on several pages are saved together.
+- The theme, the chat webhook and the Kanban token are stored at once, not by Save.
+- Search looks at labels, keys and help, from the start of a word.
+
 ## Checking by eye
 
 - `cargo run -p kls-ui --example fields` shows every field and its states.

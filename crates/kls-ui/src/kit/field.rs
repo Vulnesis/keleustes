@@ -254,6 +254,7 @@ pub struct Field<'a> {
     hint: String,
     icon: &'a str,
     mono: bool,
+    tip: &'a str,
     width: Option<f32>,
     fallback: String,
     limit: Option<Limit>,
@@ -334,6 +335,12 @@ impl<'a> Field<'a> {
         self.mono = true;
         self
     }
+    /// Extra detail on hovering the label, for what is not needed to fill
+    /// the field in (a setting's key).
+    pub fn tip(mut self, tip: &'a str) -> Self {
+        self.tip = tip;
+        self
+    }
     pub fn width(mut self, width: f32) -> Self {
         self.width = Some(width);
         self
@@ -401,6 +408,9 @@ impl<'a> Field<'a> {
                     ui.spacing_mut().interact_size.y = 18.0;
                     let l = ui.label(weight(self.label, 500.0).size(13.0).color(p.text));
                     label_id = Some(l.id);
+                    if !self.tip.is_empty() {
+                        l.on_hover_text(self.tip);
+                    }
                     if self.optional {
                         ui.label(RichText::new("optional").size(13.0).color(p.muted));
                     }

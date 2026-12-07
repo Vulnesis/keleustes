@@ -361,6 +361,22 @@ fn big_button(p: &crate::theme::Palette, text: &str, kind: Kind) -> egui::Button
         .wrap_mode(egui::TextWrapMode::Extend)
 }
 
+/// The 36px buttons of a dialog's footer, for pages with a form on them.
+pub fn go_button(ui: &mut Ui, text: &str, ready: bool) -> Response {
+    let p = palette(ui.ctx());
+    ui.add_enabled(ready, big_button(&p, text, Kind::of(false, ready)))
+}
+
+pub fn danger_button(ui: &mut Ui, text: &str, ready: bool) -> Response {
+    let p = palette(ui.ctx());
+    ui.add_enabled(ready, big_button(&p, text, Kind::of(true, ready)))
+}
+
+pub fn plain_button(ui: &mut Ui, text: &str, ready: bool) -> Response {
+    let p = palette(ui.ctx());
+    ui.add_enabled(ready, big_button(&p, text, Kind::Ghost))
+}
+
 /// "Delete this?" with a red action. `body` says what is lost and may add a
 /// reason field.
 pub fn confirm(

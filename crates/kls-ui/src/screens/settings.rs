@@ -5,11 +5,13 @@
 use crate::fmt;
 use crate::icons;
 use crate::kit;
+use crate::kit::dialog::{self, Act, Dialog, Foot};
+use crate::kit::field::{self, Num, Sep};
 use crate::loader::Loader;
 use crate::model::{Model, Notice};
 use crate::theme;
 use egui::{Align, Color32, Frame, Layout, Margin, RichText, Stroke, Ui, vec2};
-use kls_core::audit::config::{self, Field, Kind, Saved, SettingsDoc, SettingsError};
+use kls_core::audit::config::{self, Field, Kind, Saved, Section, SettingsDoc, SettingsError};
 use kls_core::board::model::FactoryControl;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -24,11 +26,17 @@ const CONTROL: &str = "__control";
 pub const STOP_FROM_TRAY: &str = "control:stop";
 const YAML: &str = "__yaml";
 const PROJECTS: &str = "__projects";
+const HARNESS: &str = "__harness";
+
+/// The node work runs on: `any`, or `node:<id>`.
+const RUN_ON: &str = "hosts.run_on";
+/// Text settings that are words, not paths, ids or code.
+const PROSE: &[&str] = &[kls_core::settings::SERVER_NAME];
 
 /// Space between panels.
 const GAP: f32 = 16.0;
 /// Narrowest field column.
-const FIELD_MIN: f32 = 260.0;
+const FIELD_MIN: f32 = 240.0;
 
 #[derive(Clone, Default)]
 struct Data {
@@ -50,8 +58,10 @@ enum Outcome {
 pub struct Screen {
     data: Loader<Data>,
     section: String,
-    /// Scroll the selected section's card into view on the next frame.
-    scroll_to: bool,
+    /// The search over every setting.
+    find: String,
+    /// Models the providers list, and (id, name) of the joined nodes.
+    pickers: Loader<Pickers>,
     /// Edited values (canonical), by key.
     draft: BTreeMap<String, Value>,
     /// Text being typed for text-like fields, by key.
@@ -96,6 +106,8 @@ pub struct Screen {
     kanban: Loader<KanbanView>,
 }
 
+type Pickers = (Vec<String>, Vec<(String, String)>);
+
 type KanbanView = (
     kls_core::board::kanban::Status,
     Vec<kls_core::board::kanban::ConflictRow>,
@@ -113,7 +125,24 @@ impl Screen {
         Self {
             data,
             section: config::sections()[0].id.to_string(),
-            scroll_to: false,
+            find: String::new(),
+            pickers: Loader::new(model, &["budget.provider", "node."], |core| async move {
+                let mut models = Vec::new();
+                for p in core.store().providers().await? {
+                    for m in &p.models {
+                        models.push(format!("{}/{m}", p.id));
+                    }
+                }
+                let nodes = core.store().nodes().await?;
+                Ok((
+                    models,
+                    nodes
+                        .into_iter()
+                        .filter(|n| n.revoked_at.is_none())
+                        .map(|n| (n.id, n.name))
+                        .collect(),
+                ))
+            }),
             draft: BTreeMap::new(),
             text: BTreeMap::new(),
             errors: BTreeMap::new(),
@@ -179,10 +208,12 @@ impl Screen {
             self.section = PROJECTS.into();
         } else if id == "yaml" {
             self.section = YAML.into();
+        } else if id == "harness" {
+            self.section = HARNESS.into();
         } else {
             return;
         }
-        self.scroll_to = true;
+        self.find.clear();
     }
 
     fn discard(&mut self) {
@@ -293,6 +324,12 @@ impl Screen {
         }
 
         kit::page_header(ui, icons::GEAR_SIX, "Settings", |ui| {
+            if kit::ghost_button(ui, &icons::label(icons::EXPORT, "Export YAML"))
+                .on_hover_text("Write to the data folder and copy")
+                .clicked()
+            {
+                export_yaml(model);
+            }
             if kit::ghost_button(ui, &icons::label(icons::SCROLL, "Changes"))
                 .on_hover_text("Setting changes in the audit ledger")
                 .clicked()
@@ -308,26 +345,25 @@ impl Screen {
             .on_hover_text(format!("As of {}", fmt::when(doc.as_of)));
         });
 
-        let wide = ui.available_width() >= 200.0 + GAP + 520.0;
+        let pages = self.pages();
+        let wide = ui.available_width() >= 220.0 + GAP + 520.0;
         if wide {
             egui::Panel::left("settings_nav")
                 .resizable(false)
-                .exact_size(240.0)
+                .show_separator_line(false)
+                .exact_size(236.0)
                 .frame(Frame::NONE.inner_margin(Margin {
                     left: 0,
                     right: GAP as i8,
                     top: 0,
                     bottom: 0,
                 }))
-                .show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("settings_nav_scroll")
-                        .show(ui, |ui| self.nav_ui(ui, &data.control));
-                });
+                .show(ui, |ui| self.nav_ui(ui, &pages, &data.control));
         }
 
         egui::Panel::bottom("settings_save")
             .resizable(false)
+            .show_separator_line(false)
             .frame(Frame::NONE.inner_margin(Margin {
                 left: 0,
                 right: 0,
@@ -339,135 +375,131 @@ impl Screen {
         egui::CentralPanel::default()
             .frame(Frame::NONE)
             .show(ui, |ui| {
+                if !wide {
+                    self.nav_small(ui, &pages);
+                    ui.add_space(12.0);
+                }
                 egui::ScrollArea::vertical()
-                    .id_salt("settings_cards")
+                    // Each section starts at its top.
+                    .id_salt(("settings_page", &self.section))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        if !wide {
-                            self.nav_pills(ui, &data.control);
-                            ui.add_space(12.0);
-                        }
-                        for s in config::sections() {
-                            let on = self.section == s.id;
-                            let rect = ui
-                                .scope(|ui| {
-                                    kit::section(
-                                        ui,
-                                        section_icon(s.id),
-                                        s.title,
-                                        on,
-                                        |ui| {
-                                            ui.label(RichText::new(icons::INFO).color(pal.muted))
-                                                .on_hover_text(s.desc);
-                                            if s.id == "budgets"
-                                                && kit::ghost_button(
-                                                    ui,
-                                                    &icons::label(
-                                                        icons::ARROW_SQUARE_OUT,
-                                                        "Budgets",
-                                                    ),
-                                                )
-                                                .clicked()
-                                            {
-                                                model.go(crate::Screen::Budgets, None);
-                                            }
-                                        },
-                                        |ui| {
-                                            self.fields_ui(ui, model, s.fields, &doc);
-                                            if s.id == "notifications" {
-                                                self.chat_ui(ui, model);
-                                            }
-                                            if s.id == "kanban" {
-                                                self.kanban_ui(ui, model);
-                                            }
-                                        },
-                                    );
-                                })
-                                .response
-                                .rect;
-                            self.maybe_scroll(ui, s.id, rect);
-                            ui.add_space(14.0);
-                        }
-                        let rect = ui
-                            .scope(|ui| {
-                                kit::section(
-                                    ui,
-                                    icons::POWER,
-                                    "Control",
-                                    self.section == CONTROL || data.control.stopped,
-                                    |ui| {
-                                        ui.label(RichText::new(icons::INFO).color(pal.muted))
-                                            .on_hover_text(
-                                                "Applies at once, tells every node, and is recorded in the ledger",
-                                            );
-                                    },
-                                    |ui| self.control_ui(ui, model, &data.control, data.mode),
-                                );
-                            })
-                            .response
-                            .rect;
-                        self.maybe_scroll(ui, CONTROL, rect);
-                        ui.add_space(14.0);
-                        let rect = ui
-                            .scope(|ui| {
-                                kit::section(
-                                    ui,
-                                    icons::FOLDER,
-                                    "Project overrides",
-                                    self.section == PROJECTS,
-                                    |ui| {
-                                        ui.label(RichText::new(icons::INFO).color(pal.muted))
-                                            .on_hover_text(
-                                                "belai settings for one directory on one node. Sent to the node (it needs --web-project-settings), recorded in the ledger.",
-                                            );
-                                    },
-                                    |ui| self.projects.ui(ui, model),
-                                );
-                            })
-                            .response
-                            .rect;
-                        self.maybe_scroll(ui, PROJECTS, rect);
-                        ui.add_space(14.0);
-                        // Harness keys (harnesses.md): global, per harness, per key.
-                        if let Some(Ok(h)) = self.harness_keys.get() {
-                            kit::section(
-                                ui,
-                                icons::KEY,
-                                "Harness keys",
-                                false,
-                                |_| {},
-                                |ui| self.key_editor.ui(ui, model, &h.0, &h.1),
-                            );
-                            ui.add_space(14.0);
-                        }
-                        let rect = ui
-                            .scope(|ui| {
-                                kit::section(
-                                    ui,
-                                    icons::FILE_TEXT,
-                                    "YAML",
-                                    self.section == YAML,
-                                    |ui| {
-                                        ui.label(RichText::new(icons::INFO).color(pal.muted))
-                                            .on_hover_text(
-                                                "kind: FactorySettings. An import is a whole document: keys it leaves out reset to default.",
-                                            );
-                                    },
-                                    |ui| self.yaml_ui(ui, model, doc.revision),
-                                );
-                            })
-                            .response
-                            .rect;
-                        self.maybe_scroll(ui, YAML, rect);
-                        ui.add_space(8.0);
+                        kit::card(ui).inner_margin(24).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            self.page_ui(ui, model, &doc, &data);
+                        });
                     });
             });
+        // Over any section: the tray can ask for the stop.
+        self.control_confirm(ui.ctx(), model, data.mode);
     }
 
-    fn maybe_scroll(&mut self, ui: &mut Ui, id: &str, rect: egui::Rect) {
-        if self.scroll_to && self.section == id {
-            ui.scroll_to_rect(rect, Some(Align::TOP));
-            self.scroll_to = false;
+    /// Every entry of the list: the document's sections, then the rest.
+    fn pages(&self) -> Vec<Page> {
+        let mut out: Vec<Page> = config::sections()
+            .into_iter()
+            .map(|s| Page {
+                id: s.id,
+                title: s.title,
+                words: s
+                    .fields
+                    .iter()
+                    .flat_map(|f| [f.label, f.key, f.help, f.head])
+                    .chain([s.title, s.desc])
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_lowercase(),
+                dirty: self.dirty_in(s.fields),
+            })
+            .collect();
+        for (id, title, words) in [
+            (
+                CONTROL,
+                "Control",
+                "control pause stop resume kill switch a2a blackout",
+            ),
+            (
+                PROJECTS,
+                "Project overrides",
+                "project overrides directory node belai",
+            ),
+            (
+                HARNESS,
+                "Harness keys",
+                "harness keys vault claude codex gemini",
+            ),
+            (YAML, "YAML", "yaml import export file"),
+        ] {
+            out.push(Page {
+                id,
+                title,
+                words: words.into(),
+                dirty: 0,
+            });
+        }
+        out
+    }
+
+    fn page_ui(&mut self, ui: &mut Ui, model: &Model, doc: &SettingsDoc, data: &Data) {
+        ui.spacing_mut().item_spacing.y = field::GAP;
+        let id = self.section.clone();
+        match id.as_str() {
+            CONTROL => {
+                heading(
+                    ui,
+                    "Control",
+                    "Applies at once, tells every node, and is recorded in the ledger.",
+                );
+                self.control_ui(ui, model, &data.control, data.mode);
+            }
+            PROJECTS => {
+                heading(
+                    ui,
+                    "Project overrides",
+                    "belai settings for one directory on one node. Sent to the node (it needs --web-project-settings) and recorded in the ledger.",
+                );
+                self.projects.ui(ui, model);
+            }
+            HARNESS => {
+                heading(
+                    ui,
+                    "Harness keys",
+                    "Which vault keys a coding agent other than belai may use.",
+                );
+                match self.harness_keys.get() {
+                    Some(Ok(h)) => self.key_editor.ui(ui, model, &h.0, &h.1),
+                    Some(Err(e)) => {
+                        ui.colored_label(theme::palette(ui.ctx()).red, e);
+                    }
+                    None => {
+                        ui.spinner();
+                    }
+                }
+            }
+            YAML => {
+                heading(
+                    ui,
+                    "YAML",
+                    "The settings as one document. An import is whole: keys it leaves out go back to their default.",
+                );
+                self.yaml_ui(ui, model, doc.revision);
+            }
+            _ => {
+                let Some(s) = config::sections().into_iter().find(|s| s.id == id) else {
+                    return;
+                };
+                heading(ui, s.title, s.desc);
+                if s.id == "budgets"
+                    && kit::ghost_button(ui, &icons::label(icons::ARROW_SQUARE_OUT, "Open Budgets"))
+                        .clicked()
+                {
+                    model.go(crate::Screen::Budgets, None);
+                }
+                self.fields_ui(ui, model, s, doc);
+                if s.id == "kanban" {
+                    self.kanban_ui(ui, model);
+                }
+            }
         }
     }
 
@@ -479,183 +511,135 @@ impl Screen {
             .count()
     }
 
-    /// The section list (wide layout).
-    fn nav_ui(&mut self, ui: &mut Ui, control: &FactoryControl) {
-        let pal = theme::palette(ui.ctx());
-        kit::card(ui).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for s in config::sections() {
-                let dirty = self.dirty_in(s.fields);
-                if nav_row(
-                    ui,
-                    section_icon(s.id),
-                    s.title,
-                    dirty,
-                    self.section == s.id,
-                    None,
-                )
-                .clicked()
-                {
-                    self.section = s.id.into();
-                    self.scroll_to = true;
-                }
-            }
-            let (icon, color) = if control.stopped {
-                (icons::STOP, Some(pal.red))
-            } else {
-                (icons::POWER, None)
-            };
-            if nav_row(ui, icon, "Control", 0, self.section == CONTROL, color).clicked() {
-                self.section = CONTROL.into();
-                self.scroll_to = true;
-            }
-            if nav_row(
-                ui,
-                icons::FOLDER,
-                "Project overrides",
-                0,
-                self.section == PROJECTS,
-                None,
-            )
-            .clicked()
-            {
-                self.section = PROJECTS.into();
-                self.scroll_to = true;
-            }
-            if nav_row(ui, icons::FILE_TEXT, "YAML", 0, self.section == YAML, None).clicked() {
-                self.section = YAML.into();
-                self.scroll_to = true;
-            }
-        });
-    }
-
-    /// The section list as wrapped pills (narrow layout).
-    fn nav_pills(&mut self, ui: &mut Ui, control: &FactoryControl) {
-        let pal = theme::palette(ui.ctx());
-        ui.horizontal_wrapped(|ui| {
-            let mut entries: Vec<(&str, String, usize, Option<Color32>)> = config::sections()
+    fn find_ui(&mut self, ui: &mut Ui, pages: &[Page]) {
+        if kit::field::Field::search("Find a setting")
+            .text(ui, &mut self.find)
+            .changed()
+            && !pages
                 .iter()
-                .map(|s| (s.id, s.title.to_string(), self.dirty_in(s.fields), None))
-                .collect();
-            entries.push((
-                CONTROL,
-                "Control".into(),
-                0,
-                control.stopped.then_some(pal.red),
-            ));
-            entries.push((PROJECTS, "Project overrides".into(), 0, None));
-            entries.push((YAML, "YAML".into(), 0, None));
-            for (id, title, dirty, color) in entries {
-                let text = if dirty > 0 {
-                    format!("{title} • {dirty}")
-                } else {
-                    title
-                };
-                let r = if self.section == id {
-                    kit::chip_filled(ui, &text)
-                } else {
-                    kit::chip(ui, &text, color.unwrap_or(pal.text))
-                };
-                if ui
-                    .interact(r.rect, r.id.with("nav"), egui::Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    self.section = id.into();
-                    self.scroll_to = true;
+                .any(|p| p.id == self.section && p.has(&self.find))
+            && let Some(p) = pages.iter().find(|p| p.has(&self.find))
+        {
+            self.section = p.id.into();
+        }
+    }
+
+    /// The search box and section list (wide layout).
+    fn nav_ui(&mut self, ui: &mut Ui, pages: &[Page], control: &FactoryControl) {
+        let pal = theme::palette(ui.ctx());
+        self.find_ui(ui, pages);
+        ui.add_space(8.0);
+        egui::ScrollArea::vertical()
+            .id_salt("settings_nav_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for p in pages {
+                    let stopped = p.id == CONTROL && control.stopped;
+                    let note = if stopped {
+                        ("Stopped".to_string(), pal.red)
+                    } else if p.dirty > 0 {
+                        (p.dirty.to_string(), pal.gold_text)
+                    } else {
+                        (String::new(), pal.muted)
+                    };
+                    if nav_row(ui, p.title, &note, self.section == p.id, p.has(&self.find))
+                        .clicked()
+                    {
+                        self.section = p.id.into();
+                    }
                 }
+                if !pages.iter().any(|p| p.has(&self.find)) {
+                    ui.add_space(8.0);
+                    field::help_line(ui, "No setting matches. Try a shorter word.", pal.muted);
+                }
+            });
+    }
+
+    /// The search box and a section dropdown (narrow layout).
+    fn nav_small(&mut self, ui: &mut Ui, pages: &[Page]) {
+        field::row(ui, 220.0, 2, |ui, i| {
+            if i == 0 {
+                self.find_ui(ui, pages);
+                return;
             }
+            let shown: Vec<(&str, String)> = pages
+                .iter()
+                .filter(|p| p.has(&self.find) || p.id == self.section)
+                .map(|p| {
+                    let n = p.dirty;
+                    let t = p.title;
+                    (
+                        p.id,
+                        if n > 0 {
+                            format!("{t} ({n} changed)")
+                        } else {
+                            t.to_string()
+                        },
+                    )
+                })
+                .collect();
+            kit::field::Field::bare("Section").select(ui, &mut self.section, &shown);
         });
     }
 
-    /// The sticky save bar: unsaved count, Export YAML, Discard, Save.
+    /// The sticky save bar: what is unsaved, Discard, Save.
     fn save_bar(&mut self, ui: &mut Ui, model: &Model, doc: &SettingsDoc) {
         let pal = theme::palette(ui.ctx());
-        let unsaved = self.draft.len();
-        let invalid = self.errors.len();
+        let (unsaved, invalid) = (self.draft.len(), self.errors.len());
         let edge = if unsaved > 0 || invalid > 0 {
             pal.gold_edge
         } else {
             pal.line
         };
         Frame::new()
-            .fill(pal.panel2)
+            .fill(pal.panel)
             .stroke(Stroke::new(1.0, edge))
             .inner_margin(Margin::symmetric(16, 12))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    if unsaved == 0 && invalid == 0 {
-                        ui.label(
-                            RichText::new(icons::label(icons::CHECK, "No unsaved changes"))
-                                .size(13.0)
-                                .color(pal.muted),
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.set_height(field::HEIGHT);
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let can_save = unsaved > 0 && invalid == 0 && !self.saving;
+                    if dialog::go_button(ui, &icons::label(icons::CHECK, "Save"), can_save)
+                        .clicked()
+                    {
+                        self.save(model, doc.revision);
+                    }
+                    if dialog::plain_button(ui, "Discard", unsaved > 0 || invalid > 0).clicked() {
+                        self.discard();
+                        self.message = None;
+                    }
+                    if self.saving {
+                        ui.spinner();
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let (text, color) = match &self.message {
+                            Some((ok, m)) if unsaved == 0 || !ok => {
+                                (m.clone(), if *ok { pal.green } else { pal.red })
+                            }
+                            _ => (
+                                save_line(unsaved, invalid, self.rebased),
+                                if invalid > 0 {
+                                    pal.red
+                                } else if unsaved > 0 {
+                                    pal.text
+                                } else {
+                                    pal.muted
+                                },
+                            ),
+                        };
+                        ui.add(
+                            egui::Label::new(RichText::new(text).size(13.0).color(color)).wrap(),
                         )
                         .on_hover_text(format!(
-                            "Saved · revision {} · as of {}",
+                            "Revision {}, as of {}",
                             doc.revision,
                             fmt::when(doc.as_of)
                         ));
-                    } else {
-                        ui.label(
-                            RichText::new(format!(
-                                "{unsaved} unsaved change{}",
-                                if unsaved == 1 { "" } else { "s" }
-                            ))
-                            .size(13.0)
-                            .strong()
-                            .color(pal.gold_text),
-                        );
-                        if invalid > 0 {
-                            ui.colored_label(
-                                pal.red,
-                                icons::label(icons::WARNING, &format!("{invalid} invalid")),
-                            );
-                        }
-                    }
-                    if self.rebased {
-                        ui.colored_label(
-                            pal.amber,
-                            icons::label(icons::ARROWS_CLOCKWISE, "Rebased"),
-                        )
-                        .on_hover_text("Saved elsewhere; your edits sit on the new values");
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let can_save = unsaved > 0 && self.errors.is_empty() && !self.saving;
-                        let save = ui
-                            .add_enabled_ui(can_save, |ui| {
-                                theme::primary_button(ui, &icons::label(icons::CHECK, "Save"))
-                            })
-                            .inner;
-                        if save.clicked() {
-                            self.save(model, doc.revision);
-                        }
-                        let can_discard = unsaved > 0 || !self.errors.is_empty();
-                        if ui
-                            .add_enabled_ui(can_discard, |ui| {
-                                kit::ghost_button(ui, &icons::label(icons::X, "Discard"))
-                            })
-                            .inner
-                            .clicked()
-                        {
-                            self.discard();
-                            self.message = None;
-                        }
-                        if kit::ghost_button(ui, &icons::label(icons::EXPORT, "Export YAML"))
-                            .on_hover_text("Write to the data folder and copy")
-                            .clicked()
-                        {
-                            export_yaml(model);
-                        }
-                        if self.saving {
-                            ui.spinner();
-                        }
                     });
                 });
-                if let Some((ok, m)) = &self.message {
-                    ui.colored_label(if *ok { pal.green } else { pal.red }, m);
-                }
             });
     }
 
@@ -708,184 +692,231 @@ impl Screen {
         });
     }
 
-    /// A section's fields in as many columns as fit.
-    fn fields_ui(
-        &mut self,
-        ui: &mut Ui,
-        model: &Model,
-        fields: &'static [Field],
-        doc: &SettingsDoc,
-    ) {
-        kit::Grid::new(FIELD_MIN)
-            .gap(14.0)
-            .show(ui, fields.len(), |ui, i, w| {
-                self.field_ui(ui, model, &fields[i], doc, w);
-            });
+    /// A field's value as edited, else as stored.
+    fn now(&self, doc: &SettingsDoc, key: &str) -> Value {
+        self.draft
+            .get(key)
+            .or_else(|| doc.values.get(key))
+            .cloned()
+            .unwrap_or(Value::Null)
     }
 
-    /// The label row above a field: name, help, restart, undo.
-    fn field_label(&mut self, ui: &mut Ui, f: &'static Field, dirty: bool, name: bool) {
-        let pal = theme::palette(ui.ctx());
-        if name {
-            let color = if dirty { pal.gold_text } else { pal.muted };
-            let hover = if f.help.is_empty() {
-                f.key.to_string()
-            } else {
-                format!("{}\n{}", f.key, f.help)
-            };
-            ui.label(RichText::new(f.label).size(12.0).color(color))
-                .on_hover_text(hover);
-        }
-        if !f.help.is_empty() {
-            ui.label(RichText::new(icons::QUESTION).size(12.0).color(pal.muted))
-                .on_hover_text(f.help);
-        }
-        if config::PENDING.contains(&f.key) {
-            ui.label(RichText::new(icons::HOURGLASS).size(12.0).color(pal.amber))
-                .on_hover_text("Saved and audited; the engine applies it once wired");
-        }
-        if f.restart {
-            ui.label(
-                RichText::new(icons::ARROWS_CLOCKWISE)
-                    .size(12.0)
-                    .color(pal.amber),
-            )
-            .on_hover_text("Needs a restart");
-        }
-        if dirty
-            && ui
-                .small_button(icons::ARROW_CLOCKWISE)
-                .on_hover_text("Undo this change")
-                .clicked()
-        {
-            self.draft.remove(f.key);
-            self.text.remove(f.key);
-            self.errors.remove(f.key);
-        }
-    }
-
-    fn field_ui(
-        &mut self,
-        ui: &mut Ui,
-        model: &Model,
-        f: &'static Field,
-        doc: &SettingsDoc,
-        width: f32,
-    ) {
-        let pal = theme::palette(ui.ctx());
-        let server = doc.values.get(f.key).cloned().unwrap_or(Value::Null);
-        let current = self.draft.get(f.key).cloned().unwrap_or(server.clone());
-        let dirty = self.draft.contains_key(f.key);
-        let mut set: Option<Value> = None;
-        if f.kind == Kind::Bool {
-            ui.horizontal(|ui| {
-                let mut b = current.as_bool().unwrap_or(false);
-                let color = if dirty { pal.gold_text } else { pal.text };
-                if ui
-                    .checkbox(&mut b, RichText::new(f.label).size(14.0).color(color))
-                    .on_hover_text(f.key)
-                    .changed()
-                {
-                    set = Some(Value::Bool(b));
-                }
-                self.field_label(ui, f, dirty, false);
-            });
+    fn set(&mut self, doc: &SettingsDoc, key: &str, v: Value) {
+        if doc.values.get(key) == Some(&v) {
+            self.draft.remove(key);
         } else {
-            ui.horizontal(|ui| self.field_label(ui, f, dirty, true));
-            match f.kind {
-                Kind::ReadOnly => {
-                    ui.add(
-                        egui::Label::new(RichText::new(config::encode(&current)).monospace())
-                            .wrap(),
-                    );
+            self.draft.insert(key.to_string(), v);
+        }
+    }
+
+    fn undo(&mut self, key: &str) {
+        self.draft.remove(key);
+        self.text.remove(key);
+        self.errors.remove(key);
+    }
+
+    fn fields_ui(&mut self, ui: &mut Ui, model: &Model, s: &'static Section, doc: &SettingsDoc) {
+        // Nothing is posted while the chat channel is off, so the choice of
+        // events waits behind it. The address can be set or forgotten anyway.
+        let chat_off = self.now(doc, config::keys::CHAT).as_str() == Some("off");
+        let hide: &[&str] = if chat_off {
+            &[config::keys::CHAT_EVENTS]
+        } else {
+            &[]
+        };
+        for b in blocks(s, hide) {
+            match b {
+                Block::Head(t) => {
+                    ui.add_space(4.0);
+                    ui.label(field::weight(t, 600.0).size(15.0));
                 }
-                Kind::Enum if f.options.len() <= 3 => {
-                    let theme_key = f.key == config::keys::THEME;
-                    let cur = if theme_key {
-                        self.theme_pending
-                            .clone()
-                            .unwrap_or_else(|| current.as_str().unwrap_or("").to_string())
-                    } else {
-                        current.as_str().unwrap_or("").to_string()
-                    };
-                    if let Some(v) = segmented(ui, f.options, &cur, width) {
-                        if theme_key {
-                            if v != cur {
-                                self.save_theme(ui.ctx(), model, doc.revision, &v);
-                            }
-                        } else {
-                            set = Some(Value::String(v));
-                        }
+                Block::Wide(f) => {
+                    self.field_ui(ui, model, f, doc);
+                    if f.key == config::keys::CHAT {
+                        self.chat_ui(ui, model);
                     }
                 }
-                Kind::Enum => {
-                    let cur = current.as_str().unwrap_or("").to_string();
-                    let shown = f
+                Block::Grid(fields) => field::row(ui, FIELD_MIN, fields.len(), |ui, i| {
+                    self.field_ui(ui, model, fields[i], doc)
+                }),
+                Block::Tell(fields) => self.tell_ui(ui, &fields, doc),
+            }
+        }
+    }
+
+    /// The notices to show, as one choice over their separate switches.
+    fn tell_ui(&mut self, ui: &mut Ui, fields: &[&'static Field], doc: &SettingsDoc) {
+        let was: Vec<String> = fields
+            .iter()
+            .filter(|f| self.now(doc, f.key).as_bool() == Some(true))
+            .map(|f| f.key.to_string())
+            .collect();
+        let mut on = was.clone();
+        let opts: Vec<(&str, &str)> = fields.iter().map(|f| (f.key, f.label)).collect();
+        let help = fields
+            .iter()
+            .filter(|f| !f.help.is_empty())
+            .map(|f| format!("{}: {}", f.label, f.help))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let dirty = fields.iter().any(|f| self.draft.contains_key(f.key));
+        let out = kit::field::Field::new("Tell me about")
+            .help(help)
+            .changed(dirty)
+            .choices(ui, &mut on, &opts);
+        if out.undo {
+            for f in fields {
+                self.undo(f.key);
+            }
+        } else if out.changed() {
+            for f in fields {
+                let now = on.iter().any(|k| k == f.key);
+                if now != was.iter().any(|k| k == f.key) {
+                    self.set(doc, f.key, Value::Bool(now));
+                }
+            }
+        }
+    }
+
+    fn field_ui(&mut self, ui: &mut Ui, model: &Model, f: &'static Field, doc: &SettingsDoc) {
+        let server = doc.values.get(f.key).cloned().unwrap_or(Value::Null);
+        let current = self.now(doc, f.key);
+        let dirty = self.draft.contains_key(f.key) || self.errors.contains_key(f.key);
+        let pending = config::PENDING.contains(&f.key);
+        let mut help = f.help.to_string();
+        if pending {
+            // True for every key in PENDING: a core test holds the list to it.
+            help.push_str(if help.is_empty() { "" } else { " " });
+            help.push_str("Saved and recorded, but nothing reads it yet.");
+        }
+        let error = self.errors.get(f.key).map(|e| sentence(e));
+        let mut w = kit::field::Field::new(f.label)
+            .salt(f.key)
+            .tip(f.key)
+            .hint(f.hint)
+            .changed(dirty)
+            .mark(if pending {
+                "Not used yet"
+            } else if f.restart {
+                "Needs a restart"
+            } else {
+                ""
+            });
+        let control = control(f);
+        if control != Control::Number {
+            w = w.error(error.unwrap_or_default());
+        }
+        let out = match control {
+            Control::ReadOnly => {
+                w.mono().help(help).read_only(ui, &config::encode(&current));
+                return;
+            }
+            Control::Switch => {
+                let mut b = current.as_bool().unwrap_or(false);
+                let out = w.help(help).switch(ui, &mut b);
+                if out.changed() {
+                    self.set(doc, f.key, Value::Bool(b));
+                }
+                out
+            }
+            Control::Segments | Control::Select => {
+                let theme_key = f.key == config::keys::THEME;
+                let mut cur = current.as_str().unwrap_or("").to_string();
+                if theme_key && let Some(t) = &self.theme_pending {
+                    cur = t.clone();
+                }
+                let was = cur.clone();
+                w = w.fallback(cur.clone());
+                let out = if control == Control::Segments {
+                    let why = f
                         .options
                         .iter()
                         .find(|(v, _)| *v == cur)
-                        .map(|(_, l)| l.to_string())
-                        .unwrap_or(cur.clone());
-                    egui::ComboBox::from_id_salt(f.key)
-                        .selected_text(shown)
-                        .width(width)
-                        .show_ui(ui, |ui| {
-                            for (v, label) in f.options {
-                                if ui.selectable_label(cur == *v, *label).clicked() {
-                                    set = Some(Value::String(v.to_string()));
-                                }
-                            }
-                        });
-                }
-                _ => {
-                    let buf = self
-                        .text
-                        .entry(f.key.to_string())
-                        .or_insert_with(|| config::encode(&current));
-                    let hint = if f.default.is_empty() {
-                        "(empty)".to_string()
+                        .and_then(|(_, l)| l.split_once(": "))
+                        .map(|(_, why)| sentence(why));
+                    let help = [why.unwrap_or_default(), help]
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let opts: Vec<(&str, &str)> =
+                        f.options.iter().map(|(v, l)| (*v, short(l))).collect();
+                    w.help(help).segments(ui, &mut cur, &opts)
+                } else if f.key == RUN_ON {
+                    let opts = self.run_on_options();
+                    w.help(help).select(ui, &mut cur, &opts)
+                } else {
+                    w.help(help).select(ui, &mut cur, f.options)
+                };
+                if cur != was {
+                    if theme_key {
+                        self.save_theme(ui.ctx(), model, doc.revision, &cur);
                     } else {
-                        format!("default {}", f.default)
-                    };
-                    let mut edit = egui::TextEdit::singleline(buf)
-                        .hint_text(hint)
-                        .desired_width(width);
-                    if !matches!(f.kind, Kind::Str | Kind::StrList) {
-                        edit = edit.font(egui::TextStyle::Monospace);
+                        self.set(doc, f.key, Value::String(cur));
                     }
-                    let resp = ui.add(edit);
-                    if resp.changed() {
-                        match config::validate(f, &Value::String(buf.clone())) {
-                            Ok(v) => {
-                                self.errors.remove(f.key);
-                                set = Some(v);
-                            }
-                            Err(e) => {
-                                self.errors.insert(f.key.to_string(), e);
-                            }
+                }
+                out
+            }
+            Control::Text
+            | Control::Number
+            | Control::Model
+            | Control::Zone
+            | Control::Tags(_)
+            | Control::Percents => {
+                let (models, _) = self.pickers.get().and_then(Result::ok).unwrap_or_default();
+                let buf = self
+                    .text
+                    .entry(f.key.to_string())
+                    .or_insert_with(|| shown(&current));
+                w = w.help(help);
+                let out = match control {
+                    // Alone on its row it would stretch across the page.
+                    Control::Number => w.width(360.0).number(ui, buf, num(f)),
+                    Control::Model => w.mono().hint("provider/model").suggest(ui, buf, &models),
+                    Control::Zone => w.suggest(ui, buf, zones()),
+                    Control::Tags(sep) => w.tags_str(ui, buf, sep),
+                    Control::Percents => {
+                        let mut items = percents(buf);
+                        let out = w.tags(ui, &mut items, Sep::Comma);
+                        if out.changed() {
+                            *buf = from_percents(&items);
+                        }
+                        out
+                    }
+                    _ if PROSE.contains(&f.key) => w.text(ui, buf),
+                    _ => w.mono().text(ui, buf),
+                };
+                if out.changed() {
+                    match config::validate(f, &Value::String(buf.clone())) {
+                        Ok(v) => {
+                            self.errors.remove(f.key);
+                            self.set(doc, f.key, v);
+                        }
+                        Err(e) => {
+                            self.errors.insert(f.key.to_string(), e);
                         }
                     }
-                    if !resp.has_focus() && !self.errors.contains_key(f.key) && !dirty {
-                        // Follow the stored value when not being edited.
-                        *buf = config::encode(&server);
-                    }
+                } else if !out.has_focus() && !dirty {
+                    // Follow the stored value when not being edited.
+                    *buf = shown(&server);
                 }
+                out
             }
+        };
+        if out.undo {
+            self.undo(f.key);
         }
-        if let Some(v) = set {
-            if v == server {
-                self.draft.remove(f.key);
-            } else {
-                self.draft.insert(f.key.to_string(), v);
-            }
-        }
-        if let Some(e) = self.errors.get(f.key) {
-            ui.label(
-                RichText::new(format!("{} {e}", f.label))
-                    .size(12.0)
-                    .color(pal.red),
-            );
-        }
+    }
+
+    fn run_on_options(&self) -> Vec<(String, String)> {
+        let (_, nodes) = self.pickers.get().and_then(Result::ok).unwrap_or_default();
+        std::iter::once(("any".to_string(), "Any online node".to_string()))
+            .chain(
+                nodes
+                    .into_iter()
+                    .map(|(id, name)| (format!("node:{id}"), name)),
+            )
+            .collect()
     }
 
     fn control_ui(
@@ -897,98 +928,101 @@ impl Screen {
     ) {
         use kls_core::control::Mode;
         let pal = theme::palette(ui.ctx());
-        ui.label(RichText::new("Reason").size(12.0).color(pal.muted));
-        ui.add(
-            egui::TextEdit::singleline(&mut self.control_reason)
-                .hint_text("Reason")
-                .char_limit(kls_core::board::REASON_MAX)
-                .desired_width(360.0_f32.min(ui.available_width())),
-        )
-        .on_hover_text("Shown to nodes and recorded in the audit ledger");
-        ui.add_space(10.0);
+        let max = kls_core::board::REASON_MAX;
+        let long = self.control_reason.chars().count() > max;
+        kit::field::Field::new("Reason")
+            .optional()
+            .width(520.0)
+            .help("Shown to nodes and recorded in the audit ledger.")
+            .error(if long {
+                format!("At most {max} characters.")
+            } else {
+                String::new()
+            })
+            .text(ui, &mut self.control_reason);
+
+        ui.label(field::weight("Factory", 600.0).size(15.0));
         ui.horizontal_wrapped(|ui| {
-            let chip = match mode {
+            match mode {
                 Mode::Running => kit::chip(ui, &icons::label(icons::PLAY, "Running"), pal.green),
                 Mode::Pause => kit::chip(ui, &icons::label(icons::PAUSE, "Paused"), pal.amber),
                 Mode::Stop => kit::chip(ui, &icons::label(icons::STOP, "Stopped"), pal.red),
             };
             if !mode.running() {
-                let mut hover = c
-                    .stopped_since
-                    .map(|at| format!("since {}", fmt::when(at)))
-                    .unwrap_or_default();
-                if !c.stopped_reason.is_empty() {
-                    hover.push_str(&format!(" · {}", c.stopped_reason));
-                }
-                chip.on_hover_text(hover);
+                ui.label(
+                    RichText::new(since(c.stopped_since, &c.stopped_reason))
+                        .size(13.0)
+                        .color(pal.muted),
+                );
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let mut ask = None;
+            if !mode.running()
+                && dialog::go_button(ui, &icons::label(icons::PLAY, "Resume"), !long).clicked()
+            {
+                ask = Some(Mode::Running);
             }
             if mode == Mode::Running
-                && kit::ghost_button(ui, &icons::label(icons::PAUSE, "Pause"))
+                && dialog::plain_button(ui, &icons::label(icons::PAUSE, "Pause"), !long)
                     .on_hover_text("Nothing new starts; running steps settle")
                     .clicked()
             {
-                self.kill_confirm = Some(Mode::Pause);
-                self.kill_by = "owner";
+                ask = Some(Mode::Pause);
             }
             if mode != Mode::Stop
-                && kit::danger_button(ui, &icons::label(icons::STOP, "Stop all"))
+                && dialog::danger_button(ui, &icons::label(icons::STOP, "Stop all"), !long)
                     .on_hover_text("Cancels open runs and stops dispatched sessions")
                     .clicked()
             {
-                self.kill_confirm = Some(Mode::Stop);
+                ask = Some(Mode::Stop);
+            }
+            if ask.is_some() {
+                self.kill_confirm = ask;
                 self.kill_by = "owner";
             }
-            if !mode.running()
-                && theme::primary_button(ui, &icons::label(icons::PLAY, "Resume"))
-                    .on_hover_text("Held schedule fires run once")
-                    .clicked()
-            {
-                self.kill_confirm = Some(Mode::Running);
-                self.kill_by = "owner";
-            }
-            ui.add_space(16.0);
-            let chip = if c.a2a_blackout {
+        });
+
+        ui.label(field::weight("Messages between agents", 600.0).size(15.0));
+        ui.horizontal_wrapped(|ui| {
+            if c.a2a_blackout {
                 kit::chip(
                     ui,
                     &icons::label(icons::PROHIBIT, "A2A blackout"),
                     pal.amber,
-                )
+                );
+                ui.label(
+                    RichText::new(since(c.a2a_since, &c.a2a_reason))
+                        .size(13.0)
+                        .color(pal.muted),
+                );
             } else {
                 kit::chip(
                     ui,
                     &icons::label(icons::BROADCAST, "A2A relayed"),
                     pal.green,
-                )
-            };
-            if c.a2a_blackout {
-                let mut hover = c
-                    .a2a_since
-                    .map(|at| format!("since {}", fmt::when(at)))
-                    .unwrap_or_default();
-                if !c.a2a_reason.is_empty() {
-                    hover.push_str(&format!(" · {}", c.a2a_reason));
-                }
-                chip.on_hover_text(hover);
-            }
-            if c.a2a_blackout {
-                if kit::ghost_button(ui, &icons::label(icons::BROADCAST, "Lift blackout")).clicked()
-                {
-                    model.act(|m| async move {
-                        m.core().set_a2a_blackout(false, "").await?;
-                        Ok(None)
-                    });
-                }
-            } else if kit::ghost_button(ui, &icons::label(icons::PROHIBIT, "A2A blackout"))
-                .on_hover_text("Withhold agent messages between nodes")
-                .clicked()
-            {
-                self.a2a_confirm = true;
+                );
             }
         });
-        self.control_confirm(ui.ctx(), model, mode);
+        if c.a2a_blackout {
+            if dialog::plain_button(ui, &icons::label(icons::BROADCAST, "Lift blackout"), true)
+                .clicked()
+            {
+                model.act(|m| async move {
+                    m.core().set_a2a_blackout(false, "").await?;
+                    Ok(None)
+                });
+            }
+        } else if dialog::plain_button(ui, &icons::label(icons::PROHIBIT, "Black out A2A"), !long)
+            .on_hover_text("Withhold agent messages between nodes")
+            .clicked()
+        {
+            self.a2a_confirm = true;
+        }
     }
 
-    /// The confirm windows for the kill switch and the A2A blackout.
+    /// The confirm dialogs for the kill switch and the A2A blackout.
     fn control_confirm(
         &mut self,
         ctx: &egui::Context,
@@ -998,9 +1032,11 @@ impl Screen {
         use kls_core::control::Mode;
         let pal = theme::palette(ctx);
         if let Some(target) = self.kill_confirm {
-            let (title, lines): (&str, &[&str]) = match target {
+            let (icon, title, verb, lines): (&str, &str, &str, &[&str]) = match target {
                 Mode::Pause => (
+                    icons::PAUSE,
                     "Pause the factory?",
+                    "Pause",
                     &[
                         "Nothing new starts: dispatches, jobs, triggers, schedules.",
                         "Running steps settle. Schedule fires are held.",
@@ -1008,102 +1044,85 @@ impl Screen {
                     ],
                 ),
                 Mode::Stop => (
+                    icons::STOP,
                     "Stop the factory?",
+                    "Stop all",
                     &[
-                        "Every open run is cancelled; its sessions are told to stop.",
+                        "Every open run is cancelled and its sessions are told to stop.",
                         "Sessions dispatched for cards are told to stop.",
                         "Nothing new starts. No key leaves the vault.",
                     ],
                 ),
                 Mode::Running => (
+                    icons::PLAY,
                     "Resume the factory?",
+                    "Resume",
                     &["Held schedule fires run per their catch-up policy."],
                 ),
             };
-            let mut close = false;
-            egui::Window::new(icons::label(icons::WARNING, title))
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    for l in lines {
-                        ui.label(*l);
+            let reason = self.control_reason.trim().to_string();
+            let mut d = Dialog::new("kill_switch", icon, title).width(480.0);
+            let mut foot = Foot::new(verb).ready(target != mode);
+            if target == mode {
+                foot = foot.say("It is already so.");
+            }
+            if target != Mode::Running {
+                d = d.danger();
+                foot = foot.danger();
+            }
+            let act = d.show(ctx, |d| {
+                d.body(|ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    bullets(ui, lines);
+                    if !reason.is_empty() {
+                        ui.label(RichText::new(format!("Reason: {reason}")).color(pal.muted));
                     }
-                    if !self.control_reason.trim().is_empty() {
-                        ui.label(
-                            RichText::new(format!("Reason: {}", self.control_reason.trim()))
-                                .color(pal.muted),
-                        );
-                    }
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        let go = match target {
-                            Mode::Running => {
-                                theme::primary_button(ui, &icons::label(icons::PLAY, "Resume"))
-                            }
-                            Mode::Pause => {
-                                kit::danger_button(ui, &icons::label(icons::PAUSE, "Pause"))
-                            }
-                            Mode::Stop => {
-                                kit::danger_button(ui, &icons::label(icons::STOP, "Stop all"))
-                            }
-                        };
-                        if go.clicked() && target != mode {
-                            let reason = self.control_reason.trim().to_string();
-                            let by = self.kill_by;
-                            model.act(move |m| async move {
-                                let r = kls_core::control::set_mode(m.core(), target, &reason, by)
-                                    .await?;
-                                Ok(Some(Notice::Info(match target {
-                                    Mode::Stop => format!(
-                                        "Stopped: {} runs cancelled, {} sessions stopped{}",
-                                        r.runs_cancelled,
-                                        r.sessions_stopped,
-                                        if r.errors.is_empty() {
-                                            String::new()
-                                        } else {
-                                            format!(", {} errors", r.errors.len())
-                                        }
-                                    ),
-                                    Mode::Pause => "Paused".into(),
-                                    Mode::Running => "Resumed".into(),
-                                })))
-                            });
-                            close = true;
-                        }
-                        if kit::ghost_button(ui, &icons::label(icons::X, "Cancel")).clicked() {
-                            close = true;
-                        }
-                    });
                 });
-            if close {
+                d.foot(foot)
+            });
+            if act == Act::Go {
+                let by = self.kill_by;
+                model.act(move |m| async move {
+                    let r = kls_core::control::set_mode(m.core(), target, &reason, by).await?;
+                    Ok(Some(Notice::Info(match target {
+                        Mode::Stop => format!(
+                            "Stopped: {} runs cancelled, {} sessions stopped{}",
+                            r.runs_cancelled,
+                            r.sessions_stopped,
+                            if r.errors.is_empty() {
+                                String::new()
+                            } else {
+                                format!(", {} errors", r.errors.len())
+                            }
+                        ),
+                        Mode::Pause => "Paused".into(),
+                        Mode::Running => "Resumed".into(),
+                    })))
+                });
+            }
+            if act != Act::None {
                 self.kill_confirm = None;
             }
         }
         if self.a2a_confirm {
-            let mut close = false;
-            egui::Window::new(icons::label(icons::PROHIBIT, "A2A blackout?"))
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
+            let act = dialog::confirm(
+                ctx,
+                "a2a_blackout",
+                icons::PROHIBIT,
+                "Black out A2A?",
+                "Black out",
+                |ui| {
                     ui.label("Agents stop sending and reading messages across nodes.");
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if kit::danger_button(ui, &icons::label(icons::PROHIBIT, "Black out"))
-                            .clicked()
-                        {
-                            let reason = self.control_reason.trim().to_string();
-                            model.act(move |m| async move {
-                                m.core().set_a2a_blackout(true, &reason).await?;
-                                Ok(None)
-                            });
-                            close = true;
-                        }
-                        if kit::ghost_button(ui, &icons::label(icons::X, "Cancel")).clicked() {
-                            close = true;
-                        }
-                    });
+                },
+            );
+            if act == Act::Go {
+                let reason = self.control_reason.trim().to_string();
+                model.act(move |m| async move {
+                    m.core().set_a2a_blackout(true, &reason).await?;
+                    Ok(None)
                 });
-            if close {
+            }
+            if act != Act::None {
                 self.a2a_confirm = false;
             }
         }
@@ -1112,71 +1131,40 @@ impl Screen {
     /// The chat channel's webhook: sealed in the vault on save, shown back
     /// only by host; a test post goes through the same checks as events.
     fn chat_ui(&mut self, ui: &mut egui::Ui, model: &Model) {
-        let pal = theme::palette(ui.ctx());
         let host = self.chat_host.get().and_then(Result::ok).flatten();
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(icons::label(icons::CHAT_TEXT, "Webhook"))
-                    .size(12.0)
-                    .color(pal.muted),
-            )
-            .on_hover_text("Sealed in the vault; never shown, logged or audited in full");
-            match &host {
-                Some(h) => {
-                    kit::chip(ui, &icons::label(icons::LOCK_SIMPLE, h), pal.green);
-                }
-                None => {
-                    kit::chip(ui, &icons::label(icons::MINUS, "Not set"), pal.muted);
-                }
-            }
-            ui.add(
-                egui::TextEdit::singleline(&mut self.chat_url)
-                    .password(true)
-                    .hint_text("https://hooks.slack.com/…")
-                    .desired_width(260.0),
-            );
-            let typed = !self.chat_url.trim().is_empty();
-            if ui
-                .add_enabled(
-                    typed,
-                    egui::Button::new(icons::label(icons::FLOPPY_DISK, "Seal")),
+        match seal_ui(
+            ui,
+            "Webhook address",
+            "https://hooks.slack.com/…",
+            &match &host {
+                Some(h) => format!("Sealed in the vault: {h}. A new address replaces it."),
+                None => "Not set. Sealed in the vault at once, apart from Save below.".into(),
+            },
+            &mut self.chat_url,
+            host.is_some(),
+            true,
+        ) {
+            Some(Seal::Save(url)) => model.act(move |m| async move {
+                let h = kls_core::audit::notify::set_webhook(m.core(), url).await?;
+                Ok(Some(Notice::Info(format!(
+                    "Webhook sealed ({})",
+                    h.unwrap_or_default()
+                ))))
+            }),
+            Some(Seal::Test) => model.act(|m| async move {
+                let o = kls_core::audit::notify::post_test(m.core()).await?;
+                Ok(Some(Notice::Info(format!("Chat: {o:?}"))))
+            }),
+            Some(Seal::Forget) => model.act(|m| async move {
+                kls_core::audit::notify::set_webhook(
+                    m.core(),
+                    kls_core::vault::SecretString::new(""),
                 )
-                .clicked()
-            {
-                let url = kls_core::vault::SecretString::new(std::mem::take(&mut self.chat_url));
-                model.act(move |m| async move {
-                    let h = kls_core::audit::notify::set_webhook(m.core(), url).await?;
-                    Ok(Some(Notice::Info(format!(
-                        "Webhook sealed ({})",
-                        h.unwrap_or_default()
-                    ))))
-                });
-            }
-            if host.is_some() {
-                if kit::ghost_button(ui, &icons::label(icons::PAPER_PLANE_TILT, "Send test"))
-                    .clicked()
-                {
-                    model.act(|m| async move {
-                        let o = kls_core::audit::notify::post_test(m.core()).await?;
-                        Ok(Some(Notice::Info(format!("Chat: {o:?}"))))
-                    });
-                }
-                if kit::ghost_button(ui, icons::TRASH)
-                    .on_hover_text("Forget the webhook")
-                    .clicked()
-                {
-                    model.act(|m| async move {
-                        kls_core::audit::notify::set_webhook(
-                            m.core(),
-                            kls_core::vault::SecretString::new(""),
-                        )
-                        .await?;
-                        Ok(Some(Notice::Info("Webhook removed".into())))
-                    });
-                }
-            }
-        });
+                .await?;
+                Ok(Some(Notice::Info("Webhook removed".into())))
+            }),
+            None => {}
+        }
     }
 
     /// The kanban binding's status: last pass, links, conflicts, Sync now,
@@ -1232,58 +1220,29 @@ impl Screen {
             }
         });
         if st.token_needed {
-            ui.horizontal_wrapped(|ui| {
-                let what = if b.provider == "jira" {
-                    "email:api-token"
-                } else {
-                    "lin_api_…"
-                };
-                ui.label(
-                    RichText::new(icons::label(icons::KEY, "Token"))
-                        .size(12.0)
-                        .color(pal.muted),
-                )
-                .on_hover_text("Sealed in the vault; never shown, logged or audited");
-                if st.token_set {
-                    kit::chip(ui, &icons::label(icons::LOCK_SIMPLE, "Sealed"), pal.green);
-                } else {
-                    kit::chip(ui, &icons::label(icons::MINUS, "Not set"), pal.muted);
-                }
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.kanban_token)
-                        .password(true)
-                        .hint_text(what)
-                        .desired_width(220.0),
-                );
-                let typed = !self.kanban_token.trim().is_empty();
-                if ui
-                    .add_enabled(
-                        typed,
-                        egui::Button::new(icons::label(icons::FLOPPY_DISK, "Seal")),
-                    )
-                    .clicked()
-                {
-                    let t =
-                        kls_core::vault::SecretString::new(std::mem::take(&mut self.kanban_token));
-                    let p = b.provider.clone();
-                    model.act(move |m| async move {
-                        kanban::set_token(m.core(), &p, t).await?;
-                        Ok(Some(Notice::Info("Token sealed".into())))
-                    });
-                }
-                if st.token_set
-                    && kit::ghost_button(ui, icons::TRASH)
-                        .on_hover_text("Forget the token")
-                        .clicked()
-                {
-                    let p = b.provider.clone();
-                    model.act(move |m| async move {
-                        kanban::set_token(m.core(), &p, kls_core::vault::SecretString::new(""))
-                            .await?;
-                        Ok(Some(Notice::Info("Token removed".into())))
-                    });
-                }
-            });
+            let (hint, what) = if b.provider == "jira" {
+                ("email:api-token", "Jira token")
+            } else {
+                ("lin_api_…", "Linear token")
+            };
+            let help = if st.token_set {
+                "Sealed in the vault. A new token replaces it."
+            } else {
+                "Not set. Sealed in the vault at once, apart from Save below."
+            };
+            let p = b.provider.clone();
+            let set = st.token_set;
+            match seal_ui(ui, what, hint, help, &mut self.kanban_token, set, false) {
+                Some(Seal::Save(t)) => model.act(move |m| async move {
+                    kanban::set_token(m.core(), &p, t).await?;
+                    Ok(Some(Notice::Info("Token sealed".into())))
+                }),
+                Some(Seal::Forget) => model.act(move |m| async move {
+                    kanban::set_token(m.core(), &p, kls_core::vault::SecretString::new("")).await?;
+                    Ok(Some(Notice::Info("Token removed".into())))
+                }),
+                _ => {}
+            }
         }
         // Held fields: plain text only (outside text is untrusted).
         for row in rows.iter().take(20) {
@@ -1321,52 +1280,42 @@ impl Screen {
 
     fn yaml_ui(&mut self, ui: &mut egui::Ui, model: &Model, revision: i64) {
         let pal = theme::palette(ui.ctx());
+        kit::field::Field::new("File")
+            .optional()
+            .mono()
+            .icon(icons::FOLDER)
+            .hint("/path/to/settings.yaml")
+            .help("Read puts the file's text in the box below. Nothing is imported yet.")
+            .text(ui, &mut self.yaml_path);
         ui.horizontal_wrapped(|ui| {
-            if kit::ghost_button(ui, &icons::label(icons::EXPORT, "Export"))
-                .on_hover_text("Write to the data folder and copy")
-                .clicked()
-            {
-                export_yaml(model);
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let path = self.yaml_path.trim().to_string();
+            if dialog::plain_button(ui, "Read", !path.is_empty()).clicked() {
+                match std::fs::read_to_string(&path) {
+                    Ok(t) => self.yaml = t,
+                    Err(e) => self.message = Some((false, format!("Could not read {path}: {e}"))),
+                }
             }
-            if kit::ghost_button(ui, &icons::label(icons::DOWNLOAD_SIMPLE, "Load current"))
-                .on_hover_text("Current settings into the editor")
-                .clicked()
-            {
+            if dialog::plain_button(ui, "Load the current settings", true).clicked() {
                 let core = model.core().clone();
                 if let Ok(y) = model.rt.block_on(async move { core.settings_yaml().await }) {
                     self.yaml = y;
                 }
             }
-            ui.add(
-                egui::TextEdit::singleline(&mut self.yaml_path)
-                    .hint_text(icons::label(icons::FOLDER, "File path"))
-                    .desired_width(280.0),
-            );
-            if kit::ghost_button(ui, &icons::label(icons::UPLOAD_SIMPLE, "Read")).clicked() {
-                match std::fs::read_to_string(self.yaml_path.trim()) {
-                    Ok(t) => self.yaml = t,
-                    Err(e) => self.message = Some((false, format!("read {}: {e}", self.yaml_path))),
-                }
-            }
         });
-        ui.add_space(8.0);
-        ui.add(
-            egui::TextEdit::multiline(&mut self.yaml)
-                .code_editor()
-                .hint_text("Paste YAML")
-                .desired_rows(12)
-                .desired_width(f32::INFINITY),
-        );
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
+        kit::field::Field::new("Document")
+            .mono()
+            .hint("kind: FactorySettings")
+            .help(if self.draft.is_empty() {
+                "Preview lists what an import would change."
+            } else {
+                "Save or discard your changes before importing."
+            })
+            .area(ui, &mut self.yaml, 12);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
             let has = !self.yaml.trim().is_empty();
-            if ui
-                .add_enabled_ui(has, |ui| {
-                    kit::ghost_button(ui, &icons::label(icons::EYE, "Preview"))
-                })
-                .inner
-                .clicked()
-            {
+            if dialog::plain_button(ui, &icons::label(icons::EYE, "Preview"), has).clicked() {
                 let yaml = self.yaml.clone();
                 let slot = self.plan.clone();
                 model.act(move |m| async move {
@@ -1380,13 +1329,8 @@ impl Screen {
                     Ok(None)
                 });
             }
-            if ui
-                .add_enabled_ui(has && self.draft.is_empty(), |ui| {
-                    theme::primary_button(ui, &icons::label(icons::UPLOAD_SIMPLE, "Import"))
-                })
-                .inner
-                .on_disabled_hover_text("Save or discard first")
-                .clicked()
+            let ready = has && self.draft.is_empty() && !self.saving;
+            if dialog::go_button(ui, &icons::label(icons::UPLOAD_SIMPLE, "Import"), ready).clicked()
             {
                 let yaml = self.yaml.clone();
                 let slot = self.outcome.clone();
@@ -1483,45 +1427,307 @@ fn kanban_run_chip(
     }
 }
 
-fn section_icon(id: &str) -> &'static str {
-    match id {
-        "appearance" => icons::SUN,
-        "node" => icons::PLUGS_CONNECTED,
-        "autonomy" => icons::ROBOT,
-        "defaults" => icons::SLIDERS,
-        "models" => icons::CPU,
-        "github" => icons::GITHUB_LOGO,
-        "ingress" => icons::PLUGS_CONNECTED,
-        "chat" => icons::CHAT_TEXT,
-        "signing" => icons::FINGERPRINT,
-        "notifications" => icons::BELL,
-        "schedules" => icons::CALENDAR,
-        "persistence" => icons::DATABASE,
-        "budgets" => icons::WALLET,
-        "vault" => icons::LOCK_SIMPLE,
-        "estimates" => icons::TREND_UP,
-        "crews" => icons::USERS_THREE,
-        "systemone" => icons::LIGHTNING,
-        "hosts" => icons::HARD_DRIVES,
-        "quota" => icons::GITHUB_LOGO,
-        "kanban" => icons::KANBAN,
-        _ => icons::GEAR_SIX,
+// ---- the section list and layout ----------------------------------------------
+
+struct Page {
+    id: &'static str,
+    title: &'static str,
+    /// What the search looks in, in lower case.
+    words: String,
+    dirty: usize,
+}
+
+impl Page {
+    /// Whether every word of the search starts a word of this section, or is
+    /// in its title. ("lease" is not "release".)
+    fn has(&self, find: &str) -> bool {
+        let title = self.title.to_lowercase();
+        find.to_lowercase().split_whitespace().all(|w| {
+            title.contains(w)
+                || self.words.match_indices(w).any(|(i, _)| {
+                    !self.words[..i]
+                        .chars()
+                        .next_back()
+                        .is_some_and(char::is_alphanumeric)
+                })
+        })
     }
 }
 
+/// A value as its box shows it: 5, not 5.0.
+fn shown(v: &Value) -> String {
+    match v.as_f64() {
+        Some(n) => n.to_string(),
+        None => config::encode(v),
+    }
+}
+
+/// One step down a section's page.
+#[derive(Debug)]
+enum Block {
+    Head(&'static str),
+    /// Short fields side by side.
+    Grid(Vec<&'static Field>),
+    /// A field that needs the whole width.
+    Wide(&'static Field),
+    /// The notice switches, as one choice.
+    Tell(Vec<&'static Field>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Control {
+    ReadOnly,
+    Switch,
+    Segments,
+    Select,
+    Text,
+    Number,
+    Model,
+    Zone,
+    Tags(Sep),
+    Percents,
+}
+
+/// The control a setting gets, from its kind.
+fn control(f: &Field) -> Control {
+    use kls_core::github::settings as gh;
+    match f.kind {
+        Kind::ReadOnly => Control::ReadOnly,
+        Kind::Bool => Control::Switch,
+        Kind::Enum if fits_segments(f) => Control::Segments,
+        Kind::Enum => Control::Select,
+        Kind::Int | Kind::Pct | Kind::Num => Control::Number,
+        Kind::Model => Control::Model,
+        Kind::Tz => Control::Zone,
+        Kind::IntList => Control::Percents,
+        Kind::StrList | Kind::GlobList | Kind::AddrList => Control::Tags(Sep::Comma),
+        Kind::Str if f.key == RUN_ON => Control::Select,
+        // Windows hold commas themselves: Sat,Sun 02:00-06:00.
+        Kind::Str if config::WINDOW_KEYS.contains(&f.key) => Control::Tags(Sep::Semicolon),
+        Kind::Str if [gh::INGRESS_EVENTS, gh::CHAT_ROUTES, gh::CHAT_PEOPLE].contains(&f.key) => {
+            Control::Tags(Sep::Comma)
+        }
+        Kind::Str | Kind::Listen => Control::Text,
+    }
+}
+
+/// A choice's name without its explanation ("Suggest: comments and …").
+fn short(label: &'static str) -> &'static str {
+    label.split_once(": ").map_or(label, |(s, _)| s)
+}
+
+fn choice_chars(f: &Field) -> usize {
+    f.options
+        .iter()
+        .map(|(_, l)| short(l).chars().count())
+        .sum()
+}
+
+/// Few and short enough to show side by side.
+fn fits_segments(f: &Field) -> bool {
+    f.options.len() <= 4 && choice_chars(f) <= 48
+}
+
+fn wide(f: &Field) -> bool {
+    match control(f) {
+        Control::Switch | Control::Tags(_) | Control::Percents | Control::ReadOnly => true,
+        Control::Segments => choice_chars(f) > 18,
+        _ => false,
+    }
+}
+
+/// A section's fields as laid out. Every field is in it once, but for the
+/// ones in `hide`.
+fn blocks(s: &'static Section, hide: &[&str]) -> Vec<Block> {
+    let tells = |f: &Field| {
+        s.id == "notifications"
+            && f.kind == Kind::Bool
+            && ![config::keys::NOTIFY_DESKTOP, config::keys::NOTIFY_MUTED].contains(&f.key)
+    };
+    let mut out: Vec<Block> = Vec::new();
+    let mut told = false;
+    for f in s.fields.iter().filter(|f| !hide.contains(&f.key)) {
+        if !f.head.is_empty() {
+            out.push(Block::Head(f.head));
+        }
+        if tells(f) {
+            if !told {
+                told = true;
+                out.push(Block::Tell(s.fields.iter().filter(|f| tells(f)).collect()));
+            }
+        } else if wide(f) {
+            out.push(Block::Wide(f));
+        } else if let Some(Block::Grid(row)) = out.last_mut() {
+            row.push(f);
+        } else {
+            out.push(Block::Grid(vec![f]));
+        }
+    }
+    out
+}
+
+fn num(f: &Field) -> Num<'static> {
+    let (min, max) = if f.max > f.min {
+        (f.min, f.max)
+    } else {
+        (f64::MIN, f64::MAX)
+    };
+    Num {
+        min,
+        max,
+        step: f.step,
+        whole: f.kind != Kind::Num,
+        blank: config::default_value(f).is_null(),
+        unit: f.unit,
+    }
+}
+
+/// "50, 80" as "50%", "80%".
+fn percents(stored: &str) -> Vec<String> {
+    Sep::Comma
+        .split(stored)
+        .into_iter()
+        .map(|n| format!("{n}%"))
+        .collect()
+}
+
+/// Back to "50, 80", in order and without doubles. What is not a number
+/// stays, for the check to name.
+fn from_percents(items: &[String]) -> String {
+    let mut l: Vec<String> = items
+        .iter()
+        .map(|i| i.trim().trim_end_matches('%').trim().to_string())
+        .collect();
+    if l.iter().all(|n| n.parse::<i64>().is_ok()) {
+        l.sort_by_key(|n| n.parse::<i64>().unwrap_or(0));
+        l.dedup();
+    }
+    l.join(", ")
+}
+
+/// Every zone name this machine knows.
+fn zones() -> &'static [String] {
+    static ZONES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    ZONES.get_or_init(|| jiff::tz::db().available().map(|n| n.to_string()).collect())
+}
+
+/// "must be a number" as "Must be a number."
+fn sentence(text: &str) -> String {
+    let mut c = text.trim().chars();
+    let Some(first) = c.next() else {
+        return String::new();
+    };
+    let mut s: String = first.to_uppercase().chain(c).collect();
+    if !s.ends_with(['.', '?', '!']) {
+        s.push('.');
+    }
+    s
+}
+
+fn save_line(unsaved: usize, invalid: usize, rebased: bool) -> String {
+    let s = |n: usize| if n == 1 { "" } else { "s" };
+    if invalid > 0 {
+        return format!("Fix {invalid} setting{} to save.", s(invalid));
+    }
+    if unsaved == 0 {
+        return "No unsaved changes.".into();
+    }
+    let mut t = format!("{unsaved} unsaved change{}.", s(unsaved));
+    if rebased {
+        t.push_str(" The settings were saved elsewhere; your edits sit on the new values.");
+    }
+    t
+}
+
+fn since(at: Option<i64>, reason: &str) -> String {
+    let mut t = at
+        .map(|at| format!("Since {}", fmt::when(at)))
+        .unwrap_or_default();
+    if !reason.is_empty() {
+        if !t.is_empty() {
+            t.push_str(". ");
+        }
+        t.push_str(reason);
+    }
+    t
+}
+
+fn heading(ui: &mut Ui, title: &str, desc: &str) {
+    let p = theme::palette(ui.ctx());
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.label(field::weight(title, 600.0).size(20.0));
+        ui.add(egui::Label::new(RichText::new(desc).size(14.0).color(p.muted)).wrap());
+    });
+}
+
+fn bullets(ui: &mut Ui, lines: &[&str]) {
+    for l in lines {
+        ui.horizontal_top(|ui| {
+            ui.label("•");
+            ui.add(egui::Label::new(*l).wrap());
+        });
+    }
+}
+
+enum Seal {
+    Save(kls_core::vault::SecretString),
+    Test,
+    Forget,
+}
+
+/// A secret kept in the vault instead of the settings: it is sealed by its
+/// own button and never read back.
+fn seal_ui(
+    ui: &mut Ui,
+    label: &str,
+    hint: &str,
+    help: &str,
+    typed: &mut String,
+    set: bool,
+    test: bool,
+) -> Option<Seal> {
+    let mut did = None;
+    kit::field::Field::new(label)
+        .hint(hint)
+        .help(help)
+        .secret(ui, typed);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        let ready = !typed.trim().is_empty();
+        if dialog::plain_button(ui, &icons::label(icons::LOCK_SIMPLE, "Seal"), ready).clicked() {
+            did = Some(Seal::Save(kls_core::vault::SecretString::new(
+                std::mem::take(typed),
+            )));
+        }
+        if set && test && dialog::plain_button(ui, "Send a test", true).clicked() {
+            did = Some(Seal::Test);
+        }
+        if set && dialog::danger_button(ui, "Forget it", true).clicked() {
+            did = Some(Seal::Forget);
+        }
+    });
+    did
+}
+
 /// One section-list row: a 2px gold left edge and the text colour when
-/// selected, muted otherwise; the unsaved count on the right.
+/// selected, muted otherwise; a note on the right. A section the search
+/// leaves out is dimmed and cannot be picked.
 fn nav_row(
     ui: &mut Ui,
-    icon: &str,
     title: &str,
-    dirty: usize,
+    note: &(String, Color32),
     selected: bool,
-    color: Option<Color32>,
+    found: bool,
 ) -> egui::Response {
     let p = theme::palette(ui.ctx());
-    let (rect, resp) =
-        ui.allocate_exact_size(vec2(ui.available_width(), 38.0), egui::Sense::click());
+    let sense = if found {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), sense);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, found, selected, title));
     let painter = ui.painter_at(rect);
     if selected {
         painter.rect_filled(rect, 0.0, p.panel2);
@@ -1530,64 +1736,42 @@ fn nav_row(
             0.0,
             p.gold,
         );
-    } else if resp.hovered() {
-        painter.rect_filled(rect, 0.0, p.panel2.gamma_multiply(0.6));
     }
-    let fg = color.unwrap_or(if selected || resp.hovered() {
+    let mut fg = if selected || (resp.hovered() && found) {
         p.text
     } else {
         p.muted
-    });
+    };
+    if !found {
+        fg = fg.gamma_multiply(0.45);
+    }
     painter.text(
         egui::pos2(rect.left() + 14.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
-        icons::label(icon, title),
-        egui::FontId::proportional(14.0),
+        title,
+        egui::FontId::proportional(13.5),
         fg,
     );
-    if dirty > 0 {
-        painter.text(
-            egui::pos2(rect.right() - 14.0, rect.center().y),
-            egui::Align2::RIGHT_CENTER,
-            dirty.to_string(),
-            egui::FontId::monospace(12.0),
-            p.gold_text,
+    painter.text(
+        egui::pos2(rect.right() - 12.0, rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        &note.0,
+        egui::FontId::proportional(12.0),
+        note.1,
+    );
+    if resp.has_focus() {
+        painter.rect_stroke(
+            rect,
+            0.0,
+            Stroke::new(2.0, p.gold_text),
+            egui::StrokeKind::Inside,
         );
     }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-/// A joined row of options; the selected one is filled gold. Returns the
-/// clicked option's stored value.
-fn segmented(
-    ui: &mut Ui,
-    options: &[(&'static str, &'static str)],
-    current: &str,
-    width: f32,
-) -> Option<String> {
-    let p = theme::palette(ui.ctx());
-    let n = options.len().max(1) as f32;
-    let bw = (width / n).clamp(72.0, 120.0);
-    let mut picked = None;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        for (v, label) in options {
-            let on = *v == current;
-            let (fill, fg, edge) = if on {
-                (p.gold, p.on_gold, p.gold)
-            } else {
-                (p.bg, p.text, p.line)
-            };
-            let b = egui::Button::new(RichText::new(*label).strong().color(fg))
-                .fill(fill)
-                .stroke(Stroke::new(1.0, edge))
-                .min_size(vec2(bw, 36.0));
-            if ui.add(b).clicked() {
-                picked = Some(v.to_string());
-            }
-        }
-    });
-    picked
+    if found {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
 }
 
 #[cfg(test)]
@@ -1595,9 +1779,115 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_section_has_an_icon() {
+    fn every_setting_is_on_its_page_once() {
+        kls_engine::defaults::register_settings();
         for s in config::sections() {
-            assert_ne!(section_icon(s.id), icons::GEAR_SIX, "{}", s.id);
+            let mut seen: Vec<&str> = Vec::new();
+            for b in blocks(s, &[]) {
+                match b {
+                    Block::Head(t) => assert!(!t.is_empty()),
+                    Block::Wide(f) => seen.push(f.key),
+                    Block::Grid(l) | Block::Tell(l) => seen.extend(l.iter().map(|f| f.key)),
+                }
+            }
+            let mut want: Vec<&str> = s.fields.iter().map(|f| f.key).collect();
+            want.sort();
+            seen.sort();
+            assert_eq!(seen, want, "{}", s.id);
         }
+    }
+
+    #[test]
+    fn every_default_survives_its_control_unedited() {
+        for f in config::fields() {
+            let v = config::default_value(f);
+            let buf = shown(&v);
+            match control(f) {
+                Control::Number => assert!(num(f).ok(&buf), "{}: {buf:?}", f.key),
+                Control::Percents => {
+                    assert_eq!(from_percents(&percents(&buf)), buf, "{}", f.key)
+                }
+                Control::Tags(sep) => {
+                    let again = sep.join(&sep.split(&buf));
+                    assert_eq!(
+                        config::validate(f, &Value::String(again)),
+                        config::validate(f, &Value::String(buf)),
+                        "{}",
+                        f.key
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn choices_follow_the_design() {
+        let of = |k| control(config::field(k).unwrap());
+        for k in ["autonomy.max", "belai.tests.on_fail"] {
+            assert_eq!(of(k), Control::Segments, "{k}");
+        }
+        // By label: a core test lets nothing outside it name this key yet.
+        let mode = config::fields().find(|f| f.label == "Default agent mode");
+        assert_eq!(control(mode.unwrap()), Control::Segments);
+        for k in [
+            "notify.events",
+            "budget.on_exceed",
+            "systemone.below_threshold",
+            "signing.email",
+            RUN_ON,
+        ] {
+            assert_eq!(of(k), Control::Select, "{k}");
+        }
+        assert_eq!(
+            of(kls_core::control::keys::MAINTENANCE),
+            Control::Tags(Sep::Semicolon)
+        );
+    }
+
+    #[test]
+    fn percents_are_sorted_and_a_wrong_one_is_kept_for_the_check() {
+        let l = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            from_percents(&l(&["100%", "50", " 80 %", "50%"])),
+            "50, 80, 100"
+        );
+        assert_eq!(from_percents(&l(&["50%", "half"])), "50, half");
+    }
+
+    #[test]
+    fn a_window_with_a_comma_stays_one_window() {
+        let f = config::field(kls_core::control::keys::MAINTENANCE).unwrap();
+        let Control::Tags(sep) = control(f) else {
+            panic!("not tags");
+        };
+        let stored = "Sat,Sun 02:00-06:00; Mon-Fri 23:00-01:00";
+        let items = sep.split(stored);
+        assert_eq!(items.len(), 2);
+        assert_eq!(sep.join(&items), stored);
+        assert!(config::validate(f, &Value::String(stored.into())).is_ok());
+    }
+
+    #[test]
+    fn search_needs_every_word() {
+        let p = Page {
+            id: "x",
+            title: "X",
+            words: "join token lifetime".into(),
+            dirty: 0,
+        };
+        assert!(p.has("") && p.has("Token join"));
+        assert!(!p.has("token price"));
+        assert!(p.has("life") && !p.has("time"));
+        assert_eq!(shown(&serde_json::json!(5.0)), "5");
+        assert_eq!(shown(&serde_json::json!(0.8)), "0.8");
+    }
+
+    #[test]
+    fn the_save_line_says_what_is_next() {
+        assert_eq!(save_line(0, 0, false), "No unsaved changes.");
+        assert_eq!(save_line(1, 0, false), "1 unsaved change.");
+        assert_eq!(save_line(3, 2, false), "Fix 2 settings to save.");
+        assert_eq!(sentence("must be a number"), "Must be a number.");
     }
 }
