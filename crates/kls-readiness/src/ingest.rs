@@ -10,6 +10,7 @@ use kls_store::readiness::*;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 
+use crate::context::Product;
 use crate::facts::{self, Facts, Repo};
 use crate::lookups::{self, Lookups};
 use crate::reconcile::{self, Counts};
@@ -272,6 +273,13 @@ pub async fn ingest(
     {
         f.machine = serde_json::from_str(&h.machine_json).unwrap_or_default();
     }
+    let live: Vec<&str> = reporters
+        .iter()
+        .filter(|r| r.last_report_at >= live_after)
+        .map(|r| r.reporter_id.as_str())
+        .chain([who.id.as_str()])
+        .collect();
+    f.machine.products = products(core, &live).await;
     let reported: HashSet<String> = f.repos.iter().map(|r| r.path.clone()).collect();
     // Keep the forge items last found for each remote until looked up again.
     for r in &mut f.repos {
@@ -290,6 +298,7 @@ pub async fn ingest(
                     m.issues = om.issues.clone();
                     m.protected = om.protected;
                     m.can_push = om.can_push;
+                    m.webhooks = om.webhooks.clone();
                     m.looked_up_at = om.looked_up_at;
                 }
             }
@@ -328,6 +337,9 @@ pub async fn ingest(
                 }
                 if x.can_push.is_some() {
                     m.can_push = x.can_push;
+                }
+                if x.webhooks.is_some() {
+                    m.webhooks = x.webhooks.clone();
                 }
                 m.lookup_error = x.error.clone();
                 m.looked_up_at = now;
@@ -479,6 +491,22 @@ async fn audit(
     if let Err(e) = core.audit_record(draft).await {
         tracing::warn!("readiness audit: {e:#}");
     }
+}
+
+/// The Vulnesis products on the machine, from the newest inventory a belai
+/// host among its reporters sent. Empty without one.
+async fn products(core: &Core, reporters: &[&str]) -> Vec<Product> {
+    let mut newest: Option<(i64, kls_core::hosts::Inventory)> = None;
+    for id in reporters {
+        if let Ok(Some((at, inv))) = kls_core::hosts::inventory(core, id).await
+            && newest.as_ref().is_none_or(|(n, _)| at > *n)
+        {
+            newest = Some((at, inv));
+        }
+    }
+    newest
+        .map(|(_, inv)| inv.products.iter().map(Product::from).collect())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

@@ -562,6 +562,21 @@ mod reconciling {
     }
 
     #[tokio::test]
+    async fn existing_webhooks_keep_only_the_host_of_their_address() {
+        let (core, _dir) = ready().await;
+        let gh = FakeGh::new();
+        let svc = service(&core, &gh);
+        let chat = github(1, "https://chat.example/services/T0/s3cret");
+        gh.on("GET", LIST, 200, json!([chat, github(9, URL)]));
+        let c = svc.client_conn(&Connection::github_com()).await.unwrap();
+        let got = reconcile::existing(&c, "acme/api", "cli").await.unwrap();
+        let brief: Vec<_> = got.iter().map(|w| (w.host.as_str(), w.keleustes)).collect();
+        assert_eq!(brief, [("chat.example", false), ("203.0.113.7", true)]);
+        assert!(got[0].active && got[0].events.iter().any(|e| e == "push"));
+        assert!(!serde_json::to_string(&got).unwrap().contains("s3cret"));
+    }
+
+    #[tokio::test]
     async fn a_hook_is_added_once_and_then_edited() {
         let (core, _dir) = ready().await;
         let gh = FakeGh::new();

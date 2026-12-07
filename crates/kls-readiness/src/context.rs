@@ -144,7 +144,7 @@ impl RepoContext {
             .chain(ci.iter().map(|c| c.path.clone()))
             .collect();
         if self.vulnesis_config {
-            paths.push(".vulnetix/config.yaml".into());
+            paths.push(".vulnesis/config.yaml".into());
         }
         paths.sort();
         paths.dedup();
@@ -191,6 +191,32 @@ pub struct MachineContext {
     pub clouds: Vec<String>,
     /// Coding harnesses, with the names of the agents and skills in each.
     pub harnesses: Vec<Harness>,
+    /// The Vulnesis products a belai host on the machine reports.
+    pub products: Vec<Product>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Product {
+    /// "cli", "package_firewall", "ai_firewall", ...
+    pub id: String,
+    /// "absent", "installed", "configured", "active", ...
+    pub state: String,
+    pub version: String,
+    /// The ecosystems or clients it is on for.
+    pub on: Vec<String>,
+}
+
+impl From<&kls_core::hosts::ProductStatus> for Product {
+    fn from(p: &kls_core::hosts::ProductStatus) -> Self {
+        let on = p.parts.iter().filter(|t| t.on);
+        Self {
+            id: p.product.clone(),
+            state: p.state.clone(),
+            version: p.version.clone(),
+            on: on.map(|t| t.id.clone()).collect(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -216,6 +242,7 @@ impl From<&pb::ReadinessMachineContext> for MachineContext {
                     skills: h.skills.clone(),
                 })
                 .collect(),
+            products: Vec::new(),
         }
     }
 }
