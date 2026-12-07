@@ -17,7 +17,7 @@ every rower.
 
 | | |
 |---|---|
-| **Sessions** | Start an agent on any host, follow its transcript, answer its questions, send a prompt or stop it. Pick up sessions you started outside Keleustes, and move one to another host. |
+| **Sessions** | Start an agent on any host, follow its transcript, answer its questions, send a prompt or stop it. Find sessions you started outside Keleustes on every host, then continue, move or delete them, or migrate one to another agent. |
 | **Routing** | One queue picks the agent, model and host for each piece of work from plan limits, credit, budgets, free slots and hardware. Work nothing can take waits, and says why. [docs](docs/routing.md) |
 | **Agent to agent (A2A)** | Agents message each other across hosts and harnesses. Announce to every live session and see who acknowledged. A blackout switch cuts it all off. |
 | **Memory** | Notes agents share per repository or agent profile, synced between hosts, with their origin. Search every online host's knowledge index at once. |
@@ -46,7 +46,8 @@ knows 48 agent CLIs:
   detected, not driven.
 - These sessions run on Linux and macOS hosts.
 - Claude Code, Codex, Pi, Goose and opencode sessions can move between hosts in
-  their own format.
+  their own format, or migrate to another of these agents or belai.
+- Deleting a session from a host needs `belai rc --keleustes-manage=config` there.
 - An agent uses its own login unless you hand it a key from the vault.
 
 How it works, and how to add one:
@@ -102,6 +103,10 @@ keleustes sessions dispatch --node build-box --harness codex \
   --cwd ~/src/project --prompt "fix the flaky test"
 keleustes sessions transcript <session-id> --follow
 keleustes sessions prompt <session-id> "now add a regression test"
+keleustes sessions scan --all                    # find agents' sessions on every host
+keleustes sessions native --all                  # list them, with the keys to use
+keleustes sessions migrate <node> <key> --to-harness codex
+keleustes sessions delete <session-id>           # a preview; --yes deletes for good
 keleustes route list                             # what is waiting, and why
 keleustes forge login --kind gitlab
 keleustes --headless                             # serve without a window
