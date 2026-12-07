@@ -108,10 +108,7 @@ impl Hook {
             settings_url: format!("{}/{}/{page}", conn.web_base(), conn.forge_name(&key)),
             url: public.url(&path),
             verify_tls: cfg.tls != super::Tls::Insecure,
-            events: events(conn.dialect())
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
+            events: super::choice::chosen(core, conn.dialect()).await?,
             on: cfg.on,
             repo: key,
             path,

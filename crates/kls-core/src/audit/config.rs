@@ -280,6 +280,9 @@ pub static SECTIONS: &[Section] = &[
                 .help("PEM chain. Without one, the unchecked mode makes its own."),
             f(crate::github::settings::INGRESS_KEY, "Private key file", Kind::Str, "")
                 .range(0.0, 1000.0),
+            f(crate::github::settings::INGRESS_EVENTS, "Events", Kind::Str, "all")
+                .range(0.0, 500.0)
+                .help("all; or triggers, for what published workflows need; or triggers and more GitHub event names: triggers, release. Apply the webhooks again after a change."),
             f(crate::github::settings::INGRESS_GENERATION, "Secret generation", Kind::Int, "1")
                 .range(1.0, 1_000_000.0)
                 .help("Raising it changes every webhook secret. Hooks fail until their secret is updated on the forge."),

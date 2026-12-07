@@ -518,7 +518,7 @@ async fn the_hook_to_add_by_hand_matches_what_is_accepted() {
 mod reconciling {
     use super::*;
     use crate::fake::FakeGateway;
-    use crate::ingress::reconcile::{Action, apply, last_taken, plan, remove};
+    use crate::ingress::reconcile::{Action, Need, apply, ask, last_taken, plan, refused, remove};
     use crate::{CliKind, Route};
 
     const HOOKS: &str = "/repos/acme/api/hooks";
@@ -696,7 +696,7 @@ mod reconciling {
         let gh = FakeGh::new();
         let svc = service(&core, &gh);
         let why = async |caller: &str| match apply(&svc, "acme/api", false, caller).await.action {
-            Action::Blocked { why } => why,
+            Action::Blocked { why, .. } => why,
             a => panic!("{a:?}"),
         };
         // GitHub answers 404 to someone who is not an administrator.
@@ -719,6 +719,184 @@ mod reconciling {
             .await
             .unwrap();
         assert!(last_taken(&core, "Acme/api").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_kept_and_asked_about_once() {
+        let (core, _dir) = ready().await;
+        let gh = FakeGh::new();
+        let svc = service(&core, &gh);
+        let need = async |svc: &Service| match apply(svc, "acme/api", false, "cli").await.action {
+            Action::Blocked { need, .. } => need,
+            a => panic!("{a:?}"),
+        };
+        assert_eq!(need(&svc).await, Need::Admin);
+        let at = async || refused(&core).await.unwrap().get("acme/api").cloned();
+        assert_eq!(at().await.as_deref(), Some(""));
+        let issue = "https://github.com/acme/api/issues/3";
+        let issues = "/repos/acme/api/issues";
+        gh.on(
+            "POST",
+            issues,
+            201,
+            json!({ "number": 3, "html_url": issue }),
+        );
+        for _ in 0..2 {
+            assert_eq!(ask(&svc, "acme/api", "cli").await.unwrap(), issue);
+        }
+        assert_eq!(gh.count("POST", issues), 1);
+        let call = gh.calls().into_iter().find(|c| c.path == issues).unwrap();
+        let sent = format!("{call:?}");
+        let k = secret::master(&core).await.unwrap();
+        let s = secret::derive(&k, "/hooks/github/github.com/acme/api", 1);
+        assert!(sent.contains("settings/hooks/new"), "{sent}");
+        assert!(!sent.contains(s.as_str()) && !sent.contains("203.0.113.7"));
+        // Refused again, the issue is still known.
+        need(&svc).await;
+        assert_eq!(at().await.as_deref(), Some(issue));
+
+        gh.on("GET", LIST, 200, json!([]));
+        gh.on("POST", HOOKS, 201, github(9, URL));
+        apply(&svc, "acme/api", false, "cli").await;
+        assert_eq!(at().await, None);
+    }
+
+    /// A gh whose token has only these scopes.
+    struct Scoped(FakeExec);
+
+    #[async_trait::async_trait]
+    impl crate::exec::Exec for Scoped {
+        async fn exec(
+            &self,
+            program: &str,
+            args: &[String],
+            stdin: Option<&str>,
+        ) -> anyhow::Result<crate::GhOutput> {
+            if args.starts_with(&["auth".to_string(), "status".to_string()]) {
+                return Ok(crate::GhOutput {
+                    stdout: "github.com\n  ✓ Logged in to github.com account ana (keyring)\n  \
+                             - Active account: true\n  - Token scopes: 'public_repo'\n"
+                        .into(),
+                    ..Default::default()
+                });
+            }
+            self.0.exec(program, args, stdin).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_scope_names_the_command() {
+        let (core, _dir) = ready().await;
+        let gh = FakeGh::new();
+        let exec = Scoped(FakeExec {
+            auth: Some(true),
+            gh,
+        });
+        let svc = Service::new(core.clone(), LocalGh::new(Arc::new(exec)));
+        let Action::Blocked { why, need } = plan(&svc, "acme/api", "cli").await.action else {
+            panic!()
+        };
+        assert_eq!(need, Need::Scope, "{why}");
+        assert!(why.ends_with("gh auth refresh --hostname github.com -s admin:repo_hook"));
+        // Looking is not asking: only apply keeps a refusal.
+        assert!(refused(&core).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn hooks_ask_for_the_chosen_events() {
+        let (core, _dir) = ready().await;
+        let svc = service(&core, &FakeGh::new());
+        let events = async || Hook::of(&svc, "acme/api").await.map(|h| h.events);
+        assert_eq!(events().await.unwrap().len(), 13);
+        set(&core, settings::INGRESS_EVENTS, "triggers, release").await;
+        let own = ["pull_request", "issues", "issue_comment", "release"];
+        assert_eq!(events().await.unwrap(), own);
+        let w = kls_store::engine::Workflow {
+            id: "w1".into(),
+            slug: "w1".into(),
+            name: "w1".into(),
+            origin: "user".into(),
+            draft_version: 1,
+            ..Default::default()
+        };
+        let v = kls_store::engine::WorkflowVersion {
+            workflow_id: "w1".into(),
+            version: 1,
+            status: "draft".into(),
+            ..Default::default()
+        };
+        core.store().insert_workflow(&w, &v).await.unwrap();
+        let t = kls_store::engine::ScheduleSpec {
+            id: "t1".into(),
+            node_id: "a".into(),
+            kind: "webhook".into(),
+            config_json: json!({ "event": "push" }).to_string(),
+            ..Default::default()
+        };
+        assert!(
+            core.store()
+                .publish_version("w1", 1, "", &[t])
+                .await
+                .unwrap()
+        );
+        assert_eq!(events().await.unwrap()[0], "push");
+        set(&core, settings::INGRESS_EVENTS, "triggers, pushes").await;
+        let e = events().await.unwrap_err().to_string();
+        assert!(e.contains("\"pushes\""), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_repository_with_a_working_webhook_is_polled_less() {
+        let (core, _dir) = ready().await;
+        managed(&core, "acme/web").await;
+        let gh = FakeGh::new();
+        let svc = service(&core, &gh);
+        gh.on("GET", LIST, 200, json!([]));
+        gh.on("POST", HOOKS, 201, github(9, URL));
+        apply(&svc, "acme/api", false, "cli").await;
+        for r in ["api", "web"] {
+            gh.on("GET", &COMMITS.replace("api", r), 200, json!([]));
+        }
+        let hour = 3_600_000;
+        let polled = async |interval: i64| {
+            let rep = svc.poll_due(interval).await.unwrap();
+            assert!(rep.errors.is_empty(), "{rep:?}");
+            rep.repos
+        };
+        // Added, but nothing has arrived yet.
+        assert_eq!((polled(hour).await, polled(hour).await), (2, 2));
+        svc.wake_repo("acme/api");
+        assert_eq!(polled(hour).await, 1);
+        // Its turn comes, and a person's refresh reads everything.
+        assert_eq!(polled(0).await, 2);
+        assert_eq!(svc.poll_once().await.unwrap().repos, 2);
+        // Fewer events than the poller reads, another address, or off.
+        for (k, v, back) in [
+            (
+                settings::INGRESS_PUBLIC,
+                "http://198.51.100.1",
+                "http://203.0.113.7:7480",
+            ),
+            (settings::INGRESS, "off", "on"),
+        ] {
+            set(&core, k, v).await;
+            assert_eq!(polled(hour).await, 2, "{k}");
+            set(&core, k, back).await;
+        }
+        assert_eq!(polled(hour).await, 1);
+        // Board cards are written by the timer's pass.
+        let i = kls_store::github::GhIssue {
+            repo: "acme/api".into(),
+            number: 7,
+            state: "open".into(),
+            ..Default::default()
+        };
+        core.store().gh_upsert_issue(&i).await.unwrap();
+        core.store()
+            .gh_link_issue_card("acme/api", 7, "c1")
+            .await
+            .unwrap();
+        assert_eq!(polled(hour).await, 2);
     }
 
     async fn on_forge(svc: &Service, kind: ForgeKind, key: &str) {
@@ -781,7 +959,7 @@ mod reconciling {
 
         set(&core, settings::INGRESS_PUBLIC, "https://203.0.113.7:7480").await;
         set(&core, settings::INGRESS_TLS, "insecure_ssl").await;
-        let Action::Blocked { why } = plan(&svc, key, "cli").await.action else {
+        let Action::Blocked { why, .. } = plan(&svc, key, "cli").await.action else {
             panic!()
         };
         assert!(why.contains("always check certificates"), "{why}");
@@ -853,7 +1031,7 @@ mod reconciling {
             })),
         );
         assert_eq!(plan(&svc, "acme/api", "cli").await.action, Action::Add);
-        let Action::Blocked { why } = apply(&svc, "acme/api", false, "cli").await.action else {
+        let Action::Blocked { why, .. } = apply(&svc, "acme/api", false, "cli").await.action else {
             panic!()
         };
         assert!(why.contains("only sent from this machine"), "{why}");

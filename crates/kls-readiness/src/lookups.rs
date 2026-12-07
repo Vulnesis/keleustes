@@ -11,7 +11,7 @@ use kls_core::Core;
 use kls_forge::ingress::{self, reconcile::Step};
 use kls_forge::{Client, Connection, Dialect, ForgeKind};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::facts::{Facts, Item};
 
@@ -59,8 +59,10 @@ pub struct Webhooks {
     pub address: String,
     /// Why a forge on the internet cannot deliver to `address`.
     pub private_address: Option<String>,
-    /// One per repository whose webhook Keleustes wrote.
+    /// One per repository whose webhook Keleustes wrote, or was refused.
     pub steps: Vec<Step>,
+    /// Refused before: the repository and the issue that asks ("" without).
+    pub refused: BTreeMap<String, String>,
 }
 
 impl Lookups {
@@ -198,7 +200,17 @@ async fn webhooks(core: &Core) -> Option<Webhooks> {
         out.private_address = public.private();
     }
     let svc = kls_forge::service(core);
-    let keys = ingress::reconcile::applied(core).await.unwrap_or_default();
+    let mut keys = ingress::reconcile::applied(core).await.unwrap_or_default();
+    for (key, issue) in ingress::reconcile::refused(core).await.unwrap_or_default() {
+        let gone = !managed.iter().any(|r| r.full_name == key);
+        // An administrator added it: deliveries arrive.
+        let heard = ingress::reconcile::last_taken(core, &key).await;
+        if gone || keys.contains(&key) || matches!(heard, Ok(Some(_))) {
+            continue;
+        }
+        keys.push(key.clone());
+        out.refused.insert(key, issue);
+    }
     for chunk in keys.chunks(PARALLEL) {
         let futs = chunk
             .iter()
