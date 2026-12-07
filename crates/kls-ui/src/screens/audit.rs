@@ -7,7 +7,7 @@ use crate::fmt;
 use crate::icons;
 use crate::kit;
 use crate::kit::dialog::{self, Act, Dialog, Foot};
-use crate::kit::field::Field;
+use crate::kit::field::{self, Field};
 use crate::loader::Loader;
 use crate::model::{Model, Notice};
 use crate::theme::{self, Palette};
@@ -65,7 +65,6 @@ struct GovData {
 #[derive(Default)]
 struct NewTeleport {
     session_id: String,
-    from: String,
     to: String,
 }
 
@@ -299,18 +298,6 @@ impl Screen {
     pub fn ui(&mut self, ui: &mut egui::Ui, model: &Model) {
         self.export_dialog(&ui.ctx().clone(), model);
         kit::page_header(ui, icons::SCROLL, "Audit", |ui| {
-            egui::ComboBox::from_id_salt("audit_export_days")
-                .selected_text(match self.export_days {
-                    0 => "All".to_string(),
-                    d => format!("{d} d"),
-                })
-                .show_ui(ui, |ui| {
-                    for (d, l) in [(30, "30 d"), (90, "90 d"), (400, "400 d"), (0, "All")] {
-                        ui.selectable_value(&mut self.export_days, d, l);
-                    }
-                })
-                .response
-                .on_hover_text("Export range");
             if kit::ghost_button(ui, &icons::label(icons::EXPORT, "Export signed"))
                 .on_hover_text(
                     "JSONL of the filtered entries, oldest first, the chain head, then an Ed25519 signature",
@@ -733,6 +720,97 @@ impl Screen {
             });
     }
 
+    fn filters_ui(&mut self, ui: &mut egui::Ui, data: &LedgerData, nodes: &[Node]) {
+        let pal = theme::palette(ui.ctx());
+        let all = String::new();
+        let mut node = self
+            .query
+            .lock()
+            .unwrap()
+            .node_id
+            .clone()
+            .unwrap_or_default();
+        let was = node.clone();
+        field::bar(ui, |ui| {
+            Field::search("Search the ledger")
+                .width(260.0)
+                .text(ui, &mut self.text);
+            let hosts = [
+                ("", "All"),
+                ("factory", "Factory only"),
+                ("host", "Hosts only"),
+            ]
+            .map(|(v, l)| (v.to_string(), l));
+            Field::new("Host").fallback(self.origin.clone()).filter(
+                ui,
+                &mut self.origin,
+                &all,
+                &hosts,
+            );
+            let kinds: Vec<(String, String)> = std::iter::once((all.clone(), "All".to_string()))
+                .chain(
+                    data.kinds
+                        .iter()
+                        .map(|(k, n)| (k.clone(), format!("{k} ({n})"))),
+                )
+                .collect();
+            Field::new("Kind")
+                .fallback(self.kind.clone())
+                .filter(ui, &mut self.kind, &all, &kinds);
+            let named: Vec<(String, &str)> = std::iter::once((all.clone(), "All"))
+                .chain(nodes.iter().map(|n| (n.id.clone(), n.name.as_str())))
+                .collect();
+            // Another screen can ask for a node that is gone.
+            Field::new("Node")
+                .fallback(node.clone())
+                .filter(ui, &mut node, &all, &named);
+            let set = [
+                &self.text,
+                &self.kind,
+                &self.origin,
+                &self.session,
+                &self.facts,
+                &node,
+            ]
+            .iter()
+            .any(|s| !s.is_empty());
+            if set && dialog::plain_button(ui, "Clear", true).clicked() {
+                for s in [
+                    &mut self.text,
+                    &mut self.kind,
+                    &mut self.origin,
+                    &mut self.session,
+                    &mut self.facts,
+                    &mut node,
+                ] {
+                    s.clear();
+                }
+            }
+        });
+        ui.add_space(10.0);
+        field::row(ui, 260.0, 2, |ui, i| {
+            if i == 0 {
+                Field::new("Session")
+                    .mono()
+                    .hint("Session id")
+                    .text(ui, &mut self.session);
+            } else {
+                Field::new("Card, agent, repo, run or vuln")
+                    .mono()
+                    .hint("K-1 acme/api CVE-2026-1234")
+                    .help("Separate them with spaces. An entry must hold every one.")
+                    .text(ui, &mut self.facts);
+            }
+        });
+        ui.add_space(8.0);
+        let shown = shown_words(data.total, data.head_seq, data.entries.len());
+        ui.label(RichText::new(shown).size(12.5).color(pal.muted));
+        if node != was {
+            self.query.lock().unwrap().node_id = Some(node).filter(|n| !n.is_empty());
+            self.ledger.reload();
+        }
+    }
+
     fn ledger_ui(&mut self, ui: &mut egui::Ui, model: &Model) {
         let pal = theme::palette(ui.ctx());
         let data = match self.ledger.get() {
@@ -750,108 +828,7 @@ impl Screen {
             Some(Ok(d)) => d.nodes.clone(),
             _ => Arc::default(),
         };
-        kit::card(ui).inner_margin(Margin::same(12)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                kit::field(ui, "Host", |ui| {
-                    egui::ComboBox::from_id_salt("audit_origin")
-                        .selected_text(match self.origin.as_str() {
-                            "" => "Factory and hosts",
-                            "factory" => "Factory only",
-                            _ => "Hosts only",
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut self.origin,
-                                String::new(),
-                                "Factory and hosts",
-                            );
-                            ui.selectable_value(&mut self.origin, "factory".into(), "Factory only");
-                            ui.selectable_value(&mut self.origin, "host".into(), "Hosts only");
-                        });
-                });
-                kit::field(ui, "Kind", |ui| {
-                    let label = if self.kind.is_empty() {
-                        "All kinds".to_string()
-                    } else {
-                        self.kind.clone()
-                    };
-                    egui::ComboBox::from_id_salt("audit_kind")
-                        .selected_text(label)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.kind, String::new(), "All kinds");
-                            for (k, n) in data.kinds.iter() {
-                                ui.selectable_value(
-                                    &mut self.kind,
-                                    k.clone(),
-                                    format!("{k} ({n})"),
-                                );
-                            }
-                        });
-                });
-                kit::field(ui, "Search", |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.text)
-                            .hint_text(icons::label(icons::MAGNIFYING_GLASS, "Search"))
-                            .desired_width(260.0),
-                    );
-                });
-                let node = self.query.lock().unwrap().node_id.clone();
-                if let Some(n) = node {
-                    kit::field(ui, "Node", |ui| {
-                        if kit::ghost_button(ui, &icons::label(icons::X, &n))
-                            .on_hover_text("Clear the node filter")
-                            .clicked()
-                        {
-                            self.query.lock().unwrap().node_id = None;
-                            self.ledger.reload();
-                        }
-                    });
-                }
-                kit::field(ui, "Session", |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.session)
-                            .hint_text("Session id")
-                            .desired_width(150.0),
-                    );
-                });
-                kit::field(ui, "Card, agent, repo, run, vuln", |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.facts)
-                            .hint_text(icons::label(icons::FUNNEL, "K-1 acme/api CVE-…"))
-                            .desired_width(200.0),
-                    )
-                    .on_hover_text("Space separated; every value must appear in the entry");
-                });
-                kit::field(ui, "", |ui| {
-                    if kit::ghost_button(ui, icons::X)
-                        .on_hover_text("Clear filters")
-                        .clicked()
-                    {
-                        self.text.clear();
-                        self.kind.clear();
-                        self.origin.clear();
-                        self.session.clear();
-                        self.facts.clear();
-                    }
-                });
-                kit::field(ui, "Shown", |ui| {
-                    let resp = ui.label(
-                        RichText::new(format!("{} / {}", data.total, data.head_seq))
-                            .monospace()
-                            .color(pal.muted),
-                    );
-                    if data.total > data.entries.len() as i64 {
-                        resp.on_hover_text(format!(
-                            "Newest {} shown; export for all",
-                            data.entries.len()
-                        ));
-                    } else {
-                        resp.on_hover_text("Matching / total entries");
-                    }
-                });
-            });
-        });
+        self.filters_ui(ui, &data, &nodes);
         self.apply_filters();
         ui.add_space(12.0);
 
@@ -1049,14 +1026,9 @@ impl Screen {
                 return;
             }
         };
-        ui.add(
-            egui::TextEdit::singleline(&mut self.session_filter)
-                .hint_text(icons::label(
-                    icons::FUNNEL,
-                    "Filter, or repo: pr: agent: model: node: vuln:",
-                ))
-                .desired_width(260.0),
-        );
+        Field::search("Words, or repo: pr: agent: model: node: vuln:")
+            .width(380.0)
+            .text(ui, &mut self.session_filter);
         ui.add_space(12.0);
         // `kind:value` words filter by the session fact index; the rest match text.
         let facts = kls_core::audit::facts::parse_filters(&self.session_filter);
@@ -1167,7 +1139,8 @@ impl Screen {
                             let state = if s.is_open() { "live" } else { "ended" };
                             ui.horizontal(|ui| {
                                 let mut on = self.picked.contains(&s.id);
-                                if ui.checkbox(&mut on, "").changed() {
+                                let name = format!("Select {}", title_of(s));
+                                if Field::bare(name).check(ui, &mut on).changed() {
                                     if on {
                                         self.picked.insert(s.id.clone());
                                     } else {
@@ -1291,7 +1264,7 @@ impl Screen {
         };
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if theme::primary_button(ui, &icons::label(icons::PLUS, "Teleport")).clicked() {
+                if kit::ghost_button(ui, &icons::label(icons::PLUS, "Teleport")).clicked() {
                     self.new_teleport = Some(NewTeleport::default());
                 }
             });
@@ -1402,90 +1375,96 @@ impl Screen {
             Some(Ok(d)) => (d.nodes.clone(), d.sessions.clone()),
             _ => (Arc::default(), Arc::default()),
         };
-        let live: Vec<&Node> = nodes.iter().filter(|x| x.revoked_at.is_none()).collect();
-        let mut open = true;
-        let mut done = false;
-        egui::Window::new("Request teleport")
-            .collapsible(false)
-            .resizable(false)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                egui::Grid::new("teleport_form")
-                    .num_columns(2)
-                    .show(ui, |ui| {
-                        ui.label("Session");
-                        let label = sessions
-                            .iter()
-                            .find(|s| s.id == n.session_id)
-                            .map(|s| {
-                                if s.title.is_empty() {
-                                    s.id.clone()
-                                } else {
-                                    s.title.clone()
-                                }
-                            })
-                            .unwrap_or_else(|| "Pick a session".into());
-                        egui::ComboBox::from_id_salt("tp_session")
-                            .selected_text(label)
-                            .width(280.0)
-                            .show_ui(ui, |ui| {
-                                for s in sessions.iter().take(200) {
-                                    let t = if s.title.is_empty() { &s.id } else { &s.title };
-                                    if ui.selectable_label(n.session_id == s.id, t).clicked() {
-                                        n.session_id = s.id.clone();
-                                        n.from = s.node_id.clone();
-                                    }
-                                }
-                            });
-                        ui.end_row();
-                        for (label, slot, salt) in
-                            [("From", &mut n.from, "tp_from"), ("To", &mut n.to, "tp_to")]
-                        {
-                            ui.label(label);
-                            let shown = live
-                                .iter()
-                                .find(|x| x.id == *slot)
-                                .map(|x| x.name.clone())
-                                .unwrap_or_else(|| "Pick a node".into());
-                            egui::ComboBox::from_id_salt(salt)
-                                .selected_text(shown)
-                                .width(280.0)
-                                .show_ui(ui, |ui| {
-                                    for x in &live {
-                                        ui.selectable_value(slot, x.id.clone(), &x.name);
-                                    }
-                                });
-                            ui.end_row();
-                        }
-                    });
-                let ok = !n.session_id.is_empty()
-                    && !n.from.is_empty()
-                    && !n.to.is_empty()
-                    && n.from != n.to;
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled_ui(ok, |ui| {
-                            theme::primary_button(ui, &icons::label(icons::BROADCAST, "Request"))
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        let (s, f, t) = (n.session_id.clone(), n.from.clone(), n.to.clone());
-                        model.act(move |m| async move {
-                            m.core().teleport_request(&s, &f, &t).await?;
-                            Ok(Some(Notice::Info("Teleport requested".into())))
+        let session = sessions.iter().find(|s| s.id == n.session_id);
+        let ready = teleport_ready(session, &n.to, &nodes);
+        let act = Dialog::new("audit_teleport", icons::BROADCAST, "Teleport a session")
+            .width(560.0)
+            .show(ctx, |d| {
+                d.body(|ui| {
+                    let options: Vec<(String, &String)> = sessions
+                        .iter()
+                        .take(200)
+                        .map(|s| (s.id.clone(), title_of(s)))
+                        .collect();
+                    Field::new("Session")
+                        .hint("Pick a session")
+                        .fallback(n.session_id.clone())
+                        .select(ui, &mut n.session_id, &options);
+                    if let Some(s) = session {
+                        let p = theme::palette(ui.ctx());
+                        kit::inset(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(RichText::new(title_of(s)).strong());
+                            let place = format!("{} · {}", node_name(&nodes, &s.node_id), s.cwd);
+                            ui.label(kit::mono(&place, 12.0, p.muted));
                         });
-                        done = true;
                     }
-                    if kit::ghost_button(ui, "Cancel").clicked() {
-                        done = true;
-                    }
+                    let to: Vec<(String, &String)> = nodes
+                        .iter()
+                        .filter(|x| x.revoked_at.is_none() && x.kind != "broker")
+                        .filter(|x| session.is_none_or(|s| s.node_id != x.id))
+                        .map(|x| (x.id.clone(), &x.name))
+                        .collect();
+                    Field::new("To node")
+                        .hint("Pick a node")
+                        .select(ui, &mut n.to, &to);
                 });
+                let say = match &ready {
+                    Ok(words) => words.clone(),
+                    Err(why) => why.to_string(),
+                };
+                d.foot(
+                    Foot::new("Teleport")
+                        .icon(icons::BROADCAST)
+                        .say(say)
+                        .ready(ready.is_ok()),
+                )
             });
-        if done || !open {
+        if act == Act::Go
+            && let Some(x) = session
+        {
+            // A session can only leave the node it ran on.
+            let (s, f, t) = (x.id.clone(), x.node_id.clone(), n.to.clone());
+            model.act(move |m| async move {
+                m.core().teleport_request(&s, &f, &t).await?;
+                Ok(Some(Notice::Info("Teleport requested".into())))
+            });
+        }
+        if act != Act::None {
             self.new_teleport = None;
         }
     }
+}
+
+fn title_of(s: &Session) -> &String {
+    if s.title.is_empty() { &s.id } else { &s.title }
+}
+
+/// "laptop to gpu-01", or what is missing.
+fn teleport_ready(s: Option<&Session>, to: &str, nodes: &[Node]) -> Result<String, &'static str> {
+    let live = |id: &str| nodes.iter().find(|n| n.id == id && n.revoked_at.is_none());
+    let Some(s) = s else {
+        return Err("Pick a session.");
+    };
+    let Some(from) = live(&s.node_id) else {
+        return Err("Its node is no longer in the fleet.");
+    };
+    if s.node_id == to {
+        return Err("Pick another node.");
+    }
+    let Some(to) = live(to) else {
+        return Err("Pick a node.");
+    };
+    Ok(format!("{} to {}", from.name, to.name))
+}
+
+/// How many entries match, and that the list holds only the newest.
+fn shown_words(total: i64, all: i64, listed: usize) -> String {
+    let mut s = format!("{total} of {all} entries");
+    if total > listed as i64 {
+        s.push_str(&format!(". The newest {listed} are listed; export for all"));
+    }
+    s
 }
 
 fn entry_detail(
@@ -1757,5 +1736,47 @@ mod tests {
         assert_eq!(chain_hash("sha256:9c41aaaaaaaae07a"), "9c41…e07a");
         assert_eq!(chain_hash("abc"), "abc");
         assert_eq!(chain_hash(""), "—");
+    }
+
+    fn node(id: &str, revoked: bool) -> Node {
+        Node {
+            id: id.into(),
+            name: format!("{id}-name"),
+            host: Default::default(),
+            cert_serial: String::new(),
+            created_at: 0,
+            last_seen_at: None,
+            revoked_at: revoked.then_some(1),
+            revoked_reason: None,
+            node_seq: 0,
+            server_acked: 0,
+            kind: "node".into(),
+        }
+    }
+
+    #[test]
+    fn a_teleport_goes_from_the_sessions_node_to_another_live_one() {
+        let nodes = [node("a", false), node("b", false), node("gone", true)];
+        let on = |id: &str| Session {
+            id: "s1".into(),
+            node_id: id.into(),
+            ..Default::default()
+        };
+        let ready = |s: Option<&Session>, to: &str| teleport_ready(s, to, &nodes);
+        assert_eq!(ready(Some(&on("a")), "b"), Ok("a-name to b-name".into()));
+        assert_eq!(ready(None, "b"), Err("Pick a session."));
+        assert_eq!(ready(Some(&on("a")), ""), Err("Pick a node."));
+        assert_eq!(ready(Some(&on("a")), "a"), Err("Pick another node."));
+        assert_eq!(ready(Some(&on("a")), "gone"), Err("Pick a node."));
+        assert!(ready(Some(&on("gone")), "b").is_err());
+    }
+
+    #[test]
+    fn the_count_says_when_the_list_is_cut_short() {
+        assert_eq!(shown_words(3, 10, 3), "3 of 10 entries");
+        assert_eq!(
+            shown_words(900, 1000, 500),
+            "900 of 1000 entries. The newest 500 are listed; export for all"
+        );
     }
 }
