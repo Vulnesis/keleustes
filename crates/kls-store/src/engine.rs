@@ -82,6 +82,28 @@ pub struct ScheduleSpec {
     pub next_run_at: Option<i64>,
 }
 
+/// A whole workflow for [`Store::publish_graph`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WorkflowPublish {
+    pub id: String,
+    /// Used only when the workflow is new.
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    pub enabled: bool,
+    /// `None` keeps the published version.
+    pub graph: Option<PublishedGraph>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PublishedGraph {
+    pub json: String,
+    pub sha256: String,
+    pub est: (i64, i64),
+    pub note: String,
+    pub triggers: Vec<ScheduleSpec>,
+}
+
 /// One trigger evaluation that passed its conditions (debounce, hourly cap, provenance).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TriggerFire {
@@ -728,11 +750,126 @@ impl Store {
         .bind(workflow_id)
         .execute(&mut *tx)
         .await?;
+        self.put_triggers_in(&mut tx, workflow_id, triggers, now)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
 
+    /// Saves a whole workflow in one step: its name, description, enabled
+    /// flag and, with `p.graph`, a new published version and its trigger
+    /// rows. `expected` is the published version it replaces; `None` makes
+    /// a new workflow. An unpublished draft is left as it is. Returns the
+    /// published version, or `None` with nothing changed when the workflow
+    /// moved on, is archived, or the slug is taken.
+    pub async fn publish_graph(
+        &self,
+        expected: Option<i64>,
+        p: &WorkflowPublish,
+    ) -> Result<Option<i64>> {
+        let mut tx = self.begin_write().await?;
+        let now = now_ms();
+        let res = match expected {
+            None => sqlx::query(self.sql(
+                "INSERT INTO workflows (id, slug, name, description, template_id, status, enabled, \
+                     published_version, draft_version, created_at, updated_at, origin, system_key, \
+                     system_rev, customised) VALUES (?, ?, ?, ?, '', 'published', ?, 0, 0, ?, ?, \
+                     'user', '', 0, 0) ON CONFLICT DO NOTHING",
+            ))
+            .bind(&p.id)
+            .bind(&p.slug)
+            .bind(&p.name)
+            .bind(&p.description)
+            .bind(p.enabled as i64)
+            .bind(now)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?,
+            // A person's change to a seeded default: upgrades leave it alone.
+            Some(version) => {
+                sqlx::query(self.sql(
+                    "UPDATE workflows SET name = ?, description = ?, enabled = ?, updated_at = ?, \
+                     customised = CASE WHEN origin = 'system' THEN 1 ELSE customised END \
+                     WHERE id = ? AND published_version = ? AND status <> 'archived'",
+                ))
+                .bind(&p.name)
+                .bind(&p.description)
+                .bind(p.enabled as i64)
+                .bind(now)
+                .bind(&p.id)
+                .bind(version)
+                .execute(&mut *tx)
+                .await?
+            }
+        };
+        if res.rows_affected() != 1 {
+            return Ok(None);
+        }
+        let Some(g) = &p.graph else {
+            let Some(version) = expected.filter(|v| *v > 0) else {
+                anyhow::bail!("a workflow with no published version needs a graph");
+            };
+            tx.commit().await?;
+            return Ok(Some(version));
+        };
+        let version = 1 + sqlx::query(self.sql(
+            "SELECT COALESCE(MAX(version), 0) AS m FROM workflow_versions WHERE workflow_id = ?",
+        ))
+        .bind(&p.id)
+        .fetch_one(&mut *tx)
+        .await?
+        .get::<i64, _>("m");
+        sqlx::query(self.sql(
+            "UPDATE workflow_versions SET status = 'superseded', updated_at = ? \
+             WHERE workflow_id = ? AND status = 'published'",
+        ))
+        .bind(now)
+        .bind(&p.id)
+        .execute(&mut *tx)
+        .await?;
+        let v = WorkflowVersion {
+            workflow_id: p.id.clone(),
+            version,
+            status: "published".into(),
+            graph_json: g.json.clone(),
+            graph_sha256: g.sha256.clone(),
+            note: g.note.clone(),
+            est_tokens_min: g.est.0,
+            est_tokens_max: g.est.1,
+            revision: 1,
+            created_at: now,
+            updated_at: now,
+            published_at: Some(now),
+        };
+        self.insert_version_in(&mut tx, &v).await?;
+        sqlx::query(
+            self.sql(
+                "UPDATE workflows SET published_version = ?, status = 'published' WHERE id = ?",
+            ),
+        )
+        .bind(version)
+        .bind(&p.id)
+        .execute(&mut *tx)
+        .await?;
+        self.put_triggers_in(&mut tx, &p.id, &g.triggers, now)
+            .await?;
+        tx.commit().await?;
+        Ok(Some(version))
+    }
+
+    /// Makes a workflow's trigger rows `triggers`; rows that stay keep their
+    /// enabled flag and fire history.
+    async fn put_triggers_in(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        workflow_id: &str,
+        triggers: &[ScheduleSpec],
+        now: i64,
+    ) -> Result<()> {
         let existing: Vec<String> =
             sqlx::query(self.sql("SELECT node_id FROM schedules WHERE workflow_id = ?"))
                 .bind(workflow_id)
-                .fetch_all(&mut *tx)
+                .fetch_all(&mut **tx)
                 .await?
                 .iter()
                 .map(|r| r.get::<String, _>("node_id"))
@@ -744,7 +881,7 @@ impl Store {
                 )
                 .bind(workflow_id)
                 .bind(&node)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
             }
         }
@@ -766,11 +903,10 @@ impl Store {
             .bind(t.next_run_at)
             .bind(now)
             .bind(now)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         }
-        tx.commit().await?;
-        Ok(true)
+        Ok(())
     }
 
     // ---- schedules ---------------------------------------------------------
@@ -1752,6 +1888,82 @@ mod tests {
             created_at: now,
             updated_at: now,
             ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_whole_workflow_is_published_or_nothing_is() {
+        for (s, _d) in stores().await {
+            let trigger = |node: &str| ScheduleSpec {
+                id: format!("s-{node}"),
+                node_id: node.into(),
+                kind: "event".into(),
+                config_json: "{}".into(),
+                ..Default::default()
+            };
+            let whole = |name: &str, node: &str| WorkflowPublish {
+                id: "w1".into(),
+                slug: "whole".into(),
+                name: name.into(),
+                enabled: true,
+                graph: Some(PublishedGraph {
+                    json: format!("{{\"n\":\"{node}\"}}"),
+                    triggers: vec![trigger(node)],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let nodes = async || -> Vec<String> {
+                let rows = s.schedules_for_workflow("w1").await.unwrap();
+                rows.into_iter().map(|t| t.node_id).collect()
+            };
+            assert_eq!(
+                s.publish_graph(None, &whole("A", "a")).await.unwrap(),
+                Some(1)
+            );
+            // The slug is taken.
+            let mut other = whole("B", "b");
+            other.id = "w2".into();
+            assert_eq!(s.publish_graph(None, &other).await.unwrap(), None);
+            assert!(s.workflow("w2").await.unwrap().is_none());
+
+            // A draft keeps its number and text.
+            let draft = s
+                .create_draft_version("w1", "{\"d\":1}", "", (0, 0))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                s.publish_graph(Some(1), &whole("C", "c")).await.unwrap(),
+                Some(3)
+            );
+            let w = s.workflow("w1").await.unwrap().unwrap();
+            assert_eq!(
+                (w.name.as_str(), w.published_version, w.draft_version),
+                ("C", 3, 2)
+            );
+            assert_eq!(s.workflow_version("w1", 2).await.unwrap(), Some(draft));
+            assert_eq!(nodes().await, ["c"]);
+
+            // Over a version it has moved on from: nothing changes.
+            assert_eq!(
+                s.publish_graph(Some(1), &whole("D", "d")).await.unwrap(),
+                None
+            );
+            assert_eq!(s.workflow("w1").await.unwrap().unwrap(), w);
+            assert_eq!(nodes().await, ["c"]);
+
+            // Without a graph the version stays.
+            let mut off = whole("C", "c");
+            (off.enabled, off.graph) = (false, None);
+            assert_eq!(s.publish_graph(Some(3), &off).await.unwrap(), Some(3));
+            assert!(!s.workflow("w1").await.unwrap().unwrap().enabled);
+
+            s.archive_workflow("w1").await.unwrap();
+            assert_eq!(
+                s.publish_graph(Some(3), &whole("E", "e")).await.unwrap(),
+                None
+            );
         }
     }
 

@@ -2,18 +2,18 @@
 //! (docs/library.md), added to `kls_core::library_fs` by [`register`].
 //!
 //! - `workflows/<slug>.yaml`: a workflow's published version (name,
-//!   description, enabled, graph). An edit on disk is saved as a draft and
-//!   published, through the same checks as the editor; deleting the file
-//!   archives the workflow. Drafts stay in the app. A default the factory
-//!   seeded is a file once a person has changed it.
+//!   description, enabled, graph). An edit on disk is checked and published
+//!   in one step (`ops::publish_whole`), or changes nothing; deleting the
+//!   file archives the workflow. Drafts stay in the app, untouched. A
+//!   default the factory seeded is a file once a person has changed it.
 //! - `builtin/agents/<name>.md`, `builtin/crews/<name>.yaml`: read-only
 //!   copies of the builtin catalogue, rewritten on every pass. Copy one to
 //!   `agents/` or `crews/` to make your own.
 
 use crate::graph::Graph;
 use crate::ops;
-use crate::validate::{self, Invalid, Mode};
-use anyhow::{Context, Result, anyhow, bail};
+
+use anyhow::{Context, Result};
 use kls_core::Core;
 use kls_core::engine::kinds;
 use kls_core::library_fs::{self, FileKind};
@@ -60,11 +60,16 @@ pub fn render(name: &str, description: &str, enabled: bool, graph_json: &str) ->
     )
 }
 
-fn parse(text: &str) -> Result<(WorkflowFile, Graph)> {
+fn parse(text: &str) -> Result<ops::WholeWorkflow> {
     let f: WorkflowFile =
         serde_norway::from_str(text).context("the workflow file is not valid YAML")?;
-    let g = Graph::parse(&f.graph.to_string()).context("the graph is not a workflow graph")?;
-    Ok((f, g))
+    let graph = Graph::parse(&f.graph.to_string()).context("the graph is not a workflow graph")?;
+    Ok(ops::WholeWorkflow {
+        name: f.name,
+        description: f.description,
+        enabled: f.enabled,
+        graph,
+    })
 }
 
 /// Whether the file is a workflow of its own: a person's, or a seeded
@@ -122,28 +127,11 @@ impl FileKind for Workflows {
         text: &str,
         known_id: Option<&str>,
     ) -> Result<()> {
-        let (f, g) = parse(text)?;
-        if f.name.trim().is_empty() {
-            bail!("give the workflow a name");
-        }
-        match find(core, name, known_id).await? {
-            Some(w) if w.status == "archived" => {
-                bail!("the workflow {name} is archived; restore it in the app first")
-            }
-            None if name.starts_with(ops::SYSTEM_SLUG_PREFIX) => bail!(
-                "\"{}\" is kept for the factory's default workflows; pick another name",
-                ops::SYSTEM_SLUG_PREFIX
-            ),
-            _ => {}
-        }
-        let issues = validate::validate(&g, Mode::Publish);
-        if validate::has_errors(&issues) {
-            return Err(Invalid(issues).into());
-        }
-        Ok(())
+        let f = parse(text)?;
+        let old = find(core, name, known_id).await?;
+        ops::check_whole(core, old.as_ref(), name, &f).await
     }
 
-    /// Runs after [`FileKind::check`].
     async fn apply(
         &self,
         core: &Core,
@@ -151,63 +139,14 @@ impl FileKind for Workflows {
         text: &str,
         known_id: Option<&str>,
     ) -> Result<String> {
-        let (f, g) = parse(text)?;
-        let s = core.store();
-        let w = match find(core, name, known_id).await? {
-            Some(w) => w,
-            None => {
-                let w = ops::create_workflow(
-                    core,
-                    ops::NewWorkflow {
-                        name: f.name.clone(),
-                        slug: Some(name.to_string()),
-                        description: f.description.clone(),
-                        template_id: String::new(),
-                        graph: Some(g),
-                    },
-                )
-                .await
-                .map_err(|e| anyhow!("{e:#}"))?;
-                ops::publish(core, &w.id, w.draft_version.max(1), "created on disk")
-                    .await
-                    .map_err(|e| anyhow!("{e:#}"))?;
-                if !f.enabled {
-                    ops::set_workflow_enabled(core, &w.id, false).await?;
-                }
-                return Ok(w.id);
-            }
+        let f = parse(text)?;
+        let old = find(core, name, known_id).await?;
+        let note = if old.is_some() {
+            "edited on disk"
+        } else {
+            "created on disk"
         };
-        if f.name != w.name || f.description != w.description {
-            ops::rename_workflow(core, &w.id, &f.name, &f.description).await?;
-        }
-        let current = match w.published_version {
-            0 => None,
-            v => s.workflow_version(&w.id, v).await?,
-        };
-        let same = current
-            .as_ref()
-            .and_then(|v| Graph::parse(&v.graph_json).ok())
-            .is_some_and(|c| c.to_json() == g.to_json());
-        if !same {
-            let revision = match w.draft_version {
-                0 => 0,
-                d => s
-                    .workflow_version(&w.id, d)
-                    .await?
-                    .map(|v| v.revision)
-                    .unwrap_or(0),
-            };
-            let saved = ops::save_draft(core, &w.id, revision, &g)
-                .await
-                .map_err(|e| anyhow!("{e:#}"))?;
-            ops::publish(core, &w.id, saved.version, "edited on disk")
-                .await
-                .map_err(|e| anyhow!("{e:#}"))?;
-        }
-        if f.enabled != w.enabled {
-            ops::set_workflow_enabled(core, &w.id, f.enabled).await?;
-        }
-        Ok(w.id)
+        ops::publish_whole(core, old.as_ref(), name, &f, note).await
     }
 
     async fn remove(&self, core: &Core, id: &str) -> Result<bool> {

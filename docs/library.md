@@ -177,9 +177,12 @@ graph:
 ```
 
 - Saving the file publishes a new version (note "edited on disk"),
-  through the same checks as Publish in the editor. A graph they refuse
-  is left on disk and nothing is published.
-- The draft in the app is replaced by the published edit.
+  through the same checks as Publish in the editor. Every schedule must
+  also come up, and a crew or agent the edit adds must exist.
+- Graph, name, description, enabled state and triggers change together. A
+  file the checks refuse is left on disk and changes none of them.
+- A draft in the app is left as it is. Publishing it later replaces the
+  file's version.
 - `enabled: false` turns the workflow off.
 - A new file creates and publishes a workflow; deleting the file
   archives it (refused while it has active runs, and the file comes
