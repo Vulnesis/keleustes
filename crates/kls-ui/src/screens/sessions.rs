@@ -74,6 +74,8 @@ struct Detail {
     /// A read-only mirror of a live native session (native adoption
     /// `follow`): no composer, keys, controls or Screen.
     read_only: bool,
+    /// "Migrated from codex"; empty for a session that was not.
+    migrated: String,
 }
 
 /// Entries already loaded for the selected session, so a new entry costs
@@ -571,8 +573,15 @@ impl Screen {
                     .await
                     .unwrap_or_default();
                 let read_only = core.native_read_only(&id).await.unwrap_or(false);
+                let migrated = match &session {
+                    Some(s) => core.migrated_from(&s.dispatch_id).await?,
+                    None => None,
+                };
                 Ok(Detail {
                     read_only,
+                    migrated: migrated
+                        .map(|h| format!("Migrated from {h}"))
+                        .unwrap_or_default(),
                     facts,
                     context,
                     outcome,
@@ -1271,6 +1280,11 @@ impl Screen {
                         (icons::ROBOT, "Agent", &s.agent),
                         (icons::TAG, "Kind", &s.kind),
                         (icons::GIT_COMMIT, "Commit", &git),
+                        (
+                            icons::GIT_FORK,
+                            "The original is still in its harness unless you deleted it",
+                            &detail.migrated,
+                        ),
                         (icons::TREE_STRUCTURE, "Asked by node", &detail.origin),
                         (icons::TAG, "Label", &detail.label),
                         (

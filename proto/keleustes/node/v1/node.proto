@@ -525,7 +525,10 @@ message Capabilities {
   // "answers" (answers_json), "gates" (the gate keys in options), "adhoc"
   // (adhoc), "plan_upload" (a plan-mode session returns its plan file),
   // "session_actions" (the console session actions in Command.name),
-  // "attachments" (Dispatch.attachments and Prompt.attachments, row 53). An
+  // "attachments" (Dispatch.attachments and Prompt.attachments, row 53),
+  // "native_adopt" (native_adopt), "native_migrate" (its "migrate"),
+  // "native_sidecars" (a native bundle may carry the files a session keeps
+  // beside its transcript, as NativeBundleMeta file "sidecars.tar"). An
   // older host sends none; Keleustes then sends none of those fields.
   repeated string dispatch_features = 12;
   // The host takes A2A announces (kind "announce") and answers them with
@@ -697,9 +700,12 @@ message Dispatch {
   repeated Attachment attachments = 58;
   // Native adoption (kind "session"): "resume" (continue the native
   // session in a new harness session), "follow" (read-only mirror of a
-  // live one) or "teleport_in" (import a teleported native bundle, then
-  // resume). native_key is NativeSession.key on this host, or for
-  // teleport_in the key of the source session (the bundle names it).
+  // live one), "teleport_in" (import a teleported native bundle, then
+  // resume) or "migrate" (convert a copy and continue it in another
+  // harness: harness names the target, "belai" included, and
+  // options["migrate_mode"] is "history" or "summary"). native_key is
+  // NativeSession.key on this host, or for teleport_in the key of the source
+  // session (the bundle names it).
   string native_adopt = 59;
   string native_key = 60;
   // Session title (dispatch feature "title"): one line, at most 64 of

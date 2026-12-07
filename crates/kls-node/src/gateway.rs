@@ -475,6 +475,7 @@ async fn check_dispatch(core: &Core, node: &Node, spec: &DispatchSpec) -> Result
     let native_opts = [
         kls_core::native::OPT_CONFIRM,
         kls_core::native::OPT_TELEPORT_ID,
+        kls_core::native::OPT_MIGRATE_MODE,
     ];
     if spec.native_adopt.is_empty() && native_opts.iter().any(|k| spec.options.contains_key(*k)) {
         return Err("native adoption options come with native_adopt".into());
@@ -491,10 +492,25 @@ async fn check_dispatch(core: &Core, node: &Node, spec: &DispatchSpec) -> Result
             || spec.native_key.is_empty()
             || !matches!(
                 spec.native_adopt.as_str(),
-                "resume" | "follow" | "teleport_in"
+                "resume" | "follow" | "teleport_in" | "migrate"
             )
         {
             return Err("a native adoption is a harness session naming the native session".into());
+        }
+        let mode = spec.options.get(kls_core::native::OPT_MIGRATE_MODE);
+        if spec.native_adopt == "migrate" {
+            let feature = kls_core::native::FEATURE_MIGRATE;
+            if !node.host.capabilities.takes_feature(feature) {
+                return Err(format!(
+                    "node {} does not migrate sessions (update Belai on the host)",
+                    node.name
+                ));
+            }
+            if !matches!(mode.map(String::as_str), Some("history" | "summary")) {
+                return Err("a migration carries the history or a summary".into());
+            }
+        } else if mode.is_some() {
+            return Err("migrate_mode comes with a migration".into());
         }
         if spec.native_adopt == "teleport_in"
             && spec

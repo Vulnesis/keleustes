@@ -105,6 +105,10 @@ keleustes sessions command <id> stop --json
   looks for new ones now; `sessions adopt <node> <key>
   --action resume|follow|teleport [--to <node> --cwd <dir>]` adopts one. A
   live session can only be followed (read-only); refusals carry the reason.
+- `sessions migrate <node> <key> --to-harness <id> [--mode history|summary]`
+  continues one in another harness on its node (`belai` included). The
+  original stays. The target's model provider receives the conversation, so
+  only migrate when the owner asked for it.
 - `sessions delete <session>` (or `<node> <key>`) lists what deleting an
   ended session would remove from its node. With `--yes` it is deleted for
   good: only when the owner asked for that session to be deleted.

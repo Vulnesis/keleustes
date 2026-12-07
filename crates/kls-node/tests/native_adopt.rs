@@ -134,6 +134,17 @@ impl TestNode {
 /// A node offering /work with Claude Code; `native` sets
 /// Capabilities.native_sessions.
 async fn join(h: &Harness, name: &str, native: bool) -> TestNode {
+    let features: &[&str] = if native { &["native_adopt"] } else { &[] };
+    join_with(h, name, native, features, &["claude-code"]).await
+}
+
+async fn join_with(
+    h: &Harness,
+    name: &str,
+    native: bool,
+    features: &[&str],
+    harnesses: &[&str],
+) -> TestNode {
     let ca = h.hub.pki_ca_pem();
     let minted = h.hub.mint_token(name, token::DEFAULT_TTL_MS).await.unwrap();
     let p = token::Payload::decode(&minted.token).unwrap();
@@ -155,20 +166,19 @@ async fn join(h: &Harness, name: &str, native: bool) -> TestNode {
                     harness_sessions: true,
                     native_sessions: native,
                     dispatch_kinds: vec!["session".into()],
-                    dispatch_features: if native {
-                        vec!["native_adopt".into()]
-                    } else {
-                        Vec::new()
-                    },
+                    dispatch_features: features.iter().map(|f| f.to_string()).collect(),
                     ..Default::default()
                 }),
-                harnesses: vec![pb::Harness {
-                    id: "claude-code".into(),
-                    name: "Claude Code".into(),
-                    state: "launch".into(),
-                    resume: true,
-                    ..Default::default()
-                }],
+                harnesses: harnesses
+                    .iter()
+                    .map(|id| pb::Harness {
+                        id: id.to_string(),
+                        name: id.to_string(),
+                        state: "launch".into(),
+                        resume: true,
+                        ..Default::default()
+                    })
+                    .collect(),
                 ..Default::default()
             }),
         })
@@ -433,6 +443,99 @@ async fn resume_dispatch_carries_the_adoption_fields_and_is_audited() {
     );
     assert!(!core.native_read_only("s1").await.unwrap());
     core.queue_prompt("s1", "go on").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_migration_names_the_new_harness_and_what_it_carries() {
+    let h = start().await;
+    let features = ["native_adopt", "native_migrate"];
+    let a = join_with(&h, "a", true, &features, &["claude-code", "codex"]).await;
+    let old = join_with(&h, "old", true, &["native_adopt"], &["codex"]).await;
+    let (tx, mut down) = a.link().await;
+    let (otx, _odown) = old.link().await;
+    let core = h.core();
+    let rows = vec![native('a', "idle"), native('c', "live")];
+    report(core, &tx, &a.id, frame(true, rows, vec![]), 2).await;
+    let rows = vec![native('e', "idle")];
+    report(core, &otx, &old.id, frame(true, rows, vec![]), 1).await;
+    let migrate = |node: &str, k: char, to: &str, mode: &str| AdoptRequest {
+        target_harness: to.into(),
+        mode: mode.into(),
+        ..adopt(node, k, "migrate")
+    };
+
+    let got = core
+        .adopt_native(&migrate(&a.id, 'a', "codex", "history"))
+        .await
+        .unwrap();
+    let d = next_dispatch(&mut down).await;
+    assert_eq!(d.id, got.dispatch_id);
+    assert_eq!(
+        (
+            d.native_adopt.as_str(),
+            d.native_key.as_str(),
+            d.harness.as_str(),
+            d.cwd.as_str(),
+            d.options.get("migrate_mode").map(String::as_str)
+        ),
+        (
+            "migrate",
+            key('a').as_str(),
+            "codex",
+            "/work/api",
+            Some("history")
+        )
+    );
+    assert!(d.vault.is_none(), "own login: no key leaves the vault");
+    assert!(ledger_has(core, "native.adopt migrate").await);
+    assert!(ledger_has(core, "\"targetHarness\":\"codex\"").await);
+    // The new session knows where it came from, also once the original is gone.
+    let gone = frame(false, vec![], vec![key('a')]);
+    report(core, &tx, &a.id, gone, 1).await;
+    let from = core.migrated_from(&d.id).await.unwrap();
+    assert_eq!(from.as_deref(), Some("claude-code"));
+    assert_eq!(core.migrated_from("").await.unwrap(), None);
+
+    // belai itself is a target too.
+    let back = frame(false, vec![native('a', "idle")], vec![]);
+    report(core, &tx, &a.id, back, 2).await;
+    core.adopt_native(&migrate(&a.id, 'a', "belai", "summary"))
+        .await
+        .unwrap();
+    let d = next_dispatch(&mut down).await;
+    assert_eq!(
+        (d.harness.as_str(), d.options["migrate_mode"].as_str()),
+        ("belai", "summary")
+    );
+
+    for (req, want) in [
+        (migrate(&a.id, 'c', "codex", "history"), LIVE_REFUSAL),
+        (migrate(&a.id, 'a', "claude-code", "history"), "already"),
+        (migrate(&a.id, 'a', "goose", "history"), "cannot start"),
+        (migrate(&a.id, 'a', "codex", "all"), "history or a summary"),
+        (migrate(&old.id, 'e', "codex", "history"), "update belai"),
+    ] {
+        let e = core.adopt_native(&req).await.unwrap_err().to_string();
+        assert!(e.contains(want), "{e}");
+    }
+    assert!(ledger_has(core, "native.adopt migrate refused").await);
+    // The gateway holds the same line for any other caller.
+    let g = core.gateway().unwrap();
+    let mut spec = kls_core::DispatchSpec {
+        cwd: "/work/api".into(),
+        harness: "codex".into(),
+        native_adopt: "migrate".into(),
+        native_key: key('a'),
+        ..Default::default()
+    };
+    assert!(g.dispatch(&a.id, spec.clone()).await.is_err(), "no mode");
+    spec.options.insert("migrate_mode".into(), "history".into());
+    assert!(g.dispatch(&old.id, spec.clone()).await.is_err(), "old host");
+    spec.native_adopt = "resume".into();
+    assert!(g.dispatch(&a.id, spec).await.is_err(), "not a migration");
+    kls_core::control::stop(core, "drill").await.unwrap();
+    let req = migrate(&a.id, 'a', "codex", "history");
+    assert!(core.adopt_native(&req).await.is_err());
 }
 
 #[tokio::test]

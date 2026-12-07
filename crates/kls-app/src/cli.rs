@@ -229,6 +229,23 @@ pub enum SessionsCmd {
         #[arg(long, default_value_t = 120)]
         wait: u64,
     },
+    /// Continue a native session in another harness on its node. The node
+    /// converts a copy; the original stays as it is.
+    Migrate {
+        node: String,
+        /// The native session's key (sessions native).
+        key: String,
+        /// The harness to continue in (sessions harnesses), or belai.
+        #[arg(long)]
+        to_harness: String,
+        /// history: the messages, with tool calls as text. summary: a fresh
+        /// session that starts from a written summary.
+        #[arg(long, default_value = "history", value_parser = ["history", "summary"])]
+        mode: String,
+        /// The session reads "uncertain" and you know it has ended (audited).
+        #[arg(long)]
+        confirm_uncertain: bool,
+    },
     /// Print a session's transcript.
     Transcript {
         session: String,
@@ -332,6 +349,7 @@ impl SessionsCmd {
             SessionsCmd::Scan { .. } => "sessions.scan",
             SessionsCmd::Delete { .. } => "sessions.delete",
             SessionsCmd::Adopt { .. } => "sessions.adopt",
+            SessionsCmd::Migrate { .. } => "sessions.migrate",
             SessionsCmd::Transcript { .. } => "sessions.transcript",
             SessionsCmd::Prompt { .. } => "sessions.prompt",
             SessionsCmd::Teleport { .. } => "sessions.teleport",
@@ -379,6 +397,20 @@ fn host_refusal(e: anyhow::Error) -> anyhow::Error {
         _ => Code::RefusedNode,
     };
     fail(code, format!("{e:#}"))
+}
+
+/// Adopts a native session; a refusal carries the code an agent can act on.
+async fn adopt_native(
+    core: &Core,
+    req: &kls_core::native::AdoptRequest,
+) -> Result<kls_core::native::Adopted> {
+    core.adopt_native(req).await.map_err(|e| {
+        if e.downcast_ref::<kls_core::control::Blocked>().is_some() {
+            e
+        } else {
+            fail(Code::RefusedPolicy, e.to_string())
+        }
+    })
 }
 
 /// Waits until teleport `id` has its bundle ("ready" or "delivered"), up to
@@ -1303,14 +1335,9 @@ pub async fn run(core: &Core, hub: &kls_node::Hub, cmd: &SessionsCmd, ctx: &Ctx)
                 target_cwd: cwd.clone().unwrap_or_default(),
                 actor: "owner:cli".into(),
                 confirm_uncertain: *confirm_uncertain,
+                ..Default::default()
             };
-            let got = match core.adopt_native(&req).await {
-                Ok(g) => g,
-                Err(e) if e.downcast_ref::<kls_core::control::Blocked>().is_some() => {
-                    return Err(e);
-                }
-                Err(e) => return Err(fail(Code::RefusedPolicy, e.to_string())),
-            };
+            let got = adopt_native(core, &req).await?;
             let handle = if got.dispatch_id.is_empty() {
                 &got.teleport_id
             } else {
@@ -1334,6 +1361,33 @@ pub async fn run(core: &Core, hub: &kls_node::Hub, cmd: &SessionsCmd, ctx: &Ctx)
                     got.dispatch_id
                 )];
             }
+            Ok(d)
+        }
+        SessionsCmd::Migrate {
+            node,
+            key,
+            to_harness,
+            mode,
+            confirm_uncertain,
+        } => {
+            let req = kls_core::native::AdoptRequest {
+                node_id: node_id(core, node).await?,
+                key: key.clone(),
+                action: "migrate".into(),
+                target_harness: to_harness.clone(),
+                mode: mode.clone(),
+                actor: "owner:cli".into(),
+                confirm_uncertain: *confirm_uncertain,
+                ..Default::default()
+            };
+            let got = adopt_native(core, &req).await?;
+            ctx.out(&got.dispatch_id);
+            let mut d = Done::data(json!({ "adoptionId": got.adoption_id,
+                "dispatchId": got.dispatch_id, "harness": to_harness, "mode": mode }));
+            d.next = vec![format!(
+                "keleustes sessions wait {} --for started",
+                got.dispatch_id
+            )];
             Ok(d)
         }
         SessionsCmd::Requests { state } => {

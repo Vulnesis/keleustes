@@ -274,6 +274,9 @@ fn data_doc(verb: &str) -> &'static str {
         "sessions adopt" => {
             "{adoptionId, dispatchId, teleportId}: resume/follow queue a session dispatch; teleport asks the source for a bundle and the target continues it once stored"
         }
+        "sessions migrate" => {
+            "{adoptionId, dispatchId, harness, mode}: the node converts a copy and continues it in harness; the original stays"
+        }
         "contract" => "the contract (or one schema with --schema, the skill with --skill)",
         "analyze-usage" => "{findings: [finding], counts, appended}",
         "install-desktop" => {

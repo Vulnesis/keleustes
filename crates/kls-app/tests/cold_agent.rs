@@ -667,6 +667,14 @@ async fn delete_and_scan_say_what_they_did() {
     assert_eq!(code, 0);
     let (code, _) = cli(&h, &["sessions", "native", "--json"]).await;
     assert_eq!(code, 2, "a node or --all");
+
+    let key = "a".repeat(64);
+    let to = ["sessions", "migrate", &node_id, &key, "--json"];
+    let (code, _) = cli(&h, &to).await;
+    assert_eq!(code, 2, "a migration names the harness");
+    let (_, lines) = cli(&h, &[&to[..], &["--to-harness", "codex"]].concat()).await;
+    let env = last(&lines);
+    assert_eq!(env["code"], "refused_policy", "{env}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

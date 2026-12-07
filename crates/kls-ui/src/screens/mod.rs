@@ -29,6 +29,7 @@ pub mod repos;
 pub mod routing;
 pub mod runs;
 pub mod session_delete;
+pub mod session_migrate;
 pub mod sessions;
 pub mod settings;
 pub mod templates;

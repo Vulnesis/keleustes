@@ -1,11 +1,13 @@
 //! Native sessions: the past sessions third-party harnesses left on each
 //! node (as the node reports them; titles are untrusted text, cleaned on
 //! the way in), and adopting one: Continue here, Follow a live one
-//! read-only, or Teleport it to another node's trusted directory. An action
-//! the session or node cannot take is shown disabled with the reason. The
-//! Sessions screen lists them with the sessions recorded here.
+//! read-only, Migrate it to another harness, or Teleport it to another
+//! node's trusted directory. An action the session or node cannot take is
+//! shown disabled with the reason. The Sessions screen lists them with the
+//! sessions recorded here.
 
 use crate::model::{Model, Notice};
+use crate::screens::session_migrate;
 use crate::theme::{Palette, palette};
 use crate::{fmt, icons, kit, theme};
 use egui::RichText;
@@ -128,6 +130,7 @@ pub fn facts_ui(ui: &mut egui::Ui, r: &NativeSession, node: &str) {
 #[derive(Default)]
 pub struct NativeActions {
     teleport: Option<TeleportPick>,
+    migrate: Option<session_migrate::Pick>,
     confirm: Option<Confirm>,
 }
 
@@ -141,6 +144,7 @@ fn adopt(model: &Model, req: AdoptRequest) {
                 "Teleport {} asked; the target continues it once the bundle is in",
                 &got.teleport_id[..8.min(got.teleport_id.len())]
             ),
+            "migrate" => format!("Migrating the session to {}", req.target_harness),
             _ => "Continuing the session here".to_string(),
         };
         Ok(Some(Notice::Info(what)))
@@ -151,10 +155,32 @@ impl NativeActions {
     /// The dialogs the actions opened.
     pub fn dialogs_ui(&mut self, ctx: &egui::Context, model: &Model, rows: &[Row], nodes: &[Node]) {
         self.teleport_dialog(ctx, model, rows, nodes);
+        self.migrate_dialog(ctx, model, rows, nodes);
         self.confirm_dialog(ctx, model);
     }
 
-    /// Teleport, Follow (while it runs) and Continue, for a right to left row.
+    fn migrate_dialog(&mut self, ctx: &egui::Context, model: &Model, rows: &[Row], nodes: &[Node]) {
+        let Some(m) = self.migrate.as_mut() else {
+            return;
+        };
+        let row = rows
+            .iter()
+            .filter_map(|r| r.native.as_ref())
+            .find(|r| r.node_id == m.node_id && r.key == m.key);
+        let node = nodes.iter().find(|n| n.id == m.node_id);
+        let done = match (row, node) {
+            (Some(row), Some(node)) => m.ui(ctx, &title_text(row), row, node),
+            _ => Some(None),
+        };
+        if let Some(req) = done {
+            self.migrate = None;
+            if let Some(req) = req {
+                adopt(model, req);
+            }
+        }
+    }
+
+    /// Migrate, Teleport, Follow (while it runs) and Continue.
     pub fn actions_ui(&mut self, ui: &mut egui::Ui, model: &Model, r: &NativeSession, node: &Node) {
         let req = |action: AdoptAction| AdoptRequest {
             node_id: r.node_id.clone(),
@@ -163,6 +189,17 @@ impl NativeActions {
             actor: "owner".into(),
             ..Default::default()
         };
+        let why = refusal(r, AdoptAction::Migrate, true, node, None);
+        let b = ui.add_enabled(
+            why.is_none(),
+            egui::Button::new(icons::label(icons::GIT_FORK, "Migrate to…")),
+        );
+        if let Some(why) = &why {
+            b.clone().on_disabled_hover_text(why);
+        }
+        if b.on_hover_text("Continue it in another harness").clicked() {
+            self.migrate = Some(session_migrate::Pick::new(r));
+        }
         let tp = refusal(r, AdoptAction::Teleport, true, node, None);
         let b = ui.add_enabled(
             tp.is_none(),
@@ -361,6 +398,7 @@ impl NativeActions {
                                 target_cwd: t.dir.clone(),
                                 actor: "owner".into(),
                                 confirm_uncertain: t.confirm_uncertain,
+                                ..Default::default()
                             },
                         );
                         done = true;
