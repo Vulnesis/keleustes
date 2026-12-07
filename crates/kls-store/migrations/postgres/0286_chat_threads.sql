@@ -5,6 +5,7 @@ CREATE TABLE chat_threads (
     connector TEXT NOT NULL,
     channel TEXT NOT NULL,
     thread TEXT NOT NULL,
+    alias TEXT NOT NULL DEFAULT '',
     session_id TEXT NOT NULL DEFAULT '',
     ask_id TEXT NOT NULL DEFAULT '',
     run_id TEXT NOT NULL DEFAULT '',

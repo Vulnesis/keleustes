@@ -1,7 +1,7 @@
 //! Slack: the Web API to post, Socket Mode to hear replies. Both are
 //! connections this machine opens, so no public address is needed.
 
-use super::{App, Config, Poster, Reply, heard, http, secrets, state};
+use super::{App, Config, Posted, Poster, Reply, heard, http, secrets, state};
 use crate::service::Service;
 use anyhow::{Context, Result, anyhow, bail};
 use futures::{SinkExt, StreamExt};
@@ -82,7 +82,7 @@ impl Poster for Slack {
         App::Slack
     }
 
-    async fn post(&self, channel: &str, thread: Option<&str>, text: &str) -> Result<String> {
+    async fn post(&self, channel: &str, thread: Option<&str>, text: &str) -> Result<Posted> {
         let mut b = json!({ "channel": channel, "text": escape(text), "unfurl_links": false });
         if let Some(t) = thread {
             b["thread_ts"] = json!(t);

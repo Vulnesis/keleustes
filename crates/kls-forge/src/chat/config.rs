@@ -8,21 +8,30 @@ use std::collections::BTreeMap;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum App {
     Slack,
+    Discord,
+    Teams,
+    GoogleChat,
 }
 
 impl App {
-    pub const ALL: [App; 1] = [App::Slack];
+    pub const ALL: [App; 4] = [App::Slack, App::Discord, App::Teams, App::GoogleChat];
 
     /// The connector kind in the vault.
     pub fn id(self) -> &'static str {
         match self {
             App::Slack => "slack",
+            App::Discord => "discord",
+            App::Teams => "teams",
+            App::GoogleChat => "google_chat",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
             App::Slack => "Slack",
+            App::Discord => "Discord",
+            App::Teams => "Teams",
+            App::GoogleChat => "Google Chat",
         }
     }
 
@@ -97,10 +106,10 @@ fn pairs(s: &str) -> Result<Vec<(String, String)>> {
 pub fn people(s: &str) -> Result<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
     for (id, name) in pairs(s)? {
-        // Google's ids are users/123, Microsoft's are GUIDs.
+        // Google's ids are users/123; Microsoft's are GUIDs or 29:1a_b-c.
         let ok = id
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '/'));
+            .all(|c| c.is_ascii_alphanumeric() || "-/:_.".contains(c));
         if !ok || name.chars().any(char::is_control) {
             bail!("{id:?} is not a user id");
         }

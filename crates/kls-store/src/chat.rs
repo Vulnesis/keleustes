@@ -12,8 +12,10 @@ pub struct ChatThread {
     /// "slack", "discord", "teams", "google_chat".
     pub connector: String,
     pub channel: String,
-    /// What the service calls the thread.
+    /// What the service calls the thread, or the code we gave it.
     pub thread: String,
+    /// What the service calls it when `thread` is our code, or "".
+    pub alias: String,
     /// The question it carries ...
     pub session_id: String,
     pub ask_id: String,
@@ -24,13 +26,14 @@ pub struct ChatThread {
     pub created_at: i64,
 }
 
-const COLS: &str = "connector, channel, thread, session_id, ask_id, run_id, url, created_at";
+const COLS: &str = "connector, channel, thread, alias, session_id, ask_id, run_id, url, created_at";
 
 fn row(r: &sqlx::any::AnyRow) -> Result<ChatThread> {
     Ok(ChatThread {
         connector: r.try_get("connector")?,
         channel: r.try_get("channel")?,
         thread: r.try_get("thread")?,
+        alias: r.try_get("alias")?,
         session_id: r.try_get("session_id")?,
         ask_id: r.try_get("ask_id")?,
         run_id: r.try_get("run_id")?,
@@ -42,11 +45,12 @@ fn row(r: &sqlx::any::AnyRow) -> Result<ChatThread> {
 impl Store {
     pub async fn add_chat_thread(&self, t: &ChatThread) -> Result<()> {
         sqlx::query(self.sql(&format!(
-            "INSERT INTO chat_threads ({COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+            "INSERT INTO chat_threads ({COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )))
         .bind(&t.connector)
         .bind(&t.channel)
         .bind(&t.thread)
+        .bind(&t.alias)
         .bind(&t.session_id)
         .bind(&t.ask_id)
         .bind(&t.run_id)
@@ -70,7 +74,7 @@ impl Store {
     }
 
     /// The thread a message is in. Without a channel, the service's thread
-    /// ids are unique on their own.
+    /// ids are unique on their own, and the alias counts too.
     pub async fn chat_thread(
         &self,
         connector: &str,
@@ -86,8 +90,11 @@ impl Store {
                 .await
             }
             None => {
-                self.chat_thread_where("connector = ? AND thread = ?", &[connector, thread])
-                    .await
+                self.chat_thread_where(
+                    "connector = ? AND (thread = ? OR (alias <> '' AND alias = ?))",
+                    &[connector, thread, thread],
+                )
+                .await
             }
         }
     }
@@ -185,6 +192,17 @@ mod tests {
         s.set_chat_thread_url(&run, "https://x/1").await.unwrap();
         let of = s.chat_thread_of_run("slack", "r1").await.unwrap();
         assert_eq!(of.unwrap().url, "https://x/1");
+        let coded = ChatThread {
+            connector: "google_chat".into(),
+            thread: "ABC234".into(),
+            alias: "spaces/1/threads/2".into(),
+            ..run.clone()
+        };
+        s.add_chat_thread(&coded).await.unwrap();
+        for (t, found) in [("ABC234", true), ("spaces/1/threads/2", true), ("", false)] {
+            let at = s.chat_thread("google_chat", None, t).await.unwrap();
+            assert_eq!(at.is_some(), found, "{t}");
+        }
         assert!(s.take_chat_reply("slack", "C1 2").await.unwrap());
         assert!(!s.take_chat_reply("slack", "C1 2").await.unwrap());
         assert!(s.take_chat_reply("discord", "C1 2").await.unwrap());

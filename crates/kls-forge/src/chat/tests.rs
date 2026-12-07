@@ -17,6 +17,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
 
+mod services;
+
 const ISSUE: &str = "https://github.com/acme/api/issues/7";
 const COMMENTS: &str = "/repos/acme/api/issues/7/comments";
 

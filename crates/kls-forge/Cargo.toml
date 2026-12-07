@@ -34,8 +34,9 @@ rustls.workspace = true
 sha2.workspace = true
 tokio-rustls.workspace = true
 zeroize.workspace = true
-# Chat replies: Slack Socket Mode and its tokens.
+# Chat replies: the websockets, the tokens and Google's signatures.
 kls-vault.workspace = true
+ring.workspace = true
 tokio-tungstenite.workspace = true
 webpki-roots.workspace = true
 

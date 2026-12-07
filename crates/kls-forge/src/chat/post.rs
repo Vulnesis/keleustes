@@ -69,7 +69,8 @@ async fn question(core: &Core, session: &str, ask_id: &str) -> Result<Option<Mes
     let place = if s.repo.is_empty() { &s.title } else { &s.repo };
     let mut text = format!("Question in {}\n{}", cut(place), cut(&ask.title));
     for o in ask.options.iter().take(20) {
-        text.push_str(&format!("\n• {}", cut(&o.label)));
+        let label: String = o.label.chars().take(200).collect();
+        text.push_str(&format!("\n• {label}"));
     }
     Ok(Some(Message::Question {
         session: session.into(),
@@ -181,10 +182,12 @@ pub async fn send(core: &Core, cfg: &Config, api: &dyn Poster, m: Message) -> Re
             };
             control::check(core, "chat", &session, "chat:question").await?;
             let text = format!("{text}\n\n{}", api.how());
+            let at = api.post(channel, None, &text).await?;
             let t = ChatThread {
                 connector: app.into(),
                 channel: channel.into(),
-                thread: api.post(channel, None, &text).await?,
+                thread: at.thread,
+                alias: at.alias,
                 session_id: session,
                 ask_id: ask,
                 ..Default::default()
@@ -231,10 +234,12 @@ pub async fn send(core: &Core, cfg: &Config, api: &dyn Poster, m: Message) -> Re
             let Some(channel) = cfg.channel_for(topic) else {
                 return Ok(());
             };
+            let at = api.post(channel, None, &format!("{head}\n{text}")).await?;
             let t = ChatThread {
                 connector: app.into(),
                 channel: channel.into(),
-                thread: api.post(channel, None, &format!("{head}\n{text}")).await?,
+                thread: at.thread,
+                alias: at.alias,
                 run_id: run,
                 ..Default::default()
             };

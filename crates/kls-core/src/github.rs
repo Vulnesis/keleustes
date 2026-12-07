@@ -122,11 +122,11 @@ pub mod settings {
     pub const INGRESS_GENERATION: &str = "ingress.generation";
     /// Post questions to chat and take replies ("on", "off" default; docs/chat.md).
     pub const CHAT_REPLIES: &str = "chat.replies";
-    /// Which service: "slack" (default).
+    /// Which service: "slack" (default), "discord", "teams", "google_chat".
     pub const CHAT_APP: &str = "chat.app";
     /// Topics that go to another channel: `<topic>=<channel or off>`.
     pub const CHAT_ROUTES: &str = "chat.routes";
-    /// The channel's id.
+    /// The channel's id; for Teams and Google Chat the connector's name.
     pub const CHAT_CHANNEL: &str = "chat.channel";
     /// Who may answer: `<user id>=<name>`, comma-separated.
     pub const CHAT_PEOPLE: &str = "chat.people";

@@ -15,6 +15,8 @@
 //! services below only carry messages.
 
 pub mod config;
+pub mod discord;
+pub mod hooks;
 pub mod post;
 pub mod slack;
 pub mod take;
@@ -44,18 +46,41 @@ const MAX_RETRY: Duration = Duration::from_secs(300);
 /// A connection that lasted this long was a good one.
 const STEADY: Duration = Duration::from_secs(60);
 
+/// The thread a post is in: see [`ChatThread`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Posted {
+    pub thread: String,
+    pub alias: String,
+}
+
+impl From<&str> for Posted {
+    fn from(thread: &str) -> Self {
+        Self {
+            thread: thread.into(),
+            alias: String::new(),
+        }
+    }
+}
+
 /// A service that takes messages.
 #[async_trait::async_trait]
 pub trait Poster: Send + Sync {
     fn app(&self) -> App;
 
     /// Posts plain `text` to a thread, or starts one. Returns the thread.
-    async fn post(&self, channel: &str, thread: Option<&str>, text: &str) -> Result<String>;
+    async fn post(&self, channel: &str, thread: Option<&str>, text: &str) -> Result<Posted>;
 
     /// How to reply, shown with the first message.
     fn how(&self) -> &'static str {
         "Reply in this thread to answer."
     }
+}
+
+/// Whether `s` is a link with nothing in it a service could read as markup.
+fn plain_url(s: &str) -> bool {
+    s.starts_with("https://")
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/:.-_#?=&%~+".contains(c))
 }
 
 /// The client every service is called with.
@@ -101,6 +126,8 @@ async fn secrets(
 async fn poster(core: &Core, app: App) -> Result<Box<dyn Poster>> {
     Ok(match app {
         App::Slack => Box::new(slack::open(core).await?),
+        App::Discord => Box::new(discord::open(core).await?),
+        App::Teams | App::GoogleChat => Box::new(hooks::Hook::new(app, core, None)?),
     })
 }
 
@@ -181,9 +208,17 @@ async fn outbound(core: Core) {
 }
 
 /// One connection, until the service ends it or Settings change (`Ok`).
-async fn listen(svc: &Service, cfg: &Config, last: &mut String) -> Result<()> {
+async fn listen(
+    svc: &Service,
+    cfg: &Config,
+    at: &mut discord::Session,
+    last: &mut String,
+) -> Result<()> {
+    let core = svc.core();
     match cfg.app {
-        App::Slack => slack::run(svc, cfg, &slack::open(svc.core()).await?, last).await,
+        App::Slack => slack::run(svc, cfg, &slack::open(core).await?, last).await,
+        App::Discord => discord::run(svc, cfg, &discord::open(core).await?, at, last).await,
+        App::Teams | App::GoogleChat => hooks::watch(core, cfg, last).await,
     }
 }
 
@@ -193,11 +228,12 @@ async fn inbound(svc: Arc<Service>) {
     let core = svc.core().clone();
     let mut last = String::from("off");
     let mut wait = RETRY;
+    let mut at = discord::Session::default();
     loop {
         let began = std::time::Instant::now();
         let now = match Config::wanted(&core).await.context("not connected") {
             Ok(None) => "off".to_string(),
-            Ok(Some(cfg)) => match listen(&svc, &cfg, &mut last).await {
+            Ok(Some(cfg)) => match listen(&svc, &cfg, &mut at, &mut last).await {
                 Ok(()) => String::new(),
                 Err(e) => format!("not connected: {e:#}"),
             },

@@ -288,16 +288,27 @@ pub static SECTIONS: &[Section] = &[
     Section {
         id: "chat",
         title: "Chat replies",
-        desc: "Sessions' questions are posted to a Slack channel, and a reply in the thread answers them. The Slack connector in the Vault needs a bot token and an app token.",
+        desc: "Sessions' questions and runs that need someone are posted to a chat channel, and a reply there answers them. The service's connector is in the Vault; docs/chat.md has the steps.",
         fields: &[
-            f(crate::github::settings::CHAT_REPLIES, "Answer questions from Slack", Kind::Enum, "off")
+            f(crate::github::settings::CHAT_REPLIES, "Post to chat and take replies", Kind::Enum, "off")
                 .opts(&[("off", "Off"), ("on", "On")]),
-            f(crate::github::settings::CHAT_CHANNEL, "Channel id", Kind::Str, "")
+            f(crate::github::settings::CHAT_APP, "Service", Kind::Enum, "slack")
+                .opts(&[
+                    ("slack", "Slack"),
+                    ("discord", "Discord"),
+                    ("teams", "Microsoft Teams"),
+                    ("google_chat", "Google Chat"),
+                ])
+                .help("Teams and Google Chat send replies to the webhook listener, which needs an https public address."),
+            f(crate::github::settings::CHAT_CHANNEL, "Channel", Kind::Str, "")
                 .range(0.0, 100.0)
-                .help("From the channel's details in Slack, such as C012AB3CD. Invite the app to the channel."),
+                .help("Slack and Discord: the channel's id. Teams and Google Chat: the name of the connector in the Vault that posts to it."),
+            f(crate::github::settings::CHAT_ROUTES, "Other channels", Kind::Str, "")
+                .range(0.0, 1000.0)
+                .help("Topics that go elsewhere: failed=C045EF6GH, notify=off. Topics: question, approval, failed, notify, finished. Finished runs start a thread only when listed."),
             f(crate::github::settings::CHAT_PEOPLE, "Who may answer", Kind::Str, "")
                 .range(0.0, 4000.0)
-                .help("Slack member ids and names: U012AB3CD=Ana, U045EF6GH=Bo. Their replies act with your rights; everyone else is ignored."),
+                .help("The service's user ids and names: U012AB3CD=Ana, U045EF6GH=Bo. Their replies act with your rights; everyone else is ignored."),
         ],
     },
     Section {

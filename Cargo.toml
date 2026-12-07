@@ -91,6 +91,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 # Slack Socket Mode (kls-forge chat), on the same rustls as everything else.
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 webpki-roots = "1"
+ring = "0.17"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 hyper = "1"
 hyper-util = { version = "0.1", features = ["tokio"] }
