@@ -203,6 +203,7 @@ pub struct Foot<'a> {
     danger: bool,
     cancel: &'a str,
     also: &'a str,
+    also_danger: bool,
 }
 
 impl<'a> Foot<'a> {
@@ -219,6 +220,7 @@ impl<'a> Foot<'a> {
             danger: false,
             cancel: "Cancel",
             also: "",
+            also_danger: false,
         }
     }
     pub fn icon(mut self, icon: &'a str) -> Self {
@@ -261,6 +263,13 @@ impl<'a> Foot<'a> {
         self.also = text;
         self
     }
+    /// A second action that rejects or ends something: red, and kept apart
+    /// from the main one.
+    pub fn also_danger(mut self, text: &'a str) -> Self {
+        self.also = text;
+        self.also_danger = true;
+        self
+    }
 
     fn ui(self, ui: &mut Ui) -> Act {
         let p = palette(ui.ctx());
@@ -291,17 +300,25 @@ impl<'a> Foot<'a> {
                             ui.add(egui::Spinner::new().size(16.0));
                         }
                     }
-                    if !self.also.is_empty()
-                        && ui
-                            .add_enabled(!self.busy, big_button(&p, self.also, Kind::Ghost))
-                            .clicked()
-                    {
-                        *act = Act::Also;
+                    let also = |ui: &mut Ui, act: &mut Act, kind: Kind| {
+                        if !self.also.is_empty()
+                            && ui
+                                .add_enabled(!self.busy, big_button(&p, self.also, kind))
+                                .clicked()
+                        {
+                            *act = Act::Also;
+                        }
+                    };
+                    if !self.also_danger {
+                        also(ui, act, Kind::Ghost);
                     }
                     if !self.cancel.is_empty()
                         && ui.add(big_button(&p, self.cancel, Kind::Ghost)).clicked()
                     {
                         *act = Act::Close;
+                    }
+                    if self.also_danger {
+                        also(ui, act, Kind::Danger);
                     }
                 };
                 let color = if self.bad { p.red } else { p.muted };

@@ -7,6 +7,8 @@
 use crate::fmt;
 use crate::icons;
 use crate::kit;
+use crate::kit::dialog::{self, Act, Dialog, Foot};
+use crate::kit::field::{self, Field, Num, Sep, weight};
 use crate::loader::Loader;
 use crate::model::{Model, Notice};
 use crate::theme;
@@ -62,18 +64,145 @@ enum SortBy {
 
 #[derive(Clone, Default)]
 struct Detail {
+    /// The repository this was loaded for. After another one is opened, the
+    /// last one's detail is still here until the load finishes.
+    key: String,
     repo: Option<GhRepo>,
     pulls: Vec<GhPull>,
     /// "pull request", or "merge request" on GitLab.
     noun: &'static str,
+    /// "GitHub", "GitLab", …
+    forge: &'static str,
 }
 
-/// Unsaved settings of the open repository.
+#[derive(Default)]
+enum TaskState {
+    #[default]
+    Idle,
+    Busy,
+    Done,
+    Failed(String),
+}
+
+/// A dialog's background action. Its error shows in the dialog's footer and
+/// as a notice, since the dialog may be closed by then.
+#[derive(Clone, Default)]
+pub(super) struct Task(Arc<Mutex<TaskState>>);
+
+impl Task {
+    pub fn run<F, Fut>(&self, model: &Model, f: F)
+    where
+        F: FnOnce(Model) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = anyhow::Result<Option<Notice>>> + Send,
+    {
+        let slot = self.0.clone();
+        *slot.lock().unwrap() = TaskState::Busy;
+        model.act(move |m| async move {
+            let r = f(m).await;
+            *slot.lock().unwrap() = match &r {
+                Ok(_) => TaskState::Done,
+                Err(e) => TaskState::Failed(format!("{e:#}")),
+            };
+            r
+        });
+    }
+
+    pub fn busy(&self) -> bool {
+        matches!(*self.0.lock().unwrap(), TaskState::Busy)
+    }
+
+    /// Why the last run failed, or nothing.
+    pub fn error(&self) -> String {
+        match &*self.0.lock().unwrap() {
+            TaskState::Failed(e) => e.clone(),
+            _ => String::new(),
+        }
+    }
+
+    /// True once after a run succeeded.
+    pub fn take_done(&self) -> bool {
+        let mut s = self.0.lock().unwrap();
+        let done = matches!(*s, TaskState::Done);
+        if done {
+            *s = TaskState::Idle;
+        }
+        done
+    }
+}
+
+/// The settings dialog's unsaved values.
 struct Draft {
-    repo: String,
     settings: RepoSettings,
-    revision: i64,
     cap: String,
+    /// The stored settings the draft started from.
+    base: RepoSettings,
+    revision: i64,
+    saving: Task,
+}
+
+fn cap_text(cap: Option<i64>) -> String {
+    cap.map(|c| c.to_string()).unwrap_or_default()
+}
+
+impl Draft {
+    fn of(repo: &GhRepo) -> Self {
+        Self {
+            settings: repo.settings.clone(),
+            cap: cap_text(repo.settings.monthly_token_cap),
+            base: repo.settings.clone(),
+            revision: repo.revision,
+            saving: Task::default(),
+        }
+    }
+
+    fn dirty(&self) -> bool {
+        self.settings != self.base || self.cap.trim() != cap_text(self.base.monthly_token_cap)
+    }
+
+    /// The cap typed. A stored one nobody touched is kept whatever it is.
+    fn cap(&self) -> Result<Option<i64>, &'static str> {
+        let t = self.cap.trim();
+        if t == cap_text(self.base.monthly_token_cap) {
+            return Ok(self.base.monthly_token_cap);
+        }
+        if t.is_empty() {
+            return Ok(None);
+        }
+        match t.parse::<i64>() {
+            Ok(n) if n >= 0 => Ok(Some(n)),
+            _ => Err("Use a whole number, 0 or more."),
+        }
+    }
+
+    /// The settings to save.
+    fn request(&self) -> Result<RepoSettings, &'static str> {
+        Ok(RepoSettings {
+            monthly_token_cap: self.cap()?,
+            ..self.settings.clone()
+        })
+    }
+
+    fn say(&self) -> String {
+        match self.cap() {
+            Err(_) => "Fix the token cap".into(),
+            Ok(_) if !self.dirty() => "Nothing changed".into(),
+            Ok(None) => "No token cap".into(),
+            Ok(Some(n)) => format!("Records a cap of {n} tokens a month"),
+        }
+    }
+}
+
+/// Opts the repository out of the `known` default workflows missing from
+/// `runs`, and back into those in it. Keys this version does not know stay.
+fn set_runs(off: &mut Vec<String>, known: &[&str], runs: &[String]) {
+    for k in known {
+        let on = runs.iter().any(|r| r == k);
+        if on {
+            off.retain(|o| o != k);
+        } else if !off.iter().any(|o| o == k) {
+            off.push(k.to_string());
+        }
+    }
 }
 
 pub struct Screen {
@@ -84,6 +213,7 @@ pub struct Screen {
     filter: String,
     org: Option<String>,
     managed_only: bool,
+    /// The settings dialog, while it is open.
     draft: Option<Draft>,
     reviewers: String,
     sort: SortBy,
@@ -94,7 +224,10 @@ pub struct Screen {
     agents_md: super::init_draft::Window,
     /// Board project <-> repository mirror rows (`github.issue_mirror`).
     mirrors: Loader<Mirrors>,
+    /// The issue mirror dialog, while it is open.
     mirror_draft: Option<MirrorDraft>,
+    /// The connection whose removal waits for a yes.
+    removing: Option<Connection>,
 }
 
 /// The mirror rows, backfill counts per repository and the known projects.
@@ -112,9 +245,62 @@ struct MirrorDraft {
     hours: String,
     /// The stored row the draft started from.
     base: Option<MirrorRow>,
+    /// "Stop mirroring" waits for a yes.
+    stopping: bool,
+    saving: Task,
 }
 
 impl MirrorDraft {
+    /// Every mirror row with this one in place, ready to save.
+    fn request(&self, rows: &[MirrorRow]) -> Result<Vec<MirrorRow>, &'static str> {
+        let hours = match self.hours.trim().parse::<i64>() {
+            Ok(h) if h >= 0 => h,
+            _ => return Err("Fix the hours"),
+        };
+        let project = self.row.project.trim();
+        if project.is_empty() {
+            return Err("Name a board project");
+        }
+        let row = MirrorRow {
+            project: project.into(),
+            repo: self.repo.clone(),
+            escalate_hours: hours,
+            ..self.row.clone()
+        };
+        Ok(rows_with(rows, &self.repo, Some(row)))
+    }
+
+    /// A field's rule. "Ask" is no rule at all, so picking it drops the key.
+    fn set_rule(&mut self, f: &str, rule: String) {
+        if rule == "ask" {
+            self.row.rules.remove(f);
+        } else {
+            self.row.rules.insert(f.to_string(), rule);
+        }
+    }
+
+    fn say(&self) -> String {
+        if let Err(why) = self.request(&[]) {
+            return why.into();
+        }
+        if !self.dirty() {
+            return "Nothing changed".into();
+        }
+        let ask: Vec<&str> = FIELDS
+            .into_iter()
+            // Core asks for any rule it does not know.
+            .filter(|f| {
+                let r = self.row.rules.get(*f).map(String::as_str);
+                !matches!(r, Some("board" | "github"))
+            })
+            .collect();
+        if ask.is_empty() {
+            "Conflicts settle without you".into()
+        } else {
+            format!("You decide conflicts in {}", ask.join(", "))
+        }
+    }
+
     fn of(repo: &str, stored: Option<&MirrorRow>) -> Self {
         let row = stored.cloned().unwrap_or_else(|| MirrorRow {
             repo: repo.into(),
@@ -125,6 +311,8 @@ impl MirrorDraft {
             hours: row.escalate_hours.to_string(),
             row,
             base: stored.cloned(),
+            stopping: false,
+            saving: Task::default(),
         }
     }
 
@@ -190,14 +378,20 @@ impl Screen {
                     return Ok(Detail::default());
                 };
                 let store = core.store();
+                let kind = kls_forge::service(&core)
+                    .connection_of(&repo)
+                    .await
+                    .map(|c| c.kind)
+                    .ok();
                 Ok(Detail {
                     repo: store.gh_repo(&repo).await?,
                     pulls: store.gh_pulls(Some(&repo), Some("open")).await?,
-                    noun: kls_forge::service(&core)
-                        .connection_of(&repo)
-                        .await
-                        .map(|c| c.kind.pr_noun())
-                        .unwrap_or("pull request"),
+                    noun: kind.map(|k| k.pr_noun()).unwrap_or("pull request"),
+                    forge: match kind {
+                        None | Some(kls_forge::ForgeKind::Ghes) => "GitHub",
+                        Some(k) => k.label(),
+                    },
+                    key: repo,
                 })
             }
         });
@@ -232,6 +426,7 @@ impl Screen {
                 })
             }),
             mirror_draft: None,
+            removing: None,
         }
     }
 
@@ -262,6 +457,7 @@ impl Screen {
         let repo = id.split('#').next().unwrap_or(id).to_string();
         *self.focus.lock().unwrap() = Some(repo);
         self.draft = None;
+        self.mirror_draft = None;
         self.detail.reload();
     }
 
@@ -329,8 +525,10 @@ impl Screen {
                 match connections_strip(ui, model, &data) {
                     Some(StripAction::SignIn(c, refresh)) => self.signin.open_conn(*c, refresh),
                     Some(StripAction::Connect) => self.connect.open(""),
+                    Some(StripAction::Remove(c)) => self.removing = Some(*c),
                     None => {}
                 }
+                self.confirm_remove(ui.ctx(), model);
                 ui.add_space(14.0);
                 if self.open().is_some() {
                     kit::Split::new(560.0, 340.0, kit::Widths::Second(0.34)).show(
@@ -347,6 +545,31 @@ impl Screen {
                     self.repo_table(ui, model, &data);
                 }
             });
+    }
+
+    fn confirm_remove(&mut self, ctx: &egui::Context, model: &Model) {
+        let Some(c) = &self.removing else { return };
+        let title = format!("Remove {}?", c.name());
+        match dialog::confirm(ctx, "forge_remove", icons::TRASH, &title, "Remove", |ui| {
+            let p = theme::palette(ui.ctx());
+            ui.label(kit::mono(&c.host, 13.0, p.text));
+            ui.label(
+                "Its orgs and repositories leave this list with their settings. Nothing changes on the forge.",
+            );
+        }) {
+            Act::Go => {
+                let id = c.id.clone();
+                model.act(move |m| async move {
+                    kls_forge::service(m.core())
+                        .remove_connection(&id, "user")
+                        .await?;
+                    Ok(Some(Notice::Info("Connection removed".into())))
+                });
+                self.removing = None;
+            }
+            Act::Close => self.removing = None,
+            _ => {}
+        }
     }
 
     /// The org filter: one chip per org, with its switches in a menu.
@@ -391,8 +614,10 @@ impl Screen {
                     self.org = Some(o.login.clone());
                 }
                 ui.menu_button(icons::CARET_DOWN, |ui| {
+                    ui.set_width(230.0);
+                    ui.spacing_mut().item_spacing.y = 8.0;
                     let mut managed = o.managed;
-                    if ui.checkbox(&mut managed, "Managed").changed() {
+                    if Field::new("Managed").switch(ui, &mut managed).changed() {
                         let login = o.login.clone();
                         model.act(move |m| async move {
                             kls_forge::service(m.core())
@@ -423,11 +648,13 @@ impl Screen {
                     } else {
                         icons::label(icons::POWER, "Enable")
                     };
-                    if ui
-                        .button(toggle)
-                        .on_hover_text("A switched-off org starts no new work; data stays")
-                        .clicked()
-                    {
+                    let hit = ui.button(toggle).clicked();
+                    field::help_line(
+                        ui,
+                        "A disabled org starts no new work. Its data stays.",
+                        p.muted,
+                    );
+                    if hit {
                         let login = o.login.clone();
                         let on = !o.enabled;
                         model.act(move |m| async move {
@@ -445,6 +672,35 @@ impl Screen {
         });
     }
 
+    fn filter_bar(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette(ui.ctx());
+        // From the right, so the search box takes what the filter leaves.
+        let row = egui::Layout::right_to_left(egui::Align::Min);
+        let size = egui::vec2(ui.available_width(), field::HEIGHT);
+        ui.allocate_ui_with_layout(size, row, |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            Field::new("Show").filter(
+                ui,
+                &mut self.managed_only,
+                &false,
+                &[(false, "All"), (true, "Managed only")],
+            );
+            Field::search("owner/name").text(ui, &mut self.filter);
+        });
+        ui.add_space(4.0);
+        let n = usize::from(!self.filter.is_empty())
+            + usize::from(self.managed_only)
+            + usize::from(self.org.is_some());
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(filters_on(n)).size(13.0).color(p.muted));
+            if n > 0 && kit::link(ui, "Clear", p.text).clicked() {
+                self.filter.clear();
+                self.managed_only = false;
+                self.org = None;
+            }
+        });
+    }
+
     fn repo_table(&mut self, ui: &mut egui::Ui, model: &Model, data: &Data) {
         let p = theme::palette(ui.ctx());
         kit::card(ui).show(ui, |ui| {
@@ -455,19 +711,14 @@ impl Screen {
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     self.orgs_bar(ui, model, data);
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.filter)
-                                .hint_text(icons::label(icons::FUNNEL, "owner/name"))
-                                .desired_width(220.0),
-                        );
-                        ui.checkbox(&mut self.managed_only, "Managed");
-                        if !self.selected.is_empty() {
-                            ui.separator();
+                    ui.add_space(8.0);
+                    self.filter_bar(ui);
+                    if !self.selected.is_empty() {
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
                             self.bulk_bar(ui, model, &data.repos, &data.workflows);
-                        }
-                    });
+                        });
+                    }
                 });
             kit::hline_full(ui, p.line);
             let q = self.filter.to_lowercase();
@@ -524,11 +775,7 @@ impl Screen {
                                             .iter()
                                             .all(|r| self.selected.contains(&r.full_name));
                                         let mut v = all;
-                                        if ui
-                                            .checkbox(&mut v, "")
-                                            .on_hover_text("Select all")
-                                            .changed()
-                                        {
+                                        if Field::bare("Select all").check(ui, &mut v).changed() {
                                             for r in &rows {
                                                 if v {
                                                     self.selected.insert(r.full_name.clone());
@@ -590,7 +837,8 @@ impl Screen {
                                             );
                                             row.col(|ui| {
                                                 let mut v = self.selected.contains(&r.full_name);
-                                                if ui.checkbox(&mut v, "").changed() {
+                                                let name = format!("Select {}", r.full_name);
+                                                if Field::bare(name).check(ui, &mut v).changed() {
                                                     if v {
                                                         self.selected.insert(r.full_name.clone());
                                                     } else {
@@ -640,11 +888,14 @@ impl Screen {
                                             });
                                             row.col(|ui| {
                                                 let a = &r.settings.autonomy;
-                                                kit::chip(
-                                                    ui,
-                                                    autonomy_word(a),
-                                                    autonomy_color(&p, a),
-                                                );
+                                                // A cell is as tall as its row, and a chip fills it.
+                                                ui.horizontal(|ui| {
+                                                    kit::chip(
+                                                        ui,
+                                                        autonomy_word(a),
+                                                        autonomy_color(&p, a),
+                                                    )
+                                                });
                                             });
                                             row.col(|ui| {
                                                 ui.label(
@@ -666,7 +917,7 @@ impl Screen {
                                                     egui::RichText::new(if r.synced_at > 0 {
                                                         fmt::ago(now, r.synced_at)
                                                     } else {
-                                                        "—".into()
+                                                        "-".into()
                                                     })
                                                     .color(p.muted),
                                                 );
@@ -795,7 +1046,7 @@ impl Screen {
             });
         }
         if kit::ghost_button(ui, &icons::label(icons::TAG, "Sync labels"))
-            .on_hover_text("Create sf: labels (one call per missing label; 1–20 repos)")
+            .on_hover_text("Create sf: labels (one call per missing label; 1 to 20 repos)")
             .clicked()
         {
             let s = sel.clone();
@@ -856,7 +1107,7 @@ impl Screen {
                 }
             });
         }
-        if kit::ghost_button(ui, &icons::label(icons::X, "Clear")).clicked() {
+        if kit::ghost_button(ui, &icons::label(icons::X, "Clear selection")).clicked() {
             self.selected.clear();
         }
     }
@@ -874,7 +1125,7 @@ impl Screen {
         let p = theme::palette(ui.ctx());
         let Some(open) = self.open() else { return };
         ui.horizontal(|ui| {
-            ui.label(kit::caps("Defaults", p.gold_text));
+            ui.label(kit::caps("Repository", p.gold_text));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if kit::ghost_button(ui, icons::X)
                     .on_hover_text("Close")
@@ -882,12 +1133,17 @@ impl Screen {
                 {
                     *self.focus.lock().unwrap() = None;
                     self.draft = None;
+                    self.mirror_draft = None;
                 }
                 if kit::ghost_button(ui, &icons::label(icons::FILE_TEXT, "Draft AGENTS.md"))
-                    .on_hover_text("A host drafts it; you review; Accept opens a pull request")
+                    .on_hover_text("A host drafts it and you review it before anything is opened")
                     .clicked()
                 {
-                    self.agents_md.open(&open);
+                    let noun = match self.detail.get() {
+                        Some(Ok(d)) if d.key == open => noun_or_default(d.noun),
+                        _ => noun_or_default(""),
+                    };
+                    self.agents_md.open(&open, noun);
                 }
                 if kit::ghost_button(ui, icons::ARROWS_CLOCKWISE)
                     .on_hover_text("Refresh repository and pulls")
@@ -913,8 +1169,12 @@ impl Screen {
                 return;
             }
         };
-        let Some(repo) = detail.repo.clone() else {
+        if detail.key != open {
             ui.spinner();
+            return;
+        }
+        let Some(repo) = detail.repo.clone() else {
+            kit::empty(ui, icons::GIT_BRANCH, "Not in the list of repositories");
             return;
         };
         ui.horizontal_wrapped(|ui| {
@@ -939,175 +1199,25 @@ impl Screen {
             }
             if !repo.html_url.is_empty() {
                 ui.hyperlink_to(
-                    icons::label(icons::ARROW_SQUARE_OUT, "GitHub"),
+                    icons::label(icons::ARROW_SQUARE_OUT, detail.forge),
                     &repo.html_url,
                 );
             }
         });
         ui.add_space(8.0);
 
-        // Settings: defaults and autonomy.
-        if self.draft.as_ref().is_none_or(|d| d.repo != open) {
-            self.draft = Some(Draft {
-                repo: open.clone(),
-                cap: repo
-                    .settings
-                    .monthly_token_cap
-                    .map(|c| c.to_string())
-                    .unwrap_or_default(),
-                settings: repo.settings.clone(),
-                revision: repo.revision,
-            });
-        }
-        let draft = self.draft.as_mut().unwrap();
-        fieldset(ui, "Autonomy", |ui| {
-            for a in AUTONOMY_LEVELS {
-                ui.radio_value(
-                    &mut draft.settings.autonomy,
-                    a.to_string(),
-                    autonomy_word(a),
-                );
-            }
-        });
-        ui.add_space(8.0);
-        egui::Grid::new("repo_settings")
-            .num_columns(2)
-            .spacing([12.0, 8.0])
-            .show(ui, |ui| {
-                ui.label(egui::RichText::new("Board").color(p.muted));
-                egui::ComboBox::from_id_salt("kanban_mode")
-                    .selected_text(&draft.settings.kanban_mode)
-                    .show_ui(ui, |ui| {
-                        for k in ["off", "mirror", "all"] {
-                            ui.selectable_value(&mut draft.settings.kanban_mode, k.to_string(), k);
-                        }
-                    });
-                ui.end_row();
-                ui.label(egui::RichText::new("Merge").color(p.muted));
-                egui::ComboBox::from_id_salt("merge_method")
-                    .selected_text(&draft.settings.merge_method)
-                    .show_ui(ui, |ui| {
-                        for k in ["squash", "merge", "rebase"] {
-                            ui.selectable_value(&mut draft.settings.merge_method, k.to_string(), k);
-                        }
-                    });
-                ui.end_row();
-                ui.label(egui::RichText::new("Token cap").color(p.muted))
-                    .on_hover_text("Monthly token cap");
-                ui.add(
-                    egui::TextEdit::singleline(&mut draft.cap)
-                        .hint_text("none")
-                        .desired_width(120.0),
-                );
-                ui.end_row();
-            });
-        ui.add_space(4.0);
-        ui.checkbox(
-            &mut draft.settings.protected_branches,
-            icons::label(icons::LOCK_SIMPLE, "Protect branches"),
-        )
-        .on_hover_text("Never push to protected branches");
-        if draft.settings.protected_branches {
-            let branches = protected_list(&repo, &detail.pulls);
-            ui.horizontal_wrapped(|ui| {
-                ui.add_space(22.0);
-                for b in branches {
-                    kit::chip(ui, &icons::label(icons::LOCK_SIMPLE, &b), p.muted);
-                }
-            })
-            .response
-            .on_hover_text("Never pushed: default branch and pull request bases");
-        }
-        ui.checkbox(
-            &mut draft.settings.tea_publish,
-            icons::label(icons::UPLOAD_SIMPLE, "TEA releases"),
-        )
-        .on_hover_text("Publish releases to TEA");
-        ui.checkbox(
-            &mut draft.settings.watched,
-            icons::label(icons::EYE, "Watched"),
-        );
-        // Built-in workflows on this repository (`defaults_off` opts out).
-        let off = draft.settings.defaults_off.len();
-        egui::CollapsingHeader::new(icons::label(
-            icons::FLOW_ARROW,
-            &format!("Default workflows ({} off)", off),
-        ))
-        .id_salt("repo_defaults")
-        .show(ui, |ui| {
-            for d in kls_engine::defaults::entries() {
-                let mut on = !draft.settings.defaults_off.iter().any(|k| k == d.key);
-                let label = d.name.strip_prefix("Default: ").unwrap_or(d.name);
-                if ui
-                    .checkbox(&mut on, label)
-                    .on_hover_text(d.description)
-                    .changed()
-                {
-                    if on {
-                        draft.settings.defaults_off.retain(|k| k != d.key);
-                    } else {
-                        draft.settings.defaults_off.push(d.key.to_string());
-                    }
-                }
-            }
-        });
-        let dirty = draft.settings != repo.settings
-            || draft.cap
-                != repo
-                    .settings
-                    .monthly_token_cap
-                    .map(|c| c.to_string())
-                    .unwrap_or_default();
-        let mut discard = false;
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.add_enabled_ui(dirty, |ui| {
-                if theme::primary_button(ui, &icons::label(icons::FLOPPY_DISK, "Save defaults"))
-                    .clicked()
-                {
-                    let cap = draft.cap.trim();
-                    let cap = if cap.is_empty() {
-                        Ok(None)
-                    } else {
-                        cap.parse::<i64>().map(Some)
-                    };
-                    match cap {
-                        Ok(cap) => {
-                            let mut s = draft.settings.clone();
-                            s.monthly_token_cap = cap;
-                            let rev = draft.revision;
-                            let r = open.clone();
-                            model.act(move |m| async move {
-                                kls_forge::service(m.core())
-                                    .save_repo_settings(&r, &s, rev)
-                                    .await?;
-                                Ok(Some(Notice::Info(format!("Saved {r}"))))
-                            });
-                        }
-                        Err(_) => {
-                            model.notify(Notice::Error("Token cap must be a whole number".into()))
-                        }
-                    }
-                }
-                if kit::ghost_button(ui, &icons::label(icons::ARROW_COUNTER_CLOCKWISE, "Discard"))
-                    .clicked()
-                {
-                    discard = true;
-                }
-            });
-            ui.label(
-                egui::RichText::new(icons::label(icons::TAG, &format!("r{}", repo.revision)))
-                    .color(p.muted),
-            )
-            .on_hover_text("Revision");
-        });
-        if discard {
-            self.draft = None;
+        // Settings and the issue mirror, each edited in its own dialog.
+        let mirrors = self.mirrors.get();
+        self.overview(ui, &repo, &mirrors);
+        self.settings_dialog(ui.ctx(), model, &repo, &detail);
+        if let Some(Ok(m)) = &mirrors {
+            self.mirror_dialog(ui.ctx(), model, m, detail.forge);
         }
 
         // Mirroring switches (applied at once).
-        ui.add_space(12.0);
+        ui.add_space(14.0);
         ui.label(kit::caps("Mirroring", p.muted));
+        ui.add_space(6.0);
         let mut m = Mirroring {
             pulls: repo.mirror_pulls,
             issues: repo.mirror_issues,
@@ -1115,8 +1225,9 @@ impl Screen {
         };
         let mut managed = repo.managed;
         let mut changed = false;
-        ui.horizontal_wrapped(|ui| {
-            if ui.checkbox(&mut managed, "Managed").changed() {
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 12.0;
+            if Field::new("Managed").switch(ui, &mut managed).changed() {
                 let r = open.clone();
                 model.act(move |mm| async move {
                     kls_forge::service(mm.core())
@@ -1125,14 +1236,16 @@ impl Screen {
                     Ok(None)
                 });
             }
-            changed |= ui.checkbox(&mut m.pulls, "Mirror pulls").changed();
-            changed |= ui
-                .checkbox(&mut m.issues, "Mirror issues")
-                .on_hover_text("Mirror issues (github.issue.* events feed the board)")
+            changed |= Field::new("Mirror pulls")
+                .switch(ui, &mut m.pulls)
                 .changed();
-            changed |= ui
-                .checkbox(&mut m.labels, "Keep labels")
-                .on_hover_text("Keep sf: labels")
+            changed |= Field::new("Mirror issues")
+                .help("Issue events feed the board.")
+                .switch(ui, &mut m.issues)
+                .changed();
+            changed |= Field::new("Keep labels")
+                .help("Keeps the sf: labels on the repository.")
+                .switch(ui, &mut m.labels)
                 .changed();
         });
         if changed {
@@ -1142,10 +1255,6 @@ impl Screen {
                 Ok(None)
             });
         }
-
-        // The board project mirrored to this repository's issues.
-        ui.add_space(12.0);
-        self.mirror_section(ui, model, &open);
 
         // Attached workflows.
         ui.add_space(12.0);
@@ -1196,14 +1305,12 @@ impl Screen {
             ),
             p.muted,
         ));
-        ui.horizontal(|ui| {
-            ui.label(icons::USERS).on_hover_text("Reviewers");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.reviewers)
-                    .hint_text("reviewers: ana, acme/ops")
-                    .desired_width(ui.available_width().min(240.0)),
-            );
-        });
+        ui.add_space(6.0);
+        Field::new("Reviewers")
+            .hint("ana, acme/ops")
+            .help("Request asks these people. Press Enter after each name.")
+            .tags_str(ui, &mut self.reviewers, Sep::Space);
+        ui.add_space(4.0);
         if detail.pulls.is_empty() {
             ui.label(
                 egui::RichText::new(if repo.mirror_pulls {
@@ -1217,13 +1324,7 @@ impl Screen {
                 .color(p.muted),
             );
         }
-        let reviewers: Vec<String> = self
-            .reviewers
-            .split([',', ' '])
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .collect();
+        let reviewers = Sep::Space.split(&self.reviewers);
         for pr in &detail.pulls {
             ui.add_space(6.0);
             kit::card(ui)
@@ -1243,189 +1344,448 @@ impl Screen {
         }
     }
 
-    /// The board project <-> repository mirror row of `open`: project,
-    /// inbound list, outbound, merge rules, escalation and what happens to
-    /// the cards already on the board. Saved as one audited write.
-    fn mirror_section(&mut self, ui: &mut egui::Ui, model: &Model, open: &str) {
+    /// What is set now, and the two dialogs that change it.
+    fn overview(
+        &mut self,
+        ui: &mut egui::Ui,
+        repo: &GhRepo,
+        mirrors: &Option<Result<Mirrors, String>>,
+    ) {
         let p = theme::palette(ui.ctx());
-        ui.label(kit::caps(
-            &icons::label(icons::KANBAN, "Board project"),
-            p.muted,
-        ));
-        let m = match self.mirrors.get() {
-            Some(Ok(m)) => m,
-            Some(Err(e)) => {
-                ui.colored_label(p.red, e);
-                return;
-            }
-            None => {
-                ui.spinner();
-                return;
-            }
+        let s = &repo.settings;
+        let stored = match mirrors {
+            Some(Ok(m)) => m.rows.iter().find(|r| r.repo == repo.full_name),
+            _ => None,
         };
-        let stored = m.rows.iter().find(|r| r.repo == open).cloned();
-        let stale = self.mirror_draft.as_ref().is_none_or(|d| {
-            d.repo != open
-                || (!d.dirty() && d.base != stored)
-                || (d.base.is_none() && stored.is_some())
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 5.0;
+            fact_text(ui, "Autonomy", autonomy_word(&s.autonomy));
+            fact_text(ui, "Board", word_of(&BOARD_MODES, &s.kanban_mode));
+            fact_text(ui, "Merge method", word_of(&MERGE_METHODS, &s.merge_method));
+            let off = s.defaults_off.len();
+            if off > 0 {
+                fact_text(ui, "Default workflows", &format!("{off} off"));
+            }
+            match mirrors {
+                None => fact(ui, "Issue mirror", |ui| {
+                    ui.spinner();
+                }),
+                Some(Err(e)) => {
+                    ui.colored_label(p.red, e);
+                }
+                Some(Ok(_)) => fact_text(
+                    ui,
+                    "Issue mirror",
+                    stored.map_or("Off", |r| r.project.as_str()),
+                ),
+            }
         });
-        if stale {
-            self.mirror_draft = Some(MirrorDraft::of(open, stored.as_ref()));
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            if kit::ghost_button(ui, &icons::label(icons::SLIDERS, "Settings")).clicked() {
+                self.draft = Some(Draft::of(repo));
+            }
+            ui.add_enabled_ui(matches!(mirrors, Some(Ok(_))), |ui| {
+                if kit::ghost_button(ui, &icons::label(icons::ARROWS_CLOCKWISE, "Issue mirror"))
+                    .clicked()
+                {
+                    self.mirror_draft = Some(MirrorDraft::of(&repo.full_name, stored));
+                }
+            });
+        });
+    }
+
+    fn settings_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        model: &Model,
+        repo: &GhRepo,
+        detail: &Detail,
+    ) {
+        let Some(d) = self.draft.as_mut() else { return };
+        if d.saving.take_done() {
+            self.draft = None;
+            return;
         }
-        let d = self.mirror_draft.as_mut().unwrap();
-        let counts = m.counts.get(open).copied();
-        egui::Grid::new("repo_mirror")
-            .num_columns(2)
-            .spacing([12.0, 8.0])
-            .show(ui, |ui| {
-                ui.label(egui::RichText::new("Project").color(p.muted));
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut d.row.project)
-                            .hint_text("project")
-                            .desired_width(140.0),
-                    );
-                    if !m.projects.is_empty() {
-                        ui.menu_button(icons::CARET_DOWN, |ui| {
-                            for name in &m.projects {
-                                if ui.button(icons::label(icons::TAG, name)).clicked() {
-                                    d.row.project = name.clone();
-                                    ui.close();
-                                }
-                            }
-                        })
-                        .response
-                        .on_hover_text("Board projects");
-                    }
-                });
-                ui.end_row();
-                ui.label(egui::RichText::new("Inbound").color(p.muted))
-                    .on_hover_text("New issues land in");
-                egui::ComboBox::from_id_salt("mirror_inbound")
-                    .selected_text(inbound_word(&d.row.inbound))
-                    .show_ui(ui, |ui| {
-                        for k in ["triage", "review", "off"] {
-                            ui.selectable_value(&mut d.row.inbound, k.to_string(), inbound_word(k));
-                        }
-                    });
-                ui.end_row();
-                ui.label(egui::RichText::new("Outbound").color(p.muted));
-                ui.checkbox(
-                    &mut d.row.outbound,
-                    icons::label(icons::UPLOAD_SIMPLE, "Push card edits"),
-                );
-                ui.end_row();
-                for f in FIELDS {
-                    ui.label(egui::RichText::new(icons::label(icons::GIT_MERGE, f)).color(p.muted))
-                        .on_hover_text("When both sides changed");
-                    let mut v = d.row.rules.get(f).cloned().unwrap_or_else(|| "ask".into());
-                    egui::ComboBox::from_id_salt(("mirror_rule", f))
-                        .selected_text(rule_word(&v))
-                        .show_ui(ui, |ui| {
-                            for k in ["ask", "board", "github"] {
-                                ui.selectable_value(&mut v, k.to_string(), rule_word(k));
-                            }
-                        });
-                    if v == "ask" {
-                        d.row.rules.remove(f);
-                    } else {
-                        d.row.rules.insert(f.to_string(), v);
-                    }
-                    ui.end_row();
-                }
-                ui.label(egui::RichText::new("Escalate").color(p.muted))
-                    .on_hover_text("Hours before an open conflict goes to owners; 0 never");
-                ui.add(
-                    egui::TextEdit::singleline(&mut d.hours)
-                        .hint_text("hours")
-                        .desired_width(64.0),
-                );
-                ui.end_row();
-            });
-        ui.add_space(4.0);
-        fieldset(ui, "Existing cards", |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for b in BACKFILL {
-                    ui.radio_value(&mut d.row.backfill, b.to_string(), backfill_word(b, counts));
-                }
-            });
-            match &stored {
-                Some(s) if s.backfilled_at > 0 && s.backfill == d.row.backfill => {
-                    kit::chip(
-                        ui,
-                        &icons::label(
-                            icons::CHECK,
-                            &format!("Opened · {}", clock(s.backfilled_at)),
-                        ),
-                        p.green,
-                    );
-                }
-                Some(s) if s.backfill_due() && s.backfill == d.row.backfill => {
-                    kit::chip(ui, &icons::label(icons::HOURGLASS, "Next poll"), p.amber)
-                        .on_hover_text("Opens issues for these cards on the next poll");
-                }
-                _ => {}
-            }
-        });
-        let dirty = d.dirty();
-        let ready = dirty && !d.row.project.trim().is_empty();
-        let mut reset = false;
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let save = ui
-                .add_enabled_ui(ready, |ui| {
-                    theme::primary_button(ui, &icons::label(icons::FLOPPY_DISK, "Save mirror"))
-                })
-                .inner
-                .on_disabled_hover_text(if dirty {
-                    "Name a project"
+        let busy = d.saving.busy();
+        if !busy && !d.dirty() && (d.revision != repo.revision || d.base != repo.settings) {
+            *d = Draft::of(repo);
+        }
+        let act = Dialog::new("repo_settings", icons::GIT_BRANCH, "Repository settings")
+            .width(640.0)
+            .locked(busy)
+            .show(ctx, |parts| {
+                parts.body(|ui| settings_form(ui, d, repo, detail));
+                let foot = Foot::new("Save")
+                    .icon(icons::FLOPPY_DISK)
+                    .say(d.say())
+                    .error(d.saving.error())
+                    .ready(d.dirty() && d.cap().is_ok())
+                    .busy(busy);
+                parts.foot(if d.dirty() {
+                    foot.also("Discard")
                 } else {
-                    "No changes"
-                });
-            if save.clicked() {
-                match d.hours.trim().parse::<i64>() {
-                    Ok(h) if h >= 0 => {
-                        let mut row = d.row.clone();
-                        row.project = row.project.trim().to_string();
-                        row.repo = open.to_string();
-                        row.escalate_hours = h;
-                        let rows = rows_with(&m.rows, open, Some(row));
-                        let r = open.to_string();
-                        model.act(move |mm| async move {
-                            mm.core()
-                                .save_issue_mirrors(&rows, kls_core::board::OWNER)
-                                .await?;
-                            Ok(Some(Notice::Info(format!("Mirror saved for {r}"))))
-                        });
-                    }
-                    _ => model.notify(Notice::Error("Escalate takes whole hours".into())),
+                    foot
+                })
+            });
+        match act {
+            Act::Go => {
+                if let Ok(s) = d.request() {
+                    let (r, rev) = (repo.full_name.clone(), d.revision);
+                    d.saving.run(model, move |m| async move {
+                        kls_forge::service(m.core())
+                            .save_repo_settings(&r, &s, rev)
+                            .await?;
+                        Ok(Some(Notice::Info(format!("Saved {r}"))))
+                    });
                 }
             }
-            if stored.is_some()
-                && kit::ghost_button(ui, &icons::label(icons::STOP, "Stop mirroring")).clicked()
-            {
-                let rows = rows_with(&m.rows, open, None);
-                let r = open.to_string();
+            Act::Also => *d = Draft::of(repo),
+            Act::Close => self.draft = None,
+            Act::None => {}
+        }
+    }
+
+    /// The board project <-> repository mirror row: project, inbound list,
+    /// outbound, merge rules, escalation and what happens to the cards
+    /// already on the board. Saved as one audited write.
+    fn mirror_dialog(&mut self, ctx: &egui::Context, model: &Model, m: &Mirrors, forge: &str) {
+        let Some(d) = self.mirror_draft.as_mut() else {
+            return;
+        };
+        if d.saving.take_done() {
+            self.mirror_draft = None;
+            return;
+        }
+        let repo = d.repo.clone();
+        let stored = m.rows.iter().find(|r| r.repo == repo);
+        let busy = d.saving.busy();
+        if !busy
+            && ((!d.dirty() && d.base.as_ref() != stored) || (d.base.is_none() && stored.is_some()))
+        {
+            *d = MirrorDraft::of(&repo, stored);
+        }
+        let request = d.request(&m.rows);
+        let act = Dialog::new("repo_mirror", icons::ARROWS_CLOCKWISE, "Issue mirror")
+            .width(640.0)
+            .locked(busy)
+            .show(ctx, |parts| {
+                parts.body(|ui| mirror_form(ui, d, m, stored, forge));
+                let foot = Foot::new("Save mirror")
+                    .icon(icons::FLOPPY_DISK)
+                    .say(d.say())
+                    .error(d.saving.error())
+                    .ready(d.dirty() && request.is_ok())
+                    .busy(busy);
+                parts.foot(if d.dirty() && stored.is_some() {
+                    foot.also("Discard")
+                } else {
+                    foot
+                })
+            });
+        match act {
+            Act::Go => {
+                if let Ok(rows) = request {
+                    d.saving.run(model, move |mm| async move {
+                        mm.core()
+                            .save_issue_mirrors(&rows, kls_core::board::OWNER)
+                            .await?;
+                        Ok(Some(Notice::Info(format!("Mirror saved for {repo}"))))
+                    });
+                }
+                return;
+            }
+            Act::Also => {
+                *d = MirrorDraft::of(&repo, stored);
+                return;
+            }
+            Act::Close => {
+                self.mirror_draft = None;
+                return;
+            }
+            Act::None => {}
+        }
+        if !d.stopping {
+            return;
+        }
+        let title = "Stop mirroring?";
+        match dialog::confirm(
+            ctx,
+            "repo_mirror_stop",
+            icons::STOP,
+            title,
+            "Stop mirroring",
+            |ui| {
+                let p = theme::palette(ui.ctx());
+                ui.label(kit::mono(&repo, 13.0, p.text));
+                ui.label(
+                    "The mirror's settings are removed. Cards and issues stay where they are.",
+                );
+            },
+        ) {
+            Act::Go => {
+                let rows = rows_with(&m.rows, &repo, None);
                 model.act(move |mm| async move {
                     mm.core()
                         .save_issue_mirrors(&rows, kls_core::board::OWNER)
                         .await?;
-                    Ok(Some(Notice::Info(format!("Stopped mirroring {r}"))))
+                    Ok(Some(Notice::Info(format!("Stopped mirroring {repo}"))))
                 });
-                reset = true;
+                self.mirror_draft = None;
             }
-            if dirty
-                && stored.is_some()
-                && kit::ghost_button(ui, &icons::label(icons::ARROW_COUNTER_CLOCKWISE, "Discard"))
-                    .clicked()
-            {
-                reset = true;
-            }
-        });
-        if reset {
-            self.mirror_draft = None;
+            Act::Close => d.stopping = false,
+            _ => {}
         }
     }
+}
+
+/// A name on the left and its value on the right, over a line. `value` adds
+/// from right to left.
+pub(super) fn fact(ui: &mut egui::Ui, name: &str, value: impl FnOnce(&mut egui::Ui)) {
+    let p = theme::palette(ui.ctx());
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 5.0;
+        ui.horizontal(|ui| {
+            ui.set_min_height(26.0);
+            ui.label(egui::RichText::new(name).size(13.5).color(p.muted));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), value);
+        });
+        kit::hline_full(ui, p.line);
+    });
+}
+
+fn fact_text(ui: &mut egui::Ui, name: &str, value: &str) {
+    fact(ui, name, |ui| {
+        ui.add(egui::Label::new(egui::RichText::new(value).size(13.5)).truncate());
+    });
+}
+
+const BOARD_MODES: [(&str, &str); 3] = [("off", "Off"), ("mirror", "Mirror"), ("all", "All")];
+const MERGE_METHODS: [(&str, &str); 3] = [
+    ("squash", "Squash"),
+    ("merge", "Merge"),
+    ("rebase", "Rebase"),
+];
+
+/// The label of a stored value, or the value itself when it is not known.
+fn word_of<'a>(options: &[(&str, &'a str)], v: &'a str) -> &'a str {
+    options.iter().find(|(k, _)| *k == v).map_or(v, |(_, w)| *w)
+}
+
+/// The settings dialog's fields.
+fn settings_form(ui: &mut egui::Ui, d: &mut Draft, repo: &GhRepo, detail: &Detail) {
+    let p = theme::palette(ui.ctx());
+    let s = &mut d.settings;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(kit::mono(&repo.full_name, 13.0, p.text));
+        ui.label(
+            egui::RichText::new(format!("Revision {}", d.revision))
+                .size(12.5)
+                .color(p.muted),
+        );
+    });
+    Field::new("Autonomy")
+        .fallback(s.autonomy.clone())
+        .help("The factory maximum in Settings still applies. A repository can lower it, never raise it.")
+        .segments(
+            ui,
+            &mut s.autonomy,
+            &AUTONOMY_LEVELS.map(|a| (a, autonomy_word(a))),
+        );
+    field::row(ui, 240.0, 2, |ui, i| {
+        if i == 0 {
+            Field::new("Board")
+                .fallback(s.kanban_mode.clone())
+                .segments(ui, &mut s.kanban_mode, &BOARD_MODES);
+        } else {
+            Field::new("Merge method")
+                .fallback(s.merge_method.clone())
+                .segments(ui, &mut s.merge_method, &MERGE_METHODS);
+        }
+    });
+    let bad = d.cap().err().unwrap_or_default();
+    // A stored cap below 0 is kept, so it is not marked as wrong either.
+    let low = d.base.monthly_token_cap.unwrap_or(0).min(0);
+    Field::new("Monthly token cap")
+        .width(320.0)
+        .hint("No cap")
+        .help("Kept as a note. Nothing stops when it is reached.")
+        .error(bad)
+        .number(
+            ui,
+            &mut d.cap,
+            Num::whole(low, i64::MAX)
+                .step(1_000_000.0)
+                .unit("tokens")
+                .blank(),
+        );
+    let s = &mut d.settings;
+    Field::new("Protect branches")
+        .help(format!(
+            "Never pushed: the default branch, and any branch {} marks as protected.",
+            detail.forge
+        ))
+        .switch(ui, &mut s.protected_branches);
+    if s.protected_branches {
+        ui.horizontal_wrapped(|ui| {
+            for b in protected_list(repo, &detail.pulls) {
+                let text = if b == repo.default_branch {
+                    b
+                } else {
+                    format!("{b}, if {} protects it", detail.forge)
+                };
+                kit::chip(ui, &icons::label(icons::LOCK_SIMPLE, &text), p.muted);
+            }
+        });
+    }
+    Field::new("Watched").switch(ui, &mut s.watched);
+    Field::new("TEA releases")
+        .help("Publish releases to TEA.")
+        .switch(ui, &mut s.tea_publish);
+
+    // Only opt-outs are stored (`defaults_off`), so a chosen one runs.
+    let all = kls_engine::defaults::entries();
+    let keys: Vec<&str> = all.iter().map(|e| e.key).collect();
+    let names: Vec<(&str, &str)> = all
+        .iter()
+        .map(|e| (e.key, e.name.strip_prefix("Default: ").unwrap_or(e.name)))
+        .collect();
+    let mut runs: Vec<String> = keys
+        .iter()
+        .filter(|k| !s.defaults_off.iter().any(|o| o == *k))
+        .map(|k| k.to_string())
+        .collect();
+    let help = format!(
+        "{} of {} default workflows may run here. Each still needs its own switch and enough autonomy.",
+        runs.len(),
+        keys.len()
+    );
+    if Field::new("Run here")
+        .help(help)
+        .choices(ui, &mut runs, &names)
+        .changed()
+    {
+        set_runs(&mut s.defaults_off, &keys, &runs);
+    }
+    egui::CollapsingHeader::new("What each one does")
+        .id_salt("repo_defaults")
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for (e, (_, name)) in all.iter().zip(&names) {
+                ui.label(weight(*name, 500.0).size(13.0));
+                field::help_line(ui, e.description, p.muted);
+                ui.add_space(6.0);
+            }
+        });
+}
+
+/// The issue mirror dialog's fields.
+fn mirror_form(
+    ui: &mut egui::Ui,
+    d: &mut MirrorDraft,
+    m: &Mirrors,
+    stored: Option<&MirrorRow>,
+    forge: &str,
+) {
+    let p = theme::palette(ui.ctx());
+    ui.horizontal(|ui| {
+        ui.label(kit::mono(&d.repo, 13.0, p.text));
+        if stored.is_some() {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if kit::danger_button(ui, &icons::label(icons::STOP, "Stop mirroring")).clicked() {
+                    d.stopping = true;
+                }
+            });
+        }
+    });
+    field::row(ui, 240.0, 2, |ui, i| {
+        if i == 0 {
+            Field::new("Board project")
+                .mono()
+                .suggest(ui, &mut d.row.project, &m.projects);
+        } else {
+            Field::new("New issues land in")
+                .fallback(d.row.inbound.clone())
+                .segments(ui, &mut d.row.inbound, &INBOUND);
+        }
+    });
+    Field::new(&format!("Push card edits to {forge}")).switch(ui, &mut d.row.outbound);
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        ui.label(weight("When both sides changed", 600.0).size(14.0));
+        let theirs = format!("{forge} wins");
+        let options = [
+            ("ask", "Ask"),
+            ("board", "Board wins"),
+            ("github", theirs.as_str()),
+        ];
+        for f in FIELDS {
+            let mut v = d.row.rules.get(f).cloned().unwrap_or_else(|| "ask".into());
+            let mut name = f.to_string();
+            name[..1].make_ascii_uppercase();
+            let mut changed = false;
+            let size = egui::vec2(ui.available_width(), field::HEIGHT);
+            let row = egui::Layout::left_to_right(egui::Align::Center);
+            ui.allocate_ui_with_layout(size, row, |ui| {
+                // A longer forge name needs a wider last segment.
+                let w = 260.0 + 10.0 * forge.len().saturating_sub(6) as f32;
+                let w = w.min(ui.available_width() - 70.0);
+                let label = ui.label(weight(&name, 500.0).size(13.0));
+                ui.add_space((ui.available_width() - w).max(0.0));
+                let cell = egui::Layout::top_down(egui::Align::Min);
+                ui.allocate_ui_with_layout(egui::vec2(w, field::HEIGHT), cell, |ui| {
+                    changed = Field::bare(&name)
+                        .fallback(v.clone())
+                        .width(w)
+                        .segments(ui, &mut v, &options)
+                        .response
+                        .clone()
+                        .labelled_by(label.id)
+                        .changed();
+                });
+            });
+            if changed {
+                d.set_rule(f, v);
+            }
+            kit::hline_full(ui, p.line);
+        }
+    });
+    Field::new("Escalate an open conflict after")
+        .width(320.0)
+        .help("0 never escalates.")
+        .number(ui, &mut d.hours, Num::whole(0, i64::MAX).unit("hours"));
+    let counts = m.counts.get(&d.repo).copied();
+    let cards: Vec<(&str, String)> = BACKFILL
+        .iter()
+        .map(|b| (*b, backfill_word(b, counts)))
+        .collect();
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        Field::new("Existing cards")
+            .fallback(d.row.backfill.clone())
+            .help("Cards that get an issue when the mirror starts.")
+            .segments(ui, &mut d.row.backfill, &cards);
+        match stored {
+            Some(s) if s.backfilled_at > 0 && s.backfill == d.row.backfill => {
+                kit::chip(
+                    ui,
+                    &icons::label(
+                        icons::CHECK,
+                        &format!("Opened {}", fmt::when(s.backfilled_at)),
+                    ),
+                    p.green,
+                );
+            }
+            Some(s) if s.backfill_due() && s.backfill == d.row.backfill => {
+                kit::chip(
+                    ui,
+                    &icons::label(icons::HOURGLASS, "Issues open on the next poll"),
+                    p.amber,
+                );
+            }
+            _ => {}
+        }
+    });
 }
 
 /// `rows` with `repo`'s row replaced by `row` (or dropped for `None`).
@@ -1435,19 +1795,13 @@ fn rows_with(rows: &[MirrorRow], repo: &str, row: Option<MirrorRow>) -> Vec<Mirr
     out
 }
 
-fn inbound_word(k: &str) -> String {
-    match k {
-        "review" => icons::label(icons::EYE, "Review"),
-        "off" => icons::label(icons::PROHIBIT, "Off"),
-        _ => icons::label(icons::TRAY, "Triage"),
-    }
-}
+const INBOUND: [(&str, &str); 3] = [("triage", "Triage"), ("review", "Review"), ("off", "Off")];
 
-fn rule_word(k: &str) -> &'static str {
-    match k {
-        "board" => "Board wins",
-        "github" => "GitHub wins",
-        _ => "Ask",
+fn filters_on(n: usize) -> String {
+    match n {
+        0 => "No filters on".into(),
+        1 => "1 filter on".into(),
+        n => format!("{n} filters on"),
     }
 }
 
@@ -1792,7 +2146,7 @@ fn pull_card(
             act(PullAction::Merge(repo.settings.merge_method.clone()));
         }
         if pr.mergeable == "conflict"
-            && theme::primary_button(ui, &icons::label(icons::GIT_MERGE, "Resolve")).clicked()
+            && kit::ghost_button(ui, &icons::label(icons::GIT_MERGE, "Resolve")).clicked()
         {
             model.go(
                 crate::Screen::Conflicts,
@@ -1871,7 +2225,7 @@ fn status_tiles(ui: &mut egui::Ui, data: &Data) -> Option<bool> {
                             }
                         }
                         kls_forge::LocalAuth::SignedOut(why) => {
-                            if theme::primary_button(
+                            if kit::ghost_button(
                                 ui,
                                 &icons::label(icons::KEY, "Sign in"),
                             )
@@ -1954,8 +2308,7 @@ fn status_tiles(ui: &mut egui::Ui, data: &Data) -> Option<bool> {
                     });
                 }
                 None => {
-                    ui.label(egui::RichText::new("—").size(18.0).strong())
-                        .on_hover_text("Rate limit not read yet");
+                    ui.label(egui::RichText::new("Not read yet").size(18.0).strong());
                     kit::meter(ui, 0.0, p.cyan);
                 }
             }
@@ -1987,8 +2340,7 @@ fn status_tiles(ui: &mut egui::Ui, data: &Data) -> Option<bool> {
                     }
                 }
                 None => {
-                    ui.label(egui::RichText::new("—").size(18.0).strong())
-                        .on_hover_text("No poll yet");
+                    ui.label(egui::RichText::new("No poll yet").size(18.0).strong());
                 }
             }
             let calls: i64 = data.quota.calls.iter().map(|c| c.calls).sum();
@@ -2056,19 +2408,6 @@ fn clock(ms: i64) -> String {
     }
 }
 
-/// A legend-titled bordered group (the design's fieldset).
-fn fieldset(ui: &mut egui::Ui, legend: &str, body: impl FnOnce(&mut egui::Ui)) {
-    let p = theme::palette(ui.ctx());
-    egui::Frame::new()
-        .stroke(egui::Stroke::new(1.0, p.line))
-        .inner_margin(egui::Margin::symmetric(12, 10))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(egui::RichText::new(legend).size(12.0).color(p.muted));
-            body(ui);
-        });
-}
-
 /// `codeberg.org/ana/app` -> (`codeberg.org`, `ana/app`); github.com keys have no host.
 fn split_host(key: &str) -> (Option<&str>, &str) {
     match key.split_once('/') {
@@ -2101,6 +2440,7 @@ fn host_icon(conns: &[ConnView], host: &str) -> &'static str {
 enum StripAction {
     SignIn(Box<Connection>, bool),
     Connect,
+    Remove(Box<Connection>),
 }
 
 /// One row per connection off github.com (github.com has its route tile),
@@ -2207,12 +2547,19 @@ fn connections_strip(ui: &mut egui::Ui, model: &Model, data: &Data) -> Option<St
                                 .on_hover_text(other.why());
                             }
                         }
-                        ui.label(
-                            egui::RichText::new(v.route.label())
-                                .size(12.0)
-                                .color(p.muted),
-                        )
-                        .on_hover_text(v.route.label());
+                        ui.scope(|ui| {
+                            // Room for the calls, Sign in and the menu.
+                            ui.set_max_width((ui.available_width() - 230.0).max(40.0));
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(v.route.label())
+                                        .size(12.0)
+                                        .color(p.muted),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(v.route.label());
+                        });
                         if let Some(q) = &v.quota.core {
                             let txt = if v.quota.budget_known {
                                 format!("{}/{}", q.remaining, q.limit)
@@ -2260,13 +2607,7 @@ fn connections_strip(ui: &mut egui::Ui, model: &Model, data: &Data) -> Option<St
                                     ui.close();
                                 }
                                 if ui.button(icons::label(icons::TRASH, "Remove")).clicked() {
-                                    let id = id.clone();
-                                    model.act(move |m| async move {
-                                        kls_forge::service(m.core())
-                                            .remove_connection(&id, "user")
-                                            .await?;
-                                        Ok(Some(Notice::Info("Connection removed".into())))
-                                    });
+                                    out = Some(StripAction::Remove(Box::new(v.conn.clone())));
                                     ui.close();
                                 }
                             })
@@ -2274,7 +2615,7 @@ fn connections_strip(ui: &mut egui::Ui, model: &Model, data: &Data) -> Option<St
                             .on_hover_text("Options");
                             if !v.auth.signed_in()
                                 && !matches!(v.auth, kls_forge::forge::auth::AuthState::Missing(_))
-                                && theme::primary_button(ui, &icons::label(icons::KEY, "Sign in"))
+                                && kit::ghost_button(ui, &icons::label(icons::KEY, "Sign in"))
                                     .clicked()
                             {
                                 out = Some(StripAction::SignIn(Box::new(v.conn.clone()), false));
@@ -2317,6 +2658,150 @@ mod tests {
         assert!(!d.dirty());
         d.hours = "4".into();
         assert!(d.dirty());
+    }
+
+    /// Shows a form for a few frames with no input.
+    fn show(mut add: impl FnMut(&mut egui::Ui)) {
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| add(ui));
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn opening_and_saving_repository_settings_changes_nothing() {
+        for settings in [
+            RepoSettings::default(),
+            RepoSettings {
+                autonomy: "from-a-newer-version".into(),
+                kanban_mode: "some".into(),
+                merge_method: "ff".into(),
+                monthly_token_cap: Some(-5),
+                protected_branches: false,
+                tea_publish: true,
+                watched: true,
+                defaults_off: vec!["gone".into(), "conflict-fix".into()],
+            },
+        ] {
+            let repo = GhRepo {
+                full_name: "acme/api".into(),
+                settings: settings.clone(),
+                revision: 7,
+                ..Default::default()
+            };
+            let mut d = Draft::of(&repo);
+            show(|ui| settings_form(ui, &mut d, &repo, &Detail::default()));
+            assert!(!d.dirty());
+            assert_eq!(d.request().unwrap(), settings);
+            assert_eq!(d.revision, 7);
+        }
+    }
+
+    #[test]
+    fn the_token_cap_is_blank_or_a_whole_number() {
+        let mut d = Draft::of(&GhRepo::default());
+        assert_eq!((d.cap(), d.say().as_str()), (Ok(None), "Nothing changed"));
+        d.cap = " 2000000 ".into();
+        assert_eq!(d.request().unwrap().monthly_token_cap, Some(2_000_000));
+        assert!(d.dirty());
+        for bad in ["1.5", "1e6", "-1", "x"] {
+            d.cap = bad.into();
+            assert!(d.request().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_filter_count_reads_as_a_sentence() {
+        assert_eq!(
+            [0, 1, 3].map(filters_on),
+            ["No filters on", "1 filter on", "3 filters on"]
+        );
+    }
+
+    #[test]
+    fn run_here_is_the_inverse_of_the_opt_outs() {
+        let mut off = vec!["newer".to_string(), "b".to_string()];
+        set_runs(&mut off, &["a", "b", "c"], &["b".into(), "c".into()]);
+        assert_eq!(off, ["newer", "a"]);
+        set_runs(
+            &mut off,
+            &["a", "b", "c"],
+            &["a".into(), "b".into(), "c".into()],
+        );
+        assert_eq!(off, ["newer"]);
+    }
+
+    #[test]
+    fn opening_and_saving_a_mirror_changes_nothing() {
+        let stored = MirrorRow {
+            project: "web".into(),
+            repo: "acme/api".into(),
+            inbound: "review".into(),
+            outbound: false,
+            rules: [("title", "ask"), ("body", "newest"), ("state", "board")]
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .into(),
+            // More than a month is fine: core sets no maximum.
+            escalate_hours: 9000,
+            backfill: "recent".into(),
+            backfilled_at: 5,
+        };
+        let m = Mirrors {
+            rows: vec![stored.clone()],
+            counts: BTreeMap::new(),
+            projects: vec!["ops".into()],
+        };
+        let mut d = MirrorDraft::of("acme/api", Some(&stored));
+        show(|ui| mirror_form(ui, &mut d, &m, Some(&stored), "GitHub"));
+        assert!(!d.dirty());
+        assert_eq!(d.request(&m.rows).unwrap(), m.rows);
+    }
+
+    #[test]
+    fn a_mirror_needs_a_project_and_ask_is_no_rule() {
+        let mut d = MirrorDraft::of("acme/api", None);
+        assert_eq!(d.say(), "Name a board project");
+        d.row.project = " web ".into();
+        assert_eq!(
+            d.say(),
+            "You decide conflicts in title, state, body, labels"
+        );
+        for f in FIELDS {
+            d.set_rule(f, "github".into());
+        }
+        assert_eq!(d.say(), "Conflicts settle without you");
+        d.set_rule("title", "ask".into());
+        assert!(!d.row.rules.contains_key("title"));
+        let saved = d.request(&[]).unwrap();
+        assert_eq!((saved[0].project.as_str(), saved.len()), ("web", 1));
+        d.hours = "-1".into();
+        assert!(d.request(&[]).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_failed_action_says_why_and_can_run_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = kls_core::Core::open(dir.path(), None).await.unwrap();
+        let hub = kls_node::hub(core).await.unwrap();
+        let model = Model::new(
+            hub,
+            tokio::runtime::Handle::current(),
+            egui::Context::default(),
+        );
+        let t = Task::default();
+        let settle = async || {
+            while t.busy() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        t.run(&model, |_| async { anyhow::bail!("not a host") });
+        settle().await;
+        assert_eq!(t.error(), "not a host");
+        assert!(!t.take_done());
+        t.run(&model, |_| async { Ok(None) });
+        settle().await;
+        assert!(t.error().is_empty() && t.take_done() && !t.take_done());
     }
 
     #[test]
