@@ -49,17 +49,28 @@ pub fn register() {
             Field::new(EXCLUDES, "Folders to skip", Kind::StrList, "").help(
                 "Folder names or paths left out of the scan, besides build output and caches.",
             ),
-            Field::new(MAX_DEPTH, "Folder depth", Kind::Int, "6").range(1.0, 32.0),
-            Field::new(COMMIT_WINDOW, "Recent commits checked", Kind::Int, "20").range(0.0, 1000.0),
-            Field::new(INTERVAL, "Minutes between scans", Kind::Int, "30").range(5.0, 1440.0),
-            Field::new(BUDGET, "Seconds a folder walk may take", Kind::Int, "30")
+            Field::new(MAX_DEPTH, "Folder depth", Kind::Int, "6")
+                .unit("levels")
+                .range(1.0, 32.0),
+            Field::new(COMMIT_WINDOW, "Recent commits checked", Kind::Int, "20")
+                .unit("commits")
+                .step(5.0)
+                .range(0.0, 1000.0),
+            Field::new(INTERVAL, "Time between scans", Kind::Int, "30")
+                .unit("minutes")
+                .step(5.0)
+                .range(5.0, 1440.0),
+            Field::new(BUDGET, "A folder walk may take", Kind::Int, "30")
+                .unit("seconds")
+                .step(5.0)
                 .range(5.0, 3600.0),
             Field::new(
                 STALE_AFTER,
-                "Days before a silent machine is stale",
+                "A silent machine is stale after",
                 Kind::Int,
                 "7",
             )
+            .unit("days")
             .range(1.0, 365.0),
             Field::new(SLSA_MIN, "SLSA build level to aim for", Kind::Enum, "2").opts(&[
                 ("0", "L0: no requirement"),

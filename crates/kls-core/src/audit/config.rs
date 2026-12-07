@@ -86,6 +86,14 @@ pub struct Field {
     pub restart: bool,
     /// An import that leaves it out keeps it (instead of the default).
     pub keep: bool,
+    /// What a number counts ("minutes"), shown inside its box.
+    pub unit: &'static str,
+    /// How far - and + move a number.
+    pub step: f64,
+    /// An example for the empty box.
+    pub hint: &'static str,
+    /// A heading above this field.
+    pub head: &'static str,
 }
 
 const fn f(key: &'static str, label: &'static str, kind: Kind, default: &'static str) -> Field {
@@ -100,6 +108,10 @@ const fn f(key: &'static str, label: &'static str, kind: Kind, default: &'static
         help: "",
         restart: false,
         keep: false,
+        unit: "",
+        step: 1.0,
+        hint: "",
+        head: "",
     }
 }
 
@@ -115,6 +127,22 @@ impl Field {
     }
     pub const fn help(mut self, h: &'static str) -> Self {
         self.help = h;
+        self
+    }
+    pub const fn unit(mut self, u: &'static str) -> Self {
+        self.unit = u;
+        self
+    }
+    pub const fn step(mut self, s: f64) -> Self {
+        self.step = s;
+        self
+    }
+    pub const fn hint(mut self, h: &'static str) -> Self {
+        self.hint = h;
+        self
+    }
+    const fn head(mut self, h: &'static str) -> Self {
+        self.head = h;
         self
     }
     const fn restart(mut self) -> Self {
@@ -177,9 +205,10 @@ pub static SECTIONS: &[Section] = &[
                 .restart()
                 .help("IP and port the node server binds. 0.0.0.0 listens on every interface."),
             f(crate::settings::ADVERTISE_ADDRS, "Advertised addresses", Kind::AddrList, "")
-                .help("host:port entries a join token tells nodes to dial, comma separated. Empty lists this machine's interfaces."),
-            f(keys::TOKEN_TTL_MINUTES, "Join token lifetime (minutes)", Kind::Int, "15")
-                .range(1.0, 1440.0)
+                .hint("host:port")
+                .help("What a join token tells nodes to dial. Empty lists this machine's interfaces."),
+            f(keys::TOKEN_TTL_MINUTES, "Join token lifetime", Kind::Int, "15")
+                .unit("minutes").step(5.0).range(1.0, 1440.0)
                 .help("A join token is single use and expires after this long."),
         ],
     },
@@ -190,18 +219,18 @@ pub static SECTIONS: &[Section] = &[
         fields: &[
             f("autonomy.max", "Maximum autonomy", Kind::Enum, "draft_pr").opts(AUTONOMY),
             f("belai.mode", "Default agent mode", Kind::Enum, "agent").opts(&[
-                ("goal", "goal"),
-                ("agent", "agent"),
-                ("plan", "plan"),
-                ("auto", "auto"),
+                ("goal", "Goal"),
+                ("agent", "Agent"),
+                ("plan", "Plan"),
+                ("auto", "Auto"),
             ]),
-            f("autonomy.concurrency", "Max concurrent runs", Kind::Int, "4").range(1.0, 64.0),
-            f("autonomy.max_attempts", "Stop the line after failed attempts", Kind::Int, "3")
-                .range(1.0, 10.0),
-            f("autonomy.claim_ttl_minutes", "Minutes a dispatched card may go unclaimed", Kind::Int, "60")
-                .range(1.0, 1440.0),
-            f("autonomy.no_host_ttl_hours", "Hours a step may wait for a node", Kind::Int, "6")
-                .range(1.0, 168.0),
+            f("autonomy.concurrency", "Max concurrent runs", Kind::Int, "4").unit("runs").range(1.0, 64.0),
+            f("autonomy.max_attempts", "Stop the line after", Kind::Int, "3")
+                .unit("failed attempts").range(1.0, 10.0),
+            f("autonomy.claim_ttl_minutes", "A dispatched card may go unclaimed for", Kind::Int, "60")
+                .unit("minutes").step(15.0).range(1.0, 1440.0),
+            f("autonomy.no_host_ttl_hours", "A step may wait for a node for", Kind::Int, "6")
+                .unit("hours").range(1.0, 168.0),
             f("belai.ask_permission", "Require permission asks in unattended sessions", Kind::Bool, "false")
                 .help("Off: workers a workflow or schedule starts run tools without stopping for approval. Guardrails still apply."),
             f("autonomy.plan_approval", "Plan approval required for belai:feature", Kind::Bool, "false"),
@@ -217,7 +246,8 @@ pub static SECTIONS: &[Section] = &[
             f("autonomy.default", "Autonomy of a repository with no settings of its own", Kind::Enum, "suggest")
                 .opts(AUTONOMY),
             f("approve.sensitive_paths", "Paths that stop an approval", Kind::GlobList, "")
-                .help("Path patterns, comma separated. A pull request that touches one is never approved by the factory."),
+                .hint("infra/**")
+                .help("A pull request that touches one is never approved by the factory."),
         ],
     },
     Section {
@@ -226,11 +256,12 @@ pub static SECTIONS: &[Section] = &[
         desc: "The model each crew and worker runs on when its step and agent name none.",
         fields: &[
             f("models.default", "Default model", Kind::Model, "")
-                .help("<provider>/<model>. Empty leaves the choice to each host."),
+                .help("Empty leaves the choice to each host."),
             f("models.fast", "Fast model", Kind::Model, "")
                 .help("Used when a budget downgrades a run to fast. Empty uses each host's fast model."),
             f(crate::vault::settings::MODELS_AGENTS, "Model per agent", Kind::StrList, "")
-                .help("agent=provider/model, comma separated. Beats the agent profile; routing rules still win."),
+                .hint("agent=provider/model")
+                .help("Beats the agent profile. Routing rules still win."),
         ],
     },
     Section {
@@ -240,22 +271,23 @@ pub static SECTIONS: &[Section] = &[
         fields: &[
             f("github.poll", "Poll GitHub", Kind::Enum, "on").opts(&[("on", "On"), ("off", "Off")])
                 .help("Conditional (ETag) reads of managed repositories, within the factory share below."),
-            f("github.poll_interval_s", "Seconds between polls", Kind::Int, "120").range(30.0, 3600.0),
+            f("github.poll_interval_s", "Time between polls", Kind::Int, "120").unit("seconds").step(30.0).range(30.0, 3600.0),
             f("forge.quota.factory_share", "Factory share of the hourly limit", Kind::Pct, "10")
-                .range(0.0, 100.0),
+                .unit("%").step(5.0).range(0.0, 100.0),
             f("forge.quota.reserve", "Reserve for people and time-critical calls", Kind::Pct, "20")
-                .range(0.0, 90.0),
+                .unit("%").step(5.0).range(0.0, 90.0),
+            f("systemone.min_confidence", "Minimum decision confidence", Kind::Num, "0.8")
+                .step(0.05).range(0.0, 1.0),
             f("forge.branch_prefix", "Branch prefix", Kind::Str, "belai/K-").range(1.0, 40.0),
-            f("forge.identity", "Factory identities", Kind::StrList, "")
-                .help("Logins the factory acts as on the forge; their pulls, issues and comments never trigger a run."),
             f("forge.pr_state", "Pull request state", Kind::Enum, "draft")
                 .opts(&[("draft", "Draft"), ("ready", "Ready for review")]),
-            f("forge.protected", "Never push to protected branches", Kind::Bool, "true"),
+            f("forge.identity", "Factory identities", Kind::StrList, "")
+                .hint("login")
+                .help("Logins the factory acts as on the forge. Their pulls, issues and comments never trigger a run."),
             f(crate::github::settings::QUESTIONS, "Open issues for waiting questions", Kind::Enum, "off")
                 .opts(&[("off", "Off"), ("private", "In private repositories"), ("on", "In every managed repository")])
                 .help("When a session waits 2 minutes on a question with no issue, Keleustes opens one so a comment can answer it. Everyone who can read the repository can read the question."),
-            f("systemone.min_confidence", "Minimum decision confidence", Kind::Num, "0.8")
-                .range(0.0, 1.0),
+            f("forge.protected", "Never push to protected branches", Kind::Bool, "true"),
         ],
     },
     Section {
@@ -285,7 +317,7 @@ pub static SECTIONS: &[Section] = &[
                 .range(0.0, 1000.0),
             f(crate::github::settings::INGRESS_EVENTS, "Events", Kind::Str, "all")
                 .range(0.0, 500.0)
-                .help("all; or triggers, for what published workflows need; or triggers and more GitHub event names: triggers, release. Apply the webhooks again after a change."),
+                .help("Use all, or triggers for what published workflows need. GitHub event names such as release can be added to triggers. Apply the webhooks again after a change."),
             f(crate::github::settings::INGRESS_GENERATION, "Secret generation", Kind::Int, "1")
                 .range(1.0, 1_000_000.0)
                 .help("Raising it changes every webhook secret. Hooks fail until their secret is updated on the forge."),
@@ -349,16 +381,17 @@ pub static SECTIONS: &[Section] = &[
                 ("escalations_only", "Escalations only"),
             ]),
             f(keys::NOTIFY_QUIET, "Quiet hours", Kind::Str, "")
-                .help("No desktop notices inside them, except escalations. Same form as a maintenance window: daily 22:00-07:00."),
+                .hint("daily 22:00-07:00")
+                .help("No desktop notices inside them, except escalations."),
             f(keys::NOTIFY_MUTED, "Mute", Kind::Bool, "false")
                 .help("Quiet hours now, until unmuted."),
             f(keys::CHAT, "Chat channel", Kind::Enum, "off").opts(&[
                 ("off", "Off"),
-                ("slack", "Slack webhook"),
-                ("discord", "Discord webhook"),
+                ("slack", "Slack"),
+                ("discord", "Discord"),
                 ("generic", "JSON webhook"),
             ])
-            .help("Posts factory events to a channel. The webhook address is kept sealed in the vault, set beside this."),
+            .help("Posts factory events to a channel. The webhook address is kept sealed in the vault, set below."),
             f(keys::CHAT_EVENTS, "Chat events", Kind::Enum, "escalations_only").opts(&[
                 ("escalations_only", "Escalations only"),
                 ("escalations_holds_budget", "Escalations, holds, budget alerts"),
@@ -388,7 +421,8 @@ pub static SECTIONS: &[Section] = &[
                 ("both", "Both ways"),
             ]),
             f(keys::KANBAN_LISTS, "List mapping", Kind::StrList, "triage=Triage, todo=Todo, doing=In Progress, review=In Review, done=Done")
-                .help("factory list=board column, comma separated."),
+                .hint("todo=Todo")
+                .help("Factory list, then the board column it maps to."),
         ],
     },
     Section {
@@ -397,7 +431,8 @@ pub static SECTIONS: &[Section] = &[
         desc: "How workflow schedules read time.",
         fields: &[
             f("schedules.tz", "Timezone", Kind::Tz, "")
-                .help("An IANA zone name such as Australia/Melbourne. Empty uses this machine's zone."),
+                .hint("This machine's zone")
+                .help("Empty uses this machine's zone."),
             f("schedules.missed", "Missed runs", Kind::Enum, "run_once").opts(&[
                 ("run_once", "Run once on resume"),
                 ("skip", "Skip"),
@@ -418,8 +453,8 @@ pub static SECTIONS: &[Section] = &[
                 ("30d", "30 days"),
                 ("forever", "Forever"),
             ]),
-            f(super::keys::TELEPORT_RETENTION_HOURS, "Keep teleport bundles (hours)", Kind::Int, "168")
-                .range(1.0, 720.0),
+            f(super::keys::TELEPORT_RETENTION_HOURS, "Keep teleport bundles", Kind::Int, "168")
+                .unit("hours").step(24.0).range(1.0, 720.0),
             f("audit.calls", "Log every model call with its input hash", Kind::Bool, "true"),
             f(crate::library_fs::FILES, "Keep the library as files", Kind::Bool, "true")
                 .help("Agents, crews, skills and the other library items live as files in a git repository, and edits on disk are read back in."),
@@ -433,7 +468,8 @@ pub static SECTIONS: &[Section] = &[
         desc: "Factory-wide defaults. Per-workflow and per-node budgets live on the Budgets screen.",
         fields: &[
             f("budget.on_exceed", "At 100% of any budget", Kind::Enum, "pause_run").opts(BUDGET_ACTIONS),
-            f("budget.alerts", "Alert thresholds (percent)", Kind::IntList, "50, 80, 100"),
+            f("budget.alerts", "Alert at", Kind::IntList, "50, 80, 100")
+                .unit("%").hint("Add a percent"),
         ],
     },
     Section {
@@ -442,7 +478,7 @@ pub static SECTIONS: &[Section] = &[
         desc: "Defaults every crew and worker the factory starts runs with, unless its agent says otherwise.",
         fields: &[
             f("belai.guardrails", "Guardrails", Kind::Enum, "standard").opts(&[
-                ("strict", "Strict: ask before risky tools"),
+                ("strict", "Strict: asks before risky tools"),
                 ("standard", "Standard"),
                 ("relaxed", "Relaxed"),
             ]),
@@ -452,18 +488,18 @@ pub static SECTIONS: &[Section] = &[
                 ("report", "Report and stop"),
                 ("block", "Block the card"),
             ]),
+            f("agents.max_cost_usd_per_card", "Cost", Kind::Num, "5").head("Limits per card").unit("USD").range(0.0, 10_000.0),
+            f("agents.finalize_at", "Finalize at", Kind::Pct, "85").unit("% of the budget").step(5.0).range(1.0, 100.0),
+            f("agents.max_attempts", "Attempts", Kind::Int, "3").range(1.0, 20.0),
+            f("agents.max_continuations", "Continuations", Kind::Int, "2").range(0.0, 20.0),
+            f("agents.max_passes", "Review passes", Kind::Int, "3").range(1.0, 20.0),
+            f("agents.max_wall_minutes", "Wall time", Kind::Int, "120").unit("minutes").step(10.0).range(1.0, 10_080.0),
+            f("agents.max_iterations", "Tool rounds per pass", Kind::Int, "60").step(10.0).range(1.0, 1000.0),
+            f("crews.lease", "Card lease", Kind::Int, "30").unit("minutes").step(5.0).range(1.0, 1440.0)
+                .help("A claimed card returns to the pool when its worker stops renewing for this long."),
             f("belai.show_internal_work", "Show internal work in transcripts", Kind::Bool, "false"),
             f("belai.auto_commit_per_task", "Commit after each task", Kind::Bool, "true"),
             f("a2a.show", "Show A2A messages in sessions", Kind::Bool, "true"),
-            f("crews.lease", "Card lease (minutes)", Kind::Int, "30").range(1.0, 1440.0)
-                .help("A claimed card returns to the pool when its worker stops renewing for this long."),
-            f("agents.max_cost_usd_per_card", "Cost per card, USD", Kind::Num, "5").range(0.0, 10_000.0),
-            f("agents.finalize_at", "Finalize at % of the card budget", Kind::Pct, "85").range(1.0, 100.0),
-            f("agents.max_attempts", "Attempts per card", Kind::Int, "3").range(1.0, 20.0),
-            f("agents.max_continuations", "Continuations per card", Kind::Int, "2").range(0.0, 20.0),
-            f("agents.max_passes", "Review passes per card", Kind::Int, "3").range(1.0, 20.0),
-            f("agents.max_wall_minutes", "Wall minutes per card", Kind::Int, "120").range(1.0, 10_080.0),
-            f("agents.max_iterations", "Tool rounds per pass", Kind::Int, "60").range(1.0, 1000.0),
         ],
     },
     Section {
@@ -472,7 +508,7 @@ pub static SECTIONS: &[Section] = &[
         desc: "The fast model that answers the factory's small questions (triage, routing, merge readiness).",
         fields: &[
             f("systemone.model", "Decision model", Kind::Model, "")
-                .help("<provider>/<model>. Empty uses the fast model."),
+                .help("Empty uses the fast model."),
             f("systemone.fallback", "Fallback model", Kind::Model, ""),
             f("systemone.below_threshold", "Below the minimum confidence", Kind::Enum, "escalate").opts(&[
                 ("escalate", "Ask a person"),
@@ -490,7 +526,7 @@ pub static SECTIONS: &[Section] = &[
             ]),
             f("systemone.override", "A person may override a decision", Kind::Bool, "true"),
             f("systemone.daily_cap", "Decisions per day", Kind::Int, "500")
-                .range(1.0, 100_000.0)
+                .step(50.0).range(1.0, 100_000.0)
                 .help("Past it a decision step asks a person."),
         ],
     },
@@ -500,16 +536,18 @@ pub static SECTIONS: &[Section] = &[
         desc: "Where factory work runs when a step names no node, and when nothing may start.",
         fields: &[
             f("hosts.run_on", "Run on", Kind::Str, "any")
-                .help("any, or node:<id> for one node."),
+                .help("A step that names a node still runs there."),
             f("hosts.run_on_fallback", "When that node is offline", Kind::Enum, "wait").opts(&[
                 ("wait", "Wait for it"),
                 ("any", "Use any online node"),
                 ("fail", "Fail the step"),
             ]),
             f(crate::control::keys::MAINTENANCE, "Maintenance window", Kind::Str, "")
-                .help("No run starts inside it. Day ranges and times, ; separated: Sat 02:00-06:00; Mon-Fri 23:00-01:00. Times read in the schedules timezone."),
+                .hint("Sat 02:00-06:00")
+                .help("No run starts inside it. Times read in the schedules timezone."),
             f(crate::control::keys::BLACKOUT, "Schedule blackout", Kind::Str, "")
-                .help("Schedule and event triggers are held inside it and fire on release. Same form as the maintenance window."),
+                .hint("Mon-Fri 23:00-01:00")
+                .help("Schedule and event triggers are held inside it and fire on release."),
             f(crate::belai::bootstrap::keys::AUTO_INSTALL, "Install belai when missing", Kind::Bool, "true")
                 .help("At start, install belai and the Vulnesis CLI if either is missing: with Homebrew or Scoop when Keleustes came from one, else the checked GitHub release. An installed binary is never replaced."),
             f(crate::belai::bootstrap::keys::RC_AUTOSTART, "Start belai rc on this machine", Kind::Bool, "true")
@@ -526,11 +564,12 @@ pub static SECTIONS: &[Section] = &[
                 ("use_cached", "Use cached reads"),
                 ("escalate", "Ask a person"),
             ]),
-            f("forge.calls_per_hour", "Factory calls per hour (0: share only)", Kind::Int, "0")
-                .range(0.0, 15_000.0),
-            f("forge.quota.proactive_writes_per_hour", "Proactive writes per hour (0: no cap)", Kind::Int, "60")
-                .range(0.0, 5000.0)
-                .help("Writes automation makes on its own (comments, labels, pushes). People's writes never count."),
+            f("forge.calls_per_hour", "Factory calls", Kind::Int, "0")
+                .unit("per hour").step(100.0).range(0.0, 15_000.0)
+                .help("0 leaves the limit to the factory share."),
+            f("forge.quota.proactive_writes_per_hour", "Proactive writes", Kind::Int, "60")
+                .unit("per hour").step(10.0).range(0.0, 5000.0)
+                .help("Writes automation makes on its own (comments, labels, pushes). People's writes never count. 0 sets no cap."),
         ],
     },
     Section {
@@ -540,11 +579,11 @@ pub static SECTIONS: &[Section] = &[
         fields: &[
             f(crate::vault::probe::AUTO_TEST_SETTING, "Test a key after saving it", Kind::Bool, "true")
                 .help("One free request (a models list) to the provider, in the background."),
-            f(crate::vault::lineage::keys::GRACE_HOURS, "Rotation grace (hours)", Kind::Int, "24")
-                .range(0.0, 2160.0)
+            f(crate::vault::lineage::keys::GRACE_HOURS, "Rotation grace", Kind::Int, "24")
+                .unit("hours").step(24.0).range(0.0, 2160.0)
                 .help("A rotated-out key stays sealed this long so it can be rolled back, then it is shredded."),
-            f(crate::sweeps::keys::EVENTS_RETENTION_DAYS, "Keep the event stream (days)", Kind::Int, "30")
-                .range(1.0, 400.0)
+            f(crate::sweeps::keys::EVENTS_RETENTION_DAYS, "Keep the event stream", Kind::Int, "30")
+                .unit("days").step(10.0).range(1.0, 400.0)
                 .help("Older events are pruned once the audit ledger holds them."),
         ],
     },
@@ -557,35 +596,35 @@ pub static SECTIONS: &[Section] = &[
             f("delivery.value", "Value of agent work", Kind::Bool, "true"),
             f("delivery.decisions", "Decisions", Kind::Bool, "true"),
             f("delivery.compare", "Compare with a team", Kind::Bool, "true"),
-            f("delivery.multiplier", "Default multiplier", Kind::Num, "2.4").range(0.5, 10.0),
-            f("delivery.rate", "Default rate, USD/h", Kind::Num, "95").range(0.0, 10_000.0),
-            f("delivery.peopleRate", "People time rate, USD/h", Kind::Num, "110").range(0.0, 10_000.0),
-            f("delivery.overheadPct", "Overhead, %", Kind::Pct, "20").range(0.0, 100.0),
-            f("delivery.overheadRate", "Overhead rate, USD/h", Kind::Num, "105").range(0.0, 10_000.0),
-            f("delivery.hoursPerMonth", "Hours per person-month", Kind::Num, "150").range(1.0, 400.0),
-            f("delivery.manualCycleDays", "Team days per pull request", Kind::Num, "4.5").range(0.0, 365.0),
-            f("delivery.manualIssueDays", "Team days per issue", Kind::Num, "3").range(0.0, 365.0),
-            f("delivery.manualCardDays", "Team days per card", Kind::Num, "5").range(0.0, 365.0),
-            f("delivery.roles.sse.rate", "Senior engineer, USD/h", Kind::Num, "95").range(0.0, 10_000.0),
-            f("delivery.roles.sse.mult", "Senior engineer, multiplier", Kind::Num, "2.4").range(0.5, 10.0),
-            f("delivery.roles.security.rate", "Security engineer, USD/h", Kind::Num, "110").range(0.0, 10_000.0),
-            f("delivery.roles.security.mult", "Security engineer, multiplier", Kind::Num, "2.0").range(0.5, 10.0),
-            f("delivery.roles.qa.rate", "QA engineer, USD/h", Kind::Num, "70").range(0.0, 10_000.0),
-            f("delivery.roles.qa.mult", "QA engineer, multiplier", Kind::Num, "2.2").range(0.5, 10.0),
-            f("delivery.roles.devops.rate", "DevOps and SRE, USD/h", Kind::Num, "90").range(0.0, 10_000.0),
-            f("delivery.roles.devops.mult", "DevOps and SRE, multiplier", Kind::Num, "2.0").range(0.5, 10.0),
-            f("delivery.roles.reviewer.rate", "Code reviewer, USD/h", Kind::Num, "95").range(0.0, 10_000.0),
-            f("delivery.roles.reviewer.mult", "Code reviewer, multiplier", Kind::Num, "1.5").range(0.5, 10.0),
-            f("delivery.roles.planner.rate", "Technical lead, USD/h", Kind::Num, "120").range(0.0, 10_000.0),
-            f("delivery.roles.planner.mult", "Technical lead, multiplier", Kind::Num, "1.6").range(0.5, 10.0),
-            f("delivery.roles.writer.rate", "Technical writer, USD/h", Kind::Num, "60").range(0.0, 10_000.0),
-            f("delivery.roles.writer.mult", "Technical writer, multiplier", Kind::Num, "1.8").range(0.5, 10.0),
-            f("delivery.kinds.mode.minutes", "Classification, minutes", Kind::Num, "0.5").range(0.0, 480.0),
-            f("delivery.kinds.goal.minutes", "Goal check, minutes", Kind::Num, "3").range(0.0, 480.0),
-            f("delivery.kinds.plan.minutes", "Plan review, minutes", Kind::Num, "4").range(0.0, 480.0),
-            f("delivery.kinds.triage.minutes", "Triage, minutes", Kind::Num, "6").range(0.0, 480.0),
-            f("delivery.kinds.merge.minutes", "Merge readiness, minutes", Kind::Num, "8").range(0.0, 480.0),
-            f("delivery.kinds.other.minutes", "Other decisions, minutes", Kind::Num, "2").range(0.0, 480.0),
+            f("delivery.multiplier", "Default multiplier", Kind::Num, "2.4").unit("times").step(0.1).range(0.5, 10.0),
+            f("delivery.rate", "Default rate", Kind::Num, "95").unit("USD/h").step(5.0).range(0.0, 10_000.0),
+            f("delivery.peopleRate", "People time rate", Kind::Num, "110").unit("USD/h").step(5.0).range(0.0, 10_000.0),
+            f("delivery.overheadPct", "Overhead", Kind::Pct, "20").unit("%").step(5.0).range(0.0, 100.0),
+            f("delivery.overheadRate", "Overhead rate", Kind::Num, "105").unit("USD/h").step(5.0).range(0.0, 10_000.0),
+            f("delivery.hoursPerMonth", "A person-month", Kind::Num, "150").unit("hours").step(10.0).range(1.0, 400.0),
+            f("delivery.manualCycleDays", "Team time per pull request", Kind::Num, "4.5").unit("days").step(0.5).range(0.0, 365.0),
+            f("delivery.manualIssueDays", "Team time per issue", Kind::Num, "3").unit("days").step(0.5).range(0.0, 365.0),
+            f("delivery.manualCardDays", "Team time per card", Kind::Num, "5").unit("days").step(0.5).range(0.0, 365.0),
+            f("delivery.roles.sse.rate", "Senior engineer rate", Kind::Num, "95").unit("USD/h").step(5.0).range(0.0, 10_000.0),
+            f("delivery.roles.sse.mult", "Senior engineer multiplier", Kind::Num, "2.4").unit("times").step(0.1).range(0.5, 10.0),
+            f("delivery.roles.security.rate", "Security engineer rate", Kind::Num, "110").unit("USD/h").step(5.0).range(0.0, 10_000.0),
+            f("delivery.roles.security.mult", "Security engineer multiplier", Kind::Num, "2.0").unit("times").step(0.1).range(0.5, 10.0),
+            f("delivery.roles.qa.rate", "QA engineer rate", Kind::Num, "70").unit("USD/h").step(5.0).range(0.0, 10_000.0),
+            f("delivery.roles.qa.mult", "QA engineer multiplier", Kind::Num, "2.2").unit("times").step(0.1).range(0.5, 10.0),
+            f("delivery.roles.devops.rate", "DevOps and SRE rate", Kind::Num, "90").unit("USD/h").step(5.0).range(0.0, 10_000.0),
+            f("delivery.roles.devops.mult", "DevOps and SRE multiplier", Kind::Num, "2.0").unit("times").step(0.1).range(0.5, 10.0),
+            f("delivery.roles.reviewer.rate", "Code reviewer rate", Kind::Num, "95").unit("USD/h").step(5.0).range(0.0, 10_000.0),
+            f("delivery.roles.reviewer.mult", "Code reviewer multiplier", Kind::Num, "1.5").unit("times").step(0.1).range(0.5, 10.0),
+            f("delivery.roles.planner.rate", "Technical lead rate", Kind::Num, "120").unit("USD/h").step(5.0).range(0.0, 10_000.0),
+            f("delivery.roles.planner.mult", "Technical lead multiplier", Kind::Num, "1.6").unit("times").step(0.1).range(0.5, 10.0),
+            f("delivery.roles.writer.rate", "Technical writer rate", Kind::Num, "60").unit("USD/h").step(5.0).range(0.0, 10_000.0),
+            f("delivery.roles.writer.mult", "Technical writer multiplier", Kind::Num, "1.8").unit("times").step(0.1).range(0.5, 10.0),
+            f("delivery.kinds.mode.minutes", "Classification", Kind::Num, "0.5").unit("minutes").step(0.5).range(0.0, 480.0),
+            f("delivery.kinds.goal.minutes", "Goal check", Kind::Num, "3").unit("minutes").step(0.5).range(0.0, 480.0),
+            f("delivery.kinds.plan.minutes", "Plan review", Kind::Num, "4").unit("minutes").step(0.5).range(0.0, 480.0),
+            f("delivery.kinds.triage.minutes", "Triage", Kind::Num, "6").unit("minutes").step(0.5).range(0.0, 480.0),
+            f("delivery.kinds.merge.minutes", "Merge readiness", Kind::Num, "8").unit("minutes").step(0.5).range(0.0, 480.0),
+            f("delivery.kinds.other.minutes", "Other decisions", Kind::Num, "2").unit("minutes").step(0.5).range(0.0, 480.0),
         ],
     },
 ];
@@ -1044,6 +1083,11 @@ pub fn validate(f: &Field, v: &Value) -> Result<Value, String> {
             },
             _ => Err("must be true or false".into()),
         },
+        Kind::Int | Kind::Pct | Kind::Num
+            if default_value(f).is_null() && as_text(v).is_some_and(|s| s.is_empty()) =>
+        {
+            Ok(Value::Null)
+        }
         Kind::Int | Kind::Pct => {
             let n = match v {
                 Value::Number(n) => n.as_i64().ok_or("must be a whole number")?,

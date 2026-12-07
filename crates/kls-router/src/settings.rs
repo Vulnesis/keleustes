@@ -56,12 +56,13 @@ pub fn register() {
                 .help("{\"code_smart\": [\"anthropic/claude-opus\", …]} best first. Unset: each factory provider's default model (fast model for quick kinds)."),
             Field::new(keys::WEIGHTS, "Score weights (JSON)", Kind::Str, "")
                 .help("{tier, quota, credit, slots, hardware, repo, startup, cost}; defaults 3, 2, 1, 2, 1, 1.5, 0.5, 1."),
-            Field::new(keys::PARK_TTL_HOURS, "Hours parked work waits before it fails", Kind::Num, "")
+            Field::new(keys::PARK_TTL_HOURS, "Parked work waits before it fails for", Kind::Num, "")
+                .unit("hours")
                 .range(0.0, 720.0)
                 .help("Unset: the autonomy no-host timeout."),
-            Field::new(keys::RETENTION_1M_HOURS, "Hours of 1-minute host samples", Kind::Int, "48").range(3.0, 336.0),
-            Field::new(keys::RETENTION_15M_DAYS, "Days of 15-minute host samples", Kind::Int, "30").range(1.0, 366.0),
-            Field::new(keys::RETENTION_1H_DAYS, "Days of hourly host samples", Kind::Int, "400").range(1.0, 3650.0),
+            Field::new(keys::RETENTION_1M_HOURS, "Keep 1-minute host samples", Kind::Int, "48").unit("hours").step(12.0).range(3.0, 336.0),
+            Field::new(keys::RETENTION_15M_DAYS, "Keep 15-minute host samples", Kind::Int, "30").unit("days").step(5.0).range(1.0, 366.0),
+            Field::new(keys::RETENTION_1H_DAYS, "Keep hourly host samples", Kind::Int, "400").unit("days").step(30.0).range(1.0, 3650.0),
         ],
     );
     register_extra(
