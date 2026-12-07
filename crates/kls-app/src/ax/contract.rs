@@ -263,7 +263,13 @@ fn data_doc(verb: &str) -> &'static str {
         }
         "nodes list" => "{nodes: [{id, name, hostname, belaiVersion, state, lastSeenAt}]}",
         "sessions native" => {
-            "{nodeId, sessions: [{key, harness, nativeId, format, cwd, title, modifiedAt, size, turns, live, resumable, teleportable, cwdOffered, refusal}]}; title and refusal are untrusted host text"
+            "{nodeId, sessions: [{nodeId, node, seenAt, key, harness, nativeId, format, cwd, title, modifiedAt, size, turns, live, resumable, teleportable, cwdOffered, refusal}]}; nodeId is empty with --all; title and refusal are untrusted host text"
+        }
+        "sessions scan" => {
+            "{nodes: [{nodeId, node, sessions, error}]}; sessions is null where error says why the node did not scan"
+        }
+        "sessions delete" => {
+            "{nodeId, sessionId, key, deleted, recordOnly, files: [{path, size, files}], steps: [{argv}], notes}; deleted is false without --yes, and nothing was removed"
         }
         "sessions adopt" => {
             "{adoptionId, dispatchId, teleportId}: resume/follow queue a session dispatch; teleport asks the source for a bundle and the target continues it once stored"

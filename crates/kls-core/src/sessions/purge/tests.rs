@@ -228,3 +228,47 @@ async fn scan_reports_each_host() {
     assert_eq!(of("n1"), Ok(3));
     assert!(of("n2").unwrap_err().contains("offline"));
 }
+
+/// A conversation resumed twice: its files go with the latest record only.
+#[tokio::test]
+async fn an_earlier_record_does_not_take_the_files_with_it() {
+    use kls_store::belai::{SessionExtras, SessionHarness};
+    let (core, _d) = setup("config").await;
+    let store = core.store();
+    for id in ["h1", "h2"] {
+        let s = Session {
+            id: id.into(),
+            kind: "harness".into(),
+            provider: "codex".into(),
+            ..Default::default()
+        };
+        core.session_upsert("n1", s).await.unwrap();
+        core.session_end("n1", id, 1, "done").await.unwrap();
+        let x = SessionExtras {
+            session_id: id.into(),
+            harness: Some(SessionHarness {
+                session_id: "x".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        store.save_session_extras(&x).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let n = kls_store::native::NativeSession {
+        node_id: "n1".into(),
+        key: "k".into(),
+        harness: "codex".into(),
+        native_id: "x".into(),
+        live: "idle".into(),
+        ..Default::default()
+    };
+    store
+        .apply_native_sessions("n1", true, &[n], &[], 10)
+        .await
+        .unwrap();
+    assert_eq!(target_of(&core, "h1").await.unwrap().native_key, "");
+    let t = target_of(&core, "h2").await.unwrap();
+    assert_eq!(t.native_key, "k");
+    assert_eq!(target_of_native(&core, "n1", "k").await.unwrap(), t);
+}

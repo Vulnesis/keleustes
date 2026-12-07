@@ -5,6 +5,8 @@
 use crate::fmt;
 use crate::loader::Loader;
 use crate::model::{Model, Notice};
+use crate::screens::native_sessions::{self, Age, NativeActions};
+use crate::screens::session_delete;
 use crate::screens::workflows::text_fit;
 use crate::theme::palette;
 use crate::{icons, kit, theme};
@@ -12,10 +14,14 @@ use egui::{Align2, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use kls_core::DispatchSpec;
 use kls_core::belai::{Accepts, PendingAsk, SessionExtras};
 use kls_core::gateway::McpBinding;
+use kls_core::sessions::catalog::{self, Row};
+use kls_core::sessions::purge;
 use kls_core::sessions::start::StartFields;
 use kls_core::sessions::{Dispatch, Entry, InboxBody, InboxItem, Session, SessionQuery};
+use kls_store::native::NativeSession;
 use kls_store::{Node, now_ms};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const READY: bool = true;
@@ -26,17 +32,21 @@ pub const NEW_FOCUS: &str = "new";
 const LIVE_WINDOW_MS: i64 = 45_000;
 /// Body lines shown for one entry before "… more".
 const MAX_BODY_LINES: usize = 400;
-const LIST_LIMIT: i64 = 300;
 /// Width of the transcript's role column.
 const ROLE_W: f32 = 104.0;
 
 #[derive(Clone, Default)]
 struct ListData {
-    sessions: Arc<Vec<Session>>,
+    /// Recorded and native sessions of every host.
+    rows: Arc<Vec<Row>>,
+    /// A host has more than were read.
+    more: bool,
     nodes: Arc<Vec<Node>>,
     online: Arc<Vec<String>>,
     /// Session id to the crew its worker belongs to (node status).
     crews: Arc<Vec<(String, String)>>,
+    /// Node id to why its sessions cannot be deleted there now.
+    no_delete: Arc<HashMap<String, String>>,
 }
 
 #[derive(Clone, Default)]
@@ -92,6 +102,18 @@ impl StateFilter {
         };
         icons::label(icon, word)
     }
+
+    fn admits(self, r: &Row) -> bool {
+        match self {
+            StateFilter::Open => r.open(),
+            StateFilter::Waiting => r
+                .session
+                .as_ref()
+                .is_some_and(|s| s.is_open() && !s.pending_question_id.is_empty()),
+            StateFilter::Ended => !r.open(),
+            StateFilter::All => true,
+        }
+    }
 }
 
 /// Where a session came from (the list's source tabs).
@@ -109,6 +131,11 @@ enum Source {
 }
 
 impl Source {
+    /// A native session nobody ran from here was started on its host.
+    fn of_row(r: &Row) -> Source {
+        r.session.as_ref().map_or(Source::Host, Source::of)
+    }
+
     fn of(s: &Session) -> Source {
         if !s.run_id.is_empty() {
             Source::Run
@@ -402,47 +429,56 @@ pub struct Screen {
     show_context: bool,
     /// The facts panel (ran on, touched) is open.
     show_facts: bool,
-    /// The Native sessions view (native adoption) in place of the list.
-    native: Option<super::native_sessions::NativePanel>,
+    age: Age,
+    /// Sessions read per host ("Show more" raises it).
+    per_host: Arc<AtomicI64>,
+    /// Continue, Follow and Teleport of native sessions.
+    native: NativeActions,
+    delete: Option<session_delete::Dialog>,
+}
+
+async fn load_list(core: kls_core::Core, per_host: i64) -> anyhow::Result<ListData> {
+    let online = match core.gateway() {
+        Ok(g) => g.online().await,
+        Err(_) => Vec::new(),
+    };
+    let crews = core
+        .node_statuses()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .flat_map(|(_, _, st)| st.workers)
+        .filter(|w| !w.crew.is_empty() && !w.session_id.is_empty())
+        .map(|w| (w.session_id, w.crew))
+        .collect();
+    let mut nodes = core.store().nodes().await?;
+    // Brokers serve models; they never run sessions.
+    nodes.retain(|n| n.kind == "node");
+    let mut no_delete = HashMap::new();
+    for n in &nodes {
+        if let Some(why) = purge::blocked(&core, &n.id).await? {
+            no_delete.insert(n.id.clone(), why);
+        }
+    }
+    let c = catalog::catalog(&core, "", per_host).await?;
+    Ok(ListData {
+        rows: Arc::new(c.rows),
+        more: c.more,
+        nodes: Arc::new(nodes),
+        online: Arc::new(online),
+        crews: Arc::new(crews),
+        no_delete: Arc::new(no_delete),
+    })
 }
 
 impl Screen {
     pub fn new(model: &Model) -> Self {
-        let list = Loader::new(model, &["session.", "node."], |core| async move {
-            let sessions = core
-                .store()
-                .sessions(&SessionQuery {
-                    limit: LIST_LIMIT,
-                    ..Default::default()
-                })
-                .await?;
-            let online = match core.gateway() {
-                Ok(g) => g.online().await,
-                Err(_) => Vec::new(),
-            };
-            let crews = core
-                .node_statuses()
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .flat_map(|(_, _, st)| st.workers)
-                .filter(|w| !w.crew.is_empty() && !w.session_id.is_empty())
-                .map(|w| (w.session_id, w.crew))
-                .collect();
-            Ok(ListData {
-                sessions: Arc::new(sessions),
-                // Brokers serve models; they never run sessions.
-                nodes: Arc::new(
-                    core.store()
-                        .nodes()
-                        .await?
-                        .into_iter()
-                        .filter(|n| n.kind == "node")
-                        .collect(),
-                ),
-                online: Arc::new(online),
-                crews: Arc::new(crews),
-            })
+        let per_host = Arc::new(AtomicI64::new(catalog::PAGE));
+        let limit = per_host.clone();
+        let on = &["session.", "native.", "node.", "host.inventory"];
+        let list = Loader::new(model, on, move |core| {
+            let limit = limit.load(Ordering::Relaxed);
+            async move { load_list(core, limit).await }
         });
         let selected: Arc<Mutex<Option<String>>> = Arc::default();
         let cache: Arc<Mutex<EntryCache>> = Arc::default();
@@ -674,7 +710,10 @@ impl Screen {
             teleport_to: String::new(),
             show_context: true,
             show_facts: false,
-            native: None,
+            age: Age::Any,
+            per_host,
+            native: NativeActions::default(),
+            delete: None,
         }
     }
 
@@ -724,8 +763,7 @@ impl Screen {
         self.follow_dispatch();
 
         let new = &mut self.new;
-        let native_open = self.native.is_some();
-        let mut toggle_native = false;
+        let node = &self.node_filter;
         kit::page_header(ui, icons::TERMINAL_WINDOW, "Sessions", |ui| {
             if theme::primary_button(ui, &icons::label(icons::PLUS, "New session")).clicked() {
                 *new = Some(NewSession {
@@ -733,32 +771,17 @@ impl Screen {
                     ..Default::default()
                 });
             }
-            if kit::toggle_chip(
-                ui,
-                &icons::label(icons::CLOCK, "Native sessions"),
-                native_open,
-            )
-            .on_hover_text(
-                "Past sessions of other agents on your nodes: continue, follow or teleport one",
-            )
-            .clicked()
+            let label = icons::label(icons::ARROWS_CLOCKWISE, "Scan now");
+            if kit::ghost_button(ui, &label)
+                .on_hover_text(
+                    "Look for the sessions of every agent on the hosts shown \
+                     (they also scan every two minutes)",
+                )
+                .clicked()
             {
-                toggle_native = true;
+                scan(model, node.clone());
             }
         });
-        if toggle_native {
-            self.native = match self.native {
-                Some(_) => None,
-                None => Some(super::native_sessions::NativePanel::new(model)),
-            };
-        }
-        if let Some(panel) = self.native.as_mut() {
-            egui::CentralPanel::default()
-                .frame(kit::card(ui).inner_margin(egui::Margin::same(12)))
-                .show(ui, |ui| panel.ui(ui, model));
-            self.new_dialog(ui.ctx(), model, &data);
-            return;
-        }
 
         // The list would take every pixel it can; leave the transcript at
         // least half when a session is open.
@@ -784,6 +807,7 @@ impl Screen {
         egui::CentralPanel::default()
             .frame(kit::card(ui))
             .show(ui, |ui| match self.selected_id() {
+                Some(id) if id.starts_with(NATIVE) => self.native_ui(ui, model, &data, &id),
                 Some(id) => self.detail_ui(ui, model, &data, &id),
                 None => {
                     ui.add_space(24.0);
@@ -794,6 +818,17 @@ impl Screen {
             });
 
         self.new_dialog(ui.ctx(), model, &data);
+        self.native
+            .dialogs_ui(ui.ctx(), model, &data.rows, &data.nodes);
+        if let Some(mut d) = self.delete.take() {
+            match d.ui(ui.ctx(), model) {
+                None => self.delete = Some(d),
+                Some(true) if self.selected_id().is_some_and(|id| d.is_for(&id)) => {
+                    self.select(None);
+                }
+                Some(_) => {}
+            }
+        }
         // "Updated" ages and the live window lapses without an event.
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_secs(5));
@@ -804,15 +839,11 @@ impl Screen {
     fn list_ui(&mut self, ui: &mut egui::Ui, data: &ListData) {
         let now = now_ms();
         let p = palette(ui.ctx());
-        let live = data
-            .sessions
-            .iter()
-            .filter(|s| s.is_open() && now - s.seen_at < LIVE_WINDOW_MS)
-            .count();
+        let live = data.rows.iter().filter(|r| is_live(r, now)).count();
         let waiting = data
-            .sessions
+            .rows
             .iter()
-            .filter(|s| s.is_open() && !s.pending_question_id.is_empty())
+            .filter(|r| StateFilter::Waiting.admits(r))
             .count();
         egui::Frame::new()
             .inner_margin(egui::Margin::same(12))
@@ -882,7 +913,7 @@ impl Screen {
                                 ui.selectable_value(&mut self.node_filter, n.id.clone(), &n.name);
                             }
                         });
-                    let agents = agent_choices(&data.sessions);
+                    let agents = agent_choices(&data.rows);
                     if agents.len() > 1 {
                         egui::ComboBox::from_id_salt("sessions_agent_filter")
                             .selected_text(icons::label(
@@ -903,6 +934,15 @@ impl Screen {
                                     ui.selectable_value(&mut self.agent_filter, a.clone(), a);
                                 }
                             });
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for a in [Age::Any, Age::Day, Age::Week, Age::Month] {
+                        if kit::pill(ui, a.label(), self.age == a).clicked() {
+                            self.age = a;
+                        }
                     }
                 });
                 ui.add_space(6.0);
@@ -927,29 +967,20 @@ impl Screen {
             .hline(r.x_range(), r.bottom(), Stroke::new(1.0, p.line));
 
         let needle = self.filter.trim().to_lowercase();
-        let rows: Vec<&Session> = data
-            .sessions
+        let since = self.age.since(now);
+        let rows: Vec<&Row> = data
+            .rows
             .iter()
-            .filter(|s| match self.state_filter {
-                StateFilter::Open => s.is_open(),
-                StateFilter::Waiting => s.is_open() && !s.pending_question_id.is_empty(),
-                StateFilter::Ended => !s.is_open(),
-                StateFilter::All => true,
-            })
-            .filter(|s| self.node_filter.is_empty() || s.node_id == self.node_filter)
-            .filter(|s| self.source == Source::All || Source::of(s) == self.source)
-            .filter(|s| self.agent_filter.is_empty() || agent_of(s) == self.agent_filter)
-            .filter(|s| {
-                needle.is_empty()
-                    || [&s.title, &s.cwd, &s.repo, &s.model, &s.agent, &s.id]
-                        .iter()
-                        .any(|f| f.to_lowercase().contains(&needle))
-            })
+            .filter(|r| self.state_filter.admits(r))
+            .filter(|r| self.node_filter.is_empty() || r.node_id() == self.node_filter)
+            .filter(|r| self.source == Source::All || Source::of_row(r) == self.source)
+            .filter(|r| self.agent_filter.is_empty() || agent_of_row(r) == self.agent_filter)
+            .filter(|r| r.at() >= since && mentions(r, &needle))
             .collect();
         if rows.is_empty() {
             ui.add_space(16.0);
             ui.vertical_centered(|ui| {
-                if data.sessions.is_empty() {
+                if data.rows.is_empty() {
                     kit::empty(ui, icons::TERMINAL_WINDOW, "No sessions");
                     if theme::primary_button(ui, &icons::label(icons::PLUS, "New session"))
                         .clicked()
@@ -961,9 +992,18 @@ impl Screen {
                     }
                 } else {
                     kit::empty(ui, icons::FUNNEL, "No matches");
+                    if data.more {
+                        self.more_ui(ui);
+                    }
                 }
             });
             return;
+        }
+        if data.more {
+            egui::Panel::bottom("sessions_more")
+                .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 6)))
+                .resizable(false)
+                .show(ui, |ui| self.more_ui(ui));
         }
         let selected = self.selected_id();
         let mut clicked = None;
@@ -984,10 +1024,11 @@ impl Screen {
                         };
                         ui.label(kit::caps(&format!("{head} · {}", list.len()), p.muted));
                         ui.add_space(4.0);
-                        for s in list {
-                            let on = selected.as_deref() == Some(s.id.as_str());
-                            if session_row(ui, data, s, now, on, row_h).clicked() {
-                                clicked = Some(s.id.clone());
+                        for r in list {
+                            let id = row_id(r);
+                            let on = selected.as_deref() == Some(id.as_str());
+                            if list_row(ui, data, r, now, on, row_h).clicked() {
+                                clicked = Some(id);
                             }
                         }
                     }
@@ -1001,16 +1042,113 @@ impl Screen {
             .id_salt("sessions_list_scroll")
             .auto_shrink([false, false])
             .show_rows(ui, row_h, rows.len(), |ui, range| {
-                for s in &rows[range] {
-                    let on = selected.as_deref() == Some(s.id.as_str());
-                    if session_row(ui, data, s, now, on, row_h).clicked() {
-                        clicked = Some(s.id.clone());
+                for r in &rows[range] {
+                    let id = row_id(r);
+                    let on = selected.as_deref() == Some(id.as_str());
+                    if list_row(ui, data, r, now, on, row_h).clicked() {
+                        clicked = Some(id);
                     }
                 }
             });
         if let Some(id) = clicked {
             self.select(Some(id));
         }
+    }
+
+    /// Reads further back on every host.
+    fn more_ui(&mut self, ui: &mut egui::Ui) {
+        if kit::ghost_button(ui, "Show more")
+            .on_hover_text("Older sessions were not read yet")
+            .clicked()
+        {
+            self.per_host.fetch_add(catalog::PAGE, Ordering::Relaxed);
+            self.list.reload();
+        }
+    }
+
+    /// Asks before deleting the row's session from its host.
+    fn delete_button(&mut self, ui: &mut egui::Ui, model: &Model, data: &ListData, r: &Row) {
+        let running = match (&r.session, &r.native) {
+            (Some(s), _) if s.is_open() => true,
+            (_, Some(n)) => n.live == "live",
+            _ => false,
+        };
+        let blocked = data.no_delete.get(r.node_id()).cloned();
+        // Without a record here there is nothing left to remove.
+        let why = if running {
+            Some("It is still running; stop it first".to_string())
+        } else {
+            blocked.clone().filter(|_| r.session.is_none())
+        };
+        let b = ui.add_enabled(
+            why.is_none(),
+            egui::Button::new(icons::label(icons::TRASH, "Delete…")),
+        );
+        if let Some(why) = &why {
+            b.clone().on_disabled_hover_text(why);
+        }
+        if b.clicked() {
+            let ask = session_delete::Ask {
+                row: row_id(r),
+                node_id: r.node_id().into(),
+                node_name: node_name(data, r.node_id()),
+                title: row_title(r),
+                session_id: r.session.as_ref().map(|s| s.id.clone()).unwrap_or_default(),
+                native_key: r.native.as_ref().map(|n| n.key.clone()).unwrap_or_default(),
+                uncertain: r.native.as_ref().is_some_and(|n| n.live == "uncertain"),
+                blocked,
+            };
+            self.delete = Some(session_delete::Dialog::open(model, ask));
+        }
+    }
+
+    /// A native session nobody ran from here: what its host says of it and
+    /// what can be done with it.
+    fn native_ui(&mut self, ui: &mut egui::Ui, model: &Model, data: &ListData, id: &str) {
+        let row = data.rows.iter().find(|r| {
+            let n = r.native.as_ref();
+            n.is_some_and(|n| native_row_id(n) == id)
+        });
+        let Some((row, n)) = row.and_then(|r| Some((r, r.native.as_ref()?))) else {
+            // It was deleted, or its host no longer lists it.
+            self.select(None);
+            return;
+        };
+        if let Some(s) = &row.session {
+            // It was continued from here: the record has the transcript.
+            self.select(Some(s.id.clone()));
+            return;
+        }
+        let p = palette(ui.ctx());
+        egui::Frame::new()
+            .inner_margin(egui::Margin::symmetric(16, 12))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (word, color) = native_sessions::live_label(&p, n);
+                    kit::chip(ui, word, color);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(icons::X).on_hover_text("Close").clicked() {
+                            self.select(None);
+                        }
+                        self.delete_button(ui, model, data, row);
+                    });
+                });
+                ui.add_space(6.0);
+                native_sessions::facts_ui(ui, n, &node_name(data, &n.node_id));
+                if !data.online.contains(&n.node_id) {
+                    let at = fmt::ago(now_ms(), n.seen_at);
+                    ui.label(
+                        RichText::new(format!("The host is offline · as of {at}")).color(p.muted),
+                    );
+                }
+                if !n.refusal.is_empty() {
+                    ui.label(RichText::new(&n.refusal).color(p.muted));
+                }
+                ui.add_space(10.0);
+                if let Some(node) = data.nodes.iter().find(|x| x.id == n.node_id) {
+                    ui.horizontal(|ui| self.native.actions_ui(ui, model, n, node));
+                }
+            });
     }
 
     // ---- detail --------------------------------------------------------------
@@ -1040,6 +1178,15 @@ impl Screen {
         };
         let now = now_ms();
         let open = s.is_open();
+        // With its native session, unless it is too old to be in the list.
+        let row = Row {
+            native: data
+                .rows
+                .iter()
+                .find(|r| r.session.as_ref().is_some_and(|x| x.id == s.id))
+                .and_then(|r| r.native.clone()),
+            session: Some(s.clone()),
+        };
 
         let p = palette(ui.ctx());
         egui::Panel::top("session_header")
@@ -1054,6 +1201,9 @@ impl Screen {
                         }
                         if ui.button(icons::COPY).on_hover_text("Copy id").clicked() {
                             ui.ctx().copy_text(s.id.clone());
+                        }
+                        if !open {
+                            self.delete_button(ui, model, data, &row);
                         }
                         if open {
                             if self.confirm_stop {
@@ -1311,13 +1461,18 @@ impl Screen {
                 } else {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(icons::label(icons::STOP, "Ended")).color(p.muted));
-                        super::harness_screen::resume_ui(
-                            ui,
-                            model,
-                            &data.nodes,
-                            &s,
-                            detail.extras.as_ref().and_then(|x| x.harness.as_ref()),
-                        );
+                        let node = data.nodes.iter().find(|n| n.id == s.node_id);
+                        if let (Some(n), Some(node)) = (&row.native, node) {
+                            self.native.actions_ui(ui, model, n, node);
+                        } else {
+                            super::harness_screen::resume_ui(
+                                ui,
+                                model,
+                                &data.nodes,
+                                &s,
+                                detail.extras.as_ref().and_then(|x| x.harness.as_ref()),
+                            );
+                        }
                         self.resume_ui(ui, model, &detail, &s);
                     });
                 }
@@ -2936,11 +3091,90 @@ fn agent_of(s: &Session) -> &str {
     kls_core::harness::session_harness(s).unwrap_or("belai")
 }
 
+fn agent_of_row(r: &Row) -> &str {
+    match (&r.session, &r.native) {
+        (Some(s), _) => agent_of(s),
+        (_, Some(n)) => &n.harness,
+        _ => "",
+    }
+}
+
+/// Marks the selection of a native session nobody ran from here.
+const NATIVE: &str = "native:";
+
+fn native_row_id(n: &NativeSession) -> String {
+    format!("{NATIVE}{}:{}", n.node_id, n.key)
+}
+
+/// What selects the row: the session's id, or the native session's host and key.
+fn row_id(r: &Row) -> String {
+    match (&r.session, &r.native) {
+        (Some(s), _) => s.id.clone(),
+        (_, Some(n)) => native_row_id(n),
+        _ => String::new(),
+    }
+}
+
+fn row_title(r: &Row) -> String {
+    match (&r.session, &r.native) {
+        // The harness's own title says more than "session 0b7e1234".
+        (Some(s), Some(n)) if s.title.is_empty() && !n.title.is_empty() => n.title.clone(),
+        (Some(s), _) => title_of(s),
+        (_, Some(n)) => native_sessions::title_text(n),
+        _ => String::new(),
+    }
+}
+
+/// Whether a session runs now, as far as its host last said.
+fn is_live(r: &Row, now: i64) -> bool {
+    match (&r.session, &r.native) {
+        (Some(s), _) if s.is_open() => now - s.seen_at < LIVE_WINDOW_MS,
+        (_, Some(n)) => n.live == "live",
+        _ => false,
+    }
+}
+
+/// Whether the row has the (lower case) text anywhere the filter looks.
+fn mentions(r: &Row, needle: &str) -> bool {
+    let s = r
+        .session
+        .iter()
+        .flat_map(|s| [&s.title, &s.cwd, &s.repo, &s.model, &s.agent, &s.id]);
+    let n = r
+        .native
+        .iter()
+        .flat_map(|n| [&n.title, &n.cwd, &n.harness, &n.native_id]);
+    needle.is_empty() || s.chain(n).any(|f| f.to_lowercase().contains(needle))
+}
+
+/// Scans `node` (every host when empty) and says what each answered.
+fn scan(model: &Model, node: String) {
+    model.notify(Notice::Info("Scanning for sessions…".into()));
+    model.act(move |m| async move {
+        let by = kls_core::hosts::Origin::fleet("sessions");
+        let got = purge::scan(m.core(), &node, &by, purge::WAIT).await?;
+        Ok(Some(Notice::Info(scan_text(&got))))
+    });
+}
+
+/// "build-01: 12 sessions · build-02: host offline"
+fn scan_text(got: &[purge::Scanned]) -> String {
+    if got.is_empty() {
+        return "No hosts to scan".into();
+    }
+    let one = |s: &purge::Scanned| match &s.outcome {
+        Ok(1) => format!("{}: 1 session", s.node_name),
+        Ok(n) => format!("{}: {n} sessions", s.node_name),
+        Err(why) => format!("{}: {why}", s.node_name),
+    };
+    got.iter().map(one).collect::<Vec<_>>().join(" · ")
+}
+
 /// The Agent filter's choices: belai first, then each harness seen.
-fn agent_choices(sessions: &[Session]) -> Vec<String> {
+fn agent_choices(rows: &[Row]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for s in sessions {
-        let a = agent_of(s);
+    for r in rows {
+        let a = agent_of_row(r);
         if !out.iter().any(|x| x == a) {
             out.push(a.to_string());
         }
@@ -3542,10 +3776,7 @@ fn facts_ui(ui: &mut egui::Ui, model: &Model, data: &ListData, v: &FactView) {
 
 /// Sessions grouped by their worker's crew (crews by name, "" last), each
 /// group in list order.
-fn group_by_crew<'a>(
-    rows: &[&'a Session],
-    crews: &[(String, String)],
-) -> Vec<(String, Vec<&'a Session>)> {
+fn group_by_crew<'a>(rows: &[&'a Row], crews: &[(String, String)]) -> Vec<(String, Vec<&'a Row>)> {
     let crew_of = |id: &str| {
         crews
             .iter()
@@ -3553,12 +3784,12 @@ fn group_by_crew<'a>(
             .map(|(_, c)| c.clone())
             .unwrap_or_default()
     };
-    let mut out: Vec<(String, Vec<&Session>)> = Vec::new();
-    for s in rows {
-        let c = crew_of(&s.id);
+    let mut out: Vec<(String, Vec<&Row>)> = Vec::new();
+    for r in rows {
+        let c = crew_of(&row_id(r));
         match out.iter_mut().find(|(k, _)| *k == c) {
-            Some((_, v)) => v.push(s),
-            None => out.push((c, vec![s])),
+            Some((_, v)) => v.push(r),
+            None => out.push((c, vec![r])),
         }
     }
     out.sort_by(|a, b| (a.0.is_empty(), &a.0).cmp(&(b.0.is_empty(), &b.0)));
@@ -3621,10 +3852,10 @@ fn role_color(ui: &egui::Ui, role: &str) -> egui::Color32 {
 /// One session in the list: title and state on top, "node · model ·
 /// updated · usage" in mono below; the open one gets the panel tint and a
 /// gold left edge.
-fn session_row(
+fn list_row(
     ui: &mut egui::Ui,
     data: &ListData,
-    s: &Session,
+    r: &Row,
     now: i64,
     on: bool,
     h: f32,
@@ -3647,7 +3878,19 @@ fn session_row(
         rect.bottom() - 0.5,
         Stroke::new(1.0, p.line),
     );
-    let (state, color) = state_label(ui, s, now);
+    let (state, color, meta, hover) = match (&r.session, &r.native) {
+        (Some(s), _) => {
+            let (state, color) = state_label(ui, s, now);
+            let (meta, hover) = session_meta(data, s, now);
+            (state, color, meta, hover)
+        }
+        (_, Some(n)) => {
+            let (word, color) = native_sessions::live_label(&p, n);
+            let (meta, hover) = native_meta(data, n, now);
+            (word.to_string(), color, meta, hover)
+        }
+        _ => return resp,
+    };
     let right = rect.right() - 14.0;
     let state_rect = text_fit(
         &painter,
@@ -3663,11 +3906,42 @@ fn session_row(
         &painter,
         Pos2::new(left, rect.top() + 10.0),
         Align2::LEFT_TOP,
-        &title_of(s),
+        &row_title(r),
         FontId::proportional(14.0),
         p.text,
         state_rect.left() - left - 8.0,
     );
+    text_fit(
+        &painter,
+        Pos2::new(left, rect.top() + 33.0),
+        Align2::LEFT_TOP,
+        &meta.join(" · "),
+        FontId::monospace(12.0),
+        p.muted,
+        right - left,
+    );
+    resp.on_hover_text(hover)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// The second line of a native session and its hover; what an offline host
+/// said is dated.
+fn native_meta(data: &ListData, n: &NativeSession, now: i64) -> (Vec<String>, String) {
+    let mut meta = vec![
+        icons::label(icons::ROBOT, &n.harness),
+        node_name(data, &n.node_id),
+        fmt::ago(now, n.modified_at),
+        format!("{} turns", n.turns),
+        native_sessions::size_text(n.size),
+    ];
+    if !data.online.contains(&n.node_id) {
+        meta.insert(2, format!("offline, as of {}", fmt::ago(now, n.seen_at)));
+    }
+    (meta, format!("{}\n{}", n.cwd, n.native_id))
+}
+
+/// The second line of a recorded session and its hover.
+fn session_meta(data: &ListData, s: &Session, now: i64) -> (Vec<String>, String) {
     let mut meta = vec![node_name(data, &s.node_id)];
     let harness = kls_core::harness::session_harness(s);
     if let Some(h) = harness {
@@ -3679,15 +3953,6 @@ fn session_row(
     }
     meta.push(fmt::ago(now, s.seen_at.max(s.updated_at)));
     meta.push(usage(s));
-    text_fit(
-        &painter,
-        Pos2::new(left, rect.top() + 33.0),
-        Align2::LEFT_TOP,
-        &meta.join(" · "),
-        FontId::monospace(12.0),
-        p.muted,
-        right - left,
-    );
     let mut hover = if s.cwd.is_empty() {
         s.id.clone()
     } else {
@@ -3697,8 +3962,7 @@ fn session_row(
         hover.push('\n');
         hover.push_str(&harness_rules_hover(h));
     }
-    resp.on_hover_text(hover)
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
+    (meta, hover)
 }
 
 fn state_label(ui: &egui::Ui, s: &Session, now: i64) -> (String, egui::Color32) {
@@ -4020,6 +4284,62 @@ mod tests {
     }
 
     #[test]
+    fn native_rows_are_filtered_like_recorded_ones() {
+        let n = |live: &str| Row {
+            session: None,
+            native: Some(NativeSession {
+                node_id: "n1".into(),
+                key: "k".into(),
+                harness: "codex".into(),
+                cwd: "/work/API".into(),
+                live: live.into(),
+                ..Default::default()
+            }),
+        };
+        let idle = n("idle");
+        assert!(StateFilter::Ended.admits(&idle) && !StateFilter::Open.admits(&idle));
+        assert!(StateFilter::Open.admits(&n("uncertain")));
+        assert!(!StateFilter::Waiting.admits(&n("live")));
+        assert!(is_live(&n("live"), 0) && !is_live(&n("uncertain"), 0));
+        assert_eq!(Source::of_row(&idle), Source::Host);
+        assert_eq!(agent_of_row(&idle), "codex");
+        assert!(mentions(&idle, "") && mentions(&idle, "work/api"));
+        assert!(!mentions(&idle, "website"));
+        assert_eq!(row_id(&idle), "native:n1:k");
+
+        // Once it ran from here it is the recorded session.
+        let both = Row {
+            session: Some(Session {
+                id: "s1".into(),
+                state: "ended".into(),
+                ..Default::default()
+            }),
+            ..idle
+        };
+        assert_eq!(row_id(&both), "s1");
+        assert!(mentions(&both, "work/api"));
+    }
+
+    #[test]
+    fn a_scan_says_what_each_host_answered() {
+        let s = |name: &str, outcome| purge::Scanned {
+            node_id: name.into(),
+            node_name: name.into(),
+            outcome,
+        };
+        let got = [
+            s("a", Ok(1)),
+            s("b", Ok(12)),
+            s("c", Err("host offline".into())),
+        ];
+        assert_eq!(
+            scan_text(&got),
+            "a: 1 session · b: 12 sessions · c: host offline"
+        );
+        assert_eq!(scan_text(&[]), "No hosts to scan");
+    }
+
+    #[test]
     fn harness_rows_tag_origin_and_agent() {
         let s = |kind: &str, provider: &str| Session {
             kind: kind.into(),
@@ -4033,7 +4353,14 @@ mod tests {
         ];
         assert_eq!(agent_of(&list[0]), "codex");
         assert_eq!(agent_of(&list[1]), "belai");
-        assert_eq!(agent_choices(&list), ["belai", "claude", "codex"]);
+        let rows: Vec<Row> = list
+            .into_iter()
+            .map(|s| Row {
+                session: Some(s),
+                native: None,
+            })
+            .collect();
+        assert_eq!(agent_choices(&rows), ["belai", "claude", "codex"]);
         let mut typed = e(3, "user", "go");
         typed.meta_json =
             r#"{"meta":{"harness":"codex","own":"harness_prompt","origin":"dispatch","promptId":"p1"}}"#

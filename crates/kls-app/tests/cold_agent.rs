@@ -625,6 +625,50 @@ async fn cold_agent_dispatch_ask_answer_resume() {
     );
 }
 
+/// Nothing goes without --yes, a node that cannot delete says why, and a
+/// record can be removed on its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_and_scan_say_what_they_did() {
+    let h = start().await;
+    let (node_id, _chan) = join(&h).await;
+    let core = h.hub.core();
+    let s = kls_store::sessions::Session {
+        id: "s1".into(),
+        ..Default::default()
+    };
+    core.session_upsert(&node_id, s).await.unwrap();
+    let last = |lines: &[String]| -> Value { serde_json::from_str(lines.last().unwrap()).unwrap() };
+
+    let (code, lines) = cli(&h, &["sessions", "delete", "s1", "--yes", "--json"]).await;
+    let env = last(&lines);
+    assert_eq!(env["code"], "invalid_state", "still running: {env}");
+    assert_ne!(code, 0);
+    core.session_end(&node_id, "s1", 1, "done").await.unwrap();
+
+    let (_, lines) = cli(&h, &["sessions", "delete", "s1", "--yes", "--json"]).await;
+    assert_eq!(last(&lines)["code"], "refused_node");
+    let (_, lines) = cli(&h, &["sessions", "scan", &node_id, "--json"]).await;
+    assert_eq!(last(&lines)["code"], "refused_node");
+    let (code, lines) = cli(&h, &["sessions", "scan", "--all", "--json"]).await;
+    let env = last(&lines);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(env["data"]["nodes"][0]["nodeId"], node_id.as_str());
+    assert_ne!(env["data"]["nodes"][0]["error"], "");
+
+    let only = ["sessions", "delete", "s1", "--record-only", "--json"];
+    let (code, lines) = cli(&h, &only).await;
+    assert_eq!((code, &last(&lines)["data"]["deleted"]), (0, &false.into()));
+    assert!(core.store().session("s1").await.unwrap().is_some());
+    let (code, lines) = cli(&h, &[&only[..], &["--yes"]].concat()).await;
+    assert_eq!((code, &last(&lines)["data"]["deleted"]), (0, &true.into()));
+    assert!(core.store().session("s1").await.unwrap().is_none());
+
+    let (code, _) = cli(&h, &["sessions", "native", "--all", "--json"]).await;
+    assert_eq!(code, 0);
+    let (code, _) = cli(&h, &["sessions", "native", "--json"]).await;
+    assert_eq!(code, 2, "a node or --all");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn refusals_have_their_own_exit_codes_and_are_audited() {
     let h = start().await;

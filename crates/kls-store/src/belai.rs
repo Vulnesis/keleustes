@@ -136,7 +136,41 @@ fn from_json<T: for<'de> Deserialize<'de>>(s: &str) -> Option<T> {
     }
 }
 
+/// Which recorded session ran which native one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HarnessLink {
+    pub session_id: String,
+    pub harness: String,
+    pub native_id: String,
+}
+
 impl Store {
+    /// The native session behind each harness session of `node_id`, the most
+    /// recently seen first (a native session resumed twice has two).
+    pub async fn harness_links(&self, node_id: &str) -> Result<Vec<HarnessLink>> {
+        let rows = sqlx::query(self.sql(
+            "SELECT s.id, s.provider, x.harness_json FROM sessions s \
+             JOIN session_extras x ON x.session_id = s.id \
+             WHERE s.node_id = ? AND s.kind = 'harness' AND x.harness_json <> '' \
+             ORDER BY s.seen_at DESC, s.id",
+        ))
+        .bind(node_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::new();
+        for r in &rows {
+            let h: Option<SessionHarness> = from_json(&r.try_get::<String, _>("harness_json")?);
+            if let Some(h) = h.filter(|h| !h.session_id.is_empty()) {
+                out.push(HarnessLink {
+                    session_id: r.try_get("id")?,
+                    harness: r.try_get("provider")?,
+                    native_id: h.session_id,
+                });
+            }
+        }
+        Ok(out)
+    }
+
     pub async fn session_extras(&self, session_id: &str) -> Result<Option<SessionExtras>> {
         let row = sqlx::query(self.sql(
             "SELECT session_id, pending_ask_json, accepts_json, git_json, usage_json, turns, \

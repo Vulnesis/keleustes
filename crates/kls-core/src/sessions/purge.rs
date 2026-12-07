@@ -12,6 +12,7 @@
 //! the audit entries ([`crate::hosts::request_action`]). [`forget`] removes
 //! the record alone, for a host that is gone.
 
+use super::catalog;
 use crate::Core;
 use crate::hosts::{self, ActionRequest, HostActionRowExt, Origin, SESSION_DELETE};
 use anyhow::{Result, anyhow, bail};
@@ -60,8 +61,32 @@ pub struct Preview {
     pub notes: Vec<String>,
 }
 
-/// The target of a session recorded here: with its native session when a
-/// harness wrote one and the host still lists it.
+/// The target of a native session: with the record of the session that ran
+/// it last, when there is one.
+pub async fn target_of_native(core: &Core, node_id: &str, key: &str) -> Result<Target> {
+    let store = core.store();
+    let n = store
+        .native_session(node_id, key)
+        .await?
+        .ok_or_else(|| anyhow!("unknown native session"))?;
+    let links = store.harness_links(node_id).await?;
+    let mut t = Target {
+        node_id: n.node_id,
+        ..Default::default()
+    };
+    if let Some(id) = catalog::owner(&links, &n.harness, &n.native_id) {
+        t = target_of(core, id).await?;
+        // Two stores hold that id, and the record goes with the other one.
+        if t.native_key != n.key {
+            t.session_id.clear();
+        }
+    }
+    t.native_key = n.key;
+    Ok(t)
+}
+
+/// The target of a session recorded here: with its native session when the
+/// host still lists it and no later session continued it.
 pub async fn target_of(core: &Core, session_id: &str) -> Result<Target> {
     let s = core
         .store()
@@ -76,21 +101,35 @@ pub async fn target_of(core: &Core, session_id: &str) -> Result<Target> {
         session_id: s.id.clone(),
         ..Default::default()
     };
-    if let Some(harness) = crate::harness::session_harness(&s)
-        && let Some(h) = core
-            .store()
-            .session_extras(&s.id)
-            .await?
-            .and_then(|x| x.harness)
-        && !h.session_id.is_empty()
+    let links = core.store().harness_links(&s.node_id).await?;
+    if let Some(l) = links.iter().find(|l| l.session_id == s.id)
+        && catalog::owner(&links, &l.harness, &l.native_id) == Some(&s.id)
         && let Some(n) = core
             .store()
-            .native_session_by_id(&s.node_id, harness, &h.session_id)
+            .native_session_by_id(&s.node_id, &l.harness, &l.native_id)
             .await?
     {
         t.native_key = n.key;
     }
     Ok(t)
+}
+
+/// Why `node_id` cannot delete a session now, in words the owner can act on;
+/// `None` when it can be asked.
+pub async fn blocked(core: &Core, node_id: &str) -> Result<Option<String>> {
+    if !hosts::online(core, node_id).await {
+        return Ok(Some("the host is offline".into()));
+    }
+    let Some((_, inv)) = hosts::inventory(core, node_id).await? else {
+        return Ok(Some("the host has not reported what it offers yet".into()));
+    };
+    Ok(if !inv.offers(SESSION_DELETE) {
+        Some("update Belai on the host to delete its sessions".into())
+    } else if inv.level() < hosts::Level::Config {
+        Some("the host does not allow it: start belai rc with --keleustes-manage=config".into())
+    } else {
+        None
+    })
 }
 
 async fn settled(core: &Core, id: &str, wait: Duration) -> Result<HostActionRow> {

@@ -15,6 +15,8 @@ pub use kls_store::sessions::{AuditLine, Dispatch, Entry, InboxItem, Job, Sessio
 pub mod actions;
 /// Delivered / agent done / verified, kept apart (O-061).
 pub mod axes;
+/// Recorded and native sessions of every host in one list.
+pub mod catalog;
 /// Run step, budgets, PR checks, cards and todo around a session (WP5).
 pub mod context;
 /// How a session ended, and role-manager decisions in transcripts (WP5).

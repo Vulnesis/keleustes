@@ -28,6 +28,7 @@ pub mod readiness;
 pub mod repos;
 pub mod routing;
 pub mod runs;
+pub mod session_delete;
 pub mod sessions;
 pub mod settings;
 pub mod templates;
