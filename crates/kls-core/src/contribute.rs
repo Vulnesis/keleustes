@@ -312,7 +312,9 @@ impl Draft {
     pub fn preview(&self) -> String {
         let mut out = format!(
             "PUBLIC: anyone can read this, also after it is closed.\n\
-             Repository: {}\nOpens: {} as {}\nBranch: {}{}\n",
+             Repository: {}\nOpens: {} as {}\nBranch: {}{}\n\
+             The commit shows that account's email address, unless its GitHub settings keep it \
+             private.\n",
             self.pr.repo,
             self.pr.what(),
             self.route.login,

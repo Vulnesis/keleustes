@@ -66,6 +66,7 @@ async fn a_file_is_shown_whole_and_opened_as_reviewed() {
         "Vulnesis/keleustes",
         "Opens: issue as ana",
         "in your fork",
+        "shows that account's email address, unless",
         "feat(library): add a triage prompt",
         "library/prompt/triage.md",
         "Sort the issues.",

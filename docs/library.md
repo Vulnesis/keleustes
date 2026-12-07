@@ -232,6 +232,8 @@ What to know:
 
 - All of it is **public**. You see the repository, the account, the branch, the
   title, the description and every file whole before anything is sent.
+- The commit shows the account's email address, unless **Keep my email
+  addresses private** is on in its GitHub settings.
 - Only a version that is in use can be proposed. If a file changes after you
   reviewed it, review it again.
 - These stop a file: something that looks like a secret, characters that do
