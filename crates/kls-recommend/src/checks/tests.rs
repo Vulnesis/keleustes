@@ -22,7 +22,7 @@ impl Clone {
         c.commit("a", "start");
         c.ok(&w, &["push", "-q", "-u", "origin", "main"]);
         c.ok(&w, &["remote", "set-head", "origin", "main"]);
-        let r = crate::rules::load(None)
+        let r = crate::rules::merge(&[], &[])
             .0
             .into_iter()
             .find(|r| r.id == rule)

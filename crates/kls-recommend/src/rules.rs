@@ -1,14 +1,11 @@
-//! Recommendation rules as YAML: the built-in catalogue, replaced or
-//! extended by the files in `<data>/library/recommendations/`.
+//! Recommendation rules as YAML: the built-in catalogue (the repository's
+//! `library/recommendations/`), replaced or extended by the person's
+//! `recommendations/` files.
 
 use crate::checks;
 use crate::offer::Offer;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
-
-/// The built-in catalogue.
-pub const BUILTIN: &str = include_str!("builtin.yaml");
 
 /// What a hook's changed files are filtered on before it runs anything.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,7 +99,7 @@ pub struct Rule {
     pub choose: Vec<Choice>,
     /// A check to run instead of choosing a command ([`crate::checks`]).
     pub script: Option<String>,
-    /// The check's text, read by [`load`].
+    /// The check's text, filled by [`merge`].
     #[serde(skip)]
     pub body: String,
     /// A catalogue tool to offer installing when no choice can run here.
@@ -179,6 +176,16 @@ impl Rule {
         }
         Ok(())
     }
+
+    /// Fills `body` with the check the rule names, if it names one.
+    pub fn read_check(&mut self, own: &[(String, String)]) -> Result<()> {
+        if let Some(name) = self.script.as_ref().filter(|_| !self.disabled) {
+            self.body = checks::text(name, own)
+                .with_context(|| format!("rule {}", self.id))?
+                .to_string();
+        }
+        Ok(())
+    }
 }
 
 /// Parses one rules file.
@@ -190,109 +197,83 @@ pub fn parse(text: &str) -> Result<Vec<Rule>> {
     Ok(f.rules)
 }
 
-/// The built-in rules with `dir`'s files applied in name order: a rule
+/// The built-in rules with `files` (`(name, text)`) applied in order: a rule
 /// with a built-in's id replaces it, `disabled: true` removes it, a new id
 /// adds one. A file that does not parse is skipped and named in the
-/// returned problems, and so is a rule whose check cannot be read. Checks
-/// come from the `git-hooks` folder beside `dir`.
-pub fn load(dir: Option<&Path>) -> (Vec<Rule>, Vec<String>) {
-    let mut rules = parse(BUILTIN).expect("the built-in recommendations parse");
-    let mut problems = Vec::new();
-    let Some(dir) = dir else {
-        read_checks(&mut rules, None, &mut problems);
-        return (rules, problems);
+/// returned problems, and so is a rule whose check does not exist. `own` are
+/// the person's checks, used before the built-in ones.
+pub fn merge(files: &[(String, String)], own: &[(String, String)]) -> (Vec<Rule>, Vec<String>) {
+    let mut rules: Vec<Rule> = Vec::new();
+    let mut add = |new: Vec<Rule>| {
+        for r in new {
+            rules.retain(|b| b.id != r.id);
+            rules.push(r);
+        }
     };
-    let mut files: Vec<_> = std::fs::read_dir(dir)
-        .map(|rd| {
-            rd.flatten()
-                .map(|e| e.path())
-                .filter(|p| matches!(p.extension().and_then(|e| e.to_str()), Some("yaml" | "yml")))
-                .collect()
-        })
-        .unwrap_or_default();
-    files.sort();
-    for p in files {
-        let got = std::fs::read_to_string(&p)
-            .with_context(|| format!("reading {}", p.display()))
-            .and_then(|t| parse(&t).with_context(|| format!("{}", p.display())));
-        match got {
-            Ok(user) => {
-                for r in user {
-                    rules.retain(|b| b.id != r.id);
-                    rules.push(r);
-                }
-            }
+    for (path, text) in kls_builtin::dir(crate::library::DIR) {
+        add(parse(text).unwrap_or_else(|e| panic!("{path}: {e:#}")));
+    }
+    let mut problems = Vec::new();
+    for (name, text) in files {
+        match parse(text).with_context(|| name.clone()) {
+            Ok(user) => add(user),
             Err(e) => problems.push(format!("{e:#}")),
         }
     }
     rules.retain(|r| !r.disabled);
-    let own = dir.parent().map(|p| p.join(checks::DIR));
-    read_checks(&mut rules, own.as_deref(), &mut problems);
-    (rules, problems)
-}
-
-fn read_checks(rules: &mut Vec<Rule>, dir: Option<&Path>, problems: &mut Vec<String>) {
-    rules.retain_mut(|r| {
-        let Some(name) = &r.script else { return true };
-        match checks::text(name, dir) {
-            Ok(t) => {
-                r.body = t;
-                true
-            }
-            Err(e) => {
-                problems.push(format!("rule {}: {e:#}", r.id));
-                false
-            }
+    rules.retain_mut(|r| match r.read_check(own) {
+        Ok(()) => true,
+        Err(e) => {
+            problems.push(format!("{e:#}"));
+            false
         }
     });
+    (rules, problems)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn builtins_parse_and_user_files_override() {
-        let (b, p) = load(None);
-        assert!(p.is_empty());
-        assert!(b.iter().any(|r| r.id == "sca-on-manifest"));
-        let d = tempfile::tempdir().unwrap();
-        std::fs::write(
-            d.path().join("10-mine.yaml"),
-            "rules:\n  - id: secrets-pre-commit\n    disabled: true\n  - id: lint\n    title: Lint\n    event: pre-commit\n    choose:\n      - run: make lint\n",
-        )
-        .unwrap();
-        std::fs::write(d.path().join("20-bad.yaml"), "rules:\n  - id: Bad Id\n").unwrap();
-        std::fs::write(d.path().join("notes.txt"), "ignored").unwrap();
-        let (r, p) = load(Some(d.path()));
-        assert!(!r.iter().any(|r| r.id == "secrets-pre-commit"));
-        assert!(r.iter().any(|r| r.id == "lint"));
-        assert_eq!(p.len(), 1, "{p:?}");
-        assert!(p[0].contains("20-bad.yaml"));
+    fn file(name: &str, text: &str) -> (String, String) {
+        (name.to_string(), text.to_string())
     }
 
     #[test]
-    fn a_rules_check_comes_from_the_folder_or_the_builtins() {
-        let lib = tempfile::tempdir().unwrap();
-        let dir = lib.path().join("recommendations");
-        let own = lib.path().join(checks::DIR);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::create_dir_all(&own).unwrap();
+    fn builtins_parse_and_user_files_override() {
+        let (b, p) = merge(&[], &[]);
+        assert!(p.is_empty(), "{p:?}");
+        assert!(b.iter().any(|r| r.id == "sca-on-manifest"));
+        let (r, p) = merge(
+            &[
+                file(
+                    "10-mine",
+                    "rules:\n  - id: secrets-pre-commit\n    disabled: true\n  - id: lint\n    title: Lint\n    event: pre-commit\n    choose:\n      - run: make lint\n",
+                ),
+                file("20-bad", "rules:\n  - id: Bad Id\n"),
+            ],
+            &[],
+        );
+        assert!(!r.iter().any(|r| r.id == "secrets-pre-commit"));
+        assert!(r.iter().any(|r| r.id == "lint"));
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0].contains("20-bad"));
+    }
+
+    #[test]
+    fn a_rules_check_is_the_persons_or_the_builtin() {
         let rule = |id: &str, script: &str| {
             format!("  - id: {id}\n    title: T\n    event: pre-push\n    script: {script}\n")
         };
-        std::fs::write(
-            dir.join("a.yaml"),
-            format!(
-                "rules:\n{}{}",
-                rule("mine", "mine"),
-                rule("lost", "nowhere")
-            ),
-        )
-        .unwrap();
-        std::fs::write(own.join("mine.sh"), "exit 3\n").unwrap();
-        std::fs::write(own.join("vex-with-fix.sh"), "exit 4\n").unwrap();
-        let (r, p) = load(Some(&dir));
+        let a = format!(
+            "rules:\n{}{}",
+            rule("mine", "mine"),
+            rule("lost", "nowhere")
+        );
+        let (r, p) = merge(
+            &[file("a", &a)],
+            &[file("mine", "exit 3\n"), file("vex-with-fix", "exit 4\n")],
+        );
         let body = |id: &str| r.iter().find(|r| r.id == id).map(|r| r.body.as_str());
         assert_eq!(body("mine"), Some("exit 3\n"));
         assert_eq!(

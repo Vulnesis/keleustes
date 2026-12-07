@@ -3,6 +3,7 @@
 //! is ever sent to a model.
 
 use crate::convert::Converted;
+pub use crate::scan_rules::holds_secret;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

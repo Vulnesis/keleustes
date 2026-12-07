@@ -131,6 +131,8 @@ pub enum Outcome {
     /// The rule could not decide this scope (a forge lookup failed): leave
     /// any existing action as it is.
     Unknown(Scope),
+    /// This rule is turned off: its open actions close, not as fixed.
+    Off(String),
 }
 
 /// Collects outcomes.

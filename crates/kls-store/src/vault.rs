@@ -1080,6 +1080,16 @@ impl Store {
         Ok(res.rows_affected() == 1)
     }
 
+    /// Deletes a budget still at `revision`; false when it changed or is gone.
+    pub async fn delete_budget_at(&self, id: &str, revision: i64) -> Result<bool> {
+        let res = sqlx::query(self.sql("DELETE FROM budgets WHERE id = ? AND revision = ?"))
+            .bind(id)
+            .bind(revision)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
     // ---- routing rules -----------------------------------------------------
 
     /// By priority (lowest first).
@@ -1724,7 +1734,9 @@ mod tests {
             assert_eq!(got.limit_usd, Some(5.0));
             assert_eq!(got.alert_at, vec![80, 100]);
             assert_eq!(s.budgets().await.unwrap().len(), 1);
-            assert!(s.delete_budget("b1").await.unwrap());
+            assert!(!s.delete_budget_at("b1", 1).await.unwrap());
+            assert!(s.delete_budget_at("b1", 2).await.unwrap());
+            assert!(!s.delete_budget("b1").await.unwrap());
         }
     }
 

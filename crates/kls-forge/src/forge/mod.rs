@@ -15,6 +15,7 @@ pub mod gitlab;
 pub mod guard;
 pub mod kind;
 pub mod propose;
+mod pull_requests;
 pub mod push;
 pub mod server;
 

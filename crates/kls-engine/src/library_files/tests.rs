@@ -160,3 +160,129 @@ async fn builtins_are_copies_and_a_copy_in_agents_is_yours() {
         crate::catalogue::profile("belai:builder").unwrap().kanban
     );
 }
+
+#[tokio::test]
+async fn a_refused_save_changes_nothing_and_the_version_before_comes_back() {
+    use kls_core::library_fs::{apply_text, restore, sha, working};
+    let (core, _d) = core().await;
+    let w = published(&core, "hello").await;
+    let path = "workflows/hello.yaml";
+    reconcile(&core).await.unwrap();
+    let a = working(&core, path).await.unwrap().unwrap();
+
+    // A new name with a graph that cannot be published: neither is taken.
+    let broken = a
+        .replace("name: Say hello", "name: Other")
+        .replace("to: c", "to: nowhere");
+    assert!(
+        apply_text(&core, path, &broken, Some(&sha(&a)))
+            .await
+            .is_err()
+    );
+    assert_eq!(core.store().workflow(&w.id).await.unwrap().unwrap(), w);
+    std::fs::write(root(&core).await.join(path), &broken).unwrap();
+    assert_eq!(reconcile(&core).await.unwrap().refused.len(), 1);
+    assert_eq!(core.store().workflow(&w.id).await.unwrap().unwrap(), w);
+
+    let c = a.replace("title: Go", "title: Start here");
+    apply_text(&core, path, &c, Some(&sha(&broken)))
+        .await
+        .unwrap();
+    assert_eq!(working(&core, path).await.unwrap(), Some(c));
+    restore(&core, path, None).await.unwrap();
+    assert_eq!(working(&core, path).await.unwrap(), Some(a));
+}
+
+#[tokio::test]
+async fn a_file_leaves_the_editors_draft_alone() {
+    let (core, _d) = core().await;
+    let w = published(&core, "hello").await;
+    let saved = ops::save_draft(&core, &w.id, 0, &graph("Half done"))
+        .await
+        .unwrap();
+    let s = core.store();
+    let draft = s.workflow_version(&w.id, saved.version).await.unwrap();
+    reconcile(&core).await.unwrap();
+    let path = "workflows/hello.yaml";
+    let text = library_fs::read(&core, path).await.unwrap();
+    let edit = text
+        .replace("title: Go", "title: Start here")
+        .replace("name: Say hello", "name: Say hi")
+        .replace("enabled: true", "enabled: false");
+    library_fs::apply_text(&core, path, &edit, None)
+        .await
+        .unwrap();
+    let now = s.workflow(&w.id).await.unwrap().unwrap();
+    assert_eq!((now.name.as_str(), now.enabled), ("Say hi", false));
+    assert_eq!(now.published_version, saved.version + 1);
+    assert_eq!(now.draft_version, saved.version);
+    assert_eq!(
+        s.workflow_version(&w.id, saved.version).await.unwrap(),
+        draft
+    );
+    // The draft can still be saved and published.
+    let again = ops::save_draft(&core, &w.id, saved.revision, &graph("Done"))
+        .await
+        .unwrap();
+    ops::publish(&core, &w.id, again.version, "").await.unwrap();
+    let doc = ops::workflow_doc(&core, &w.id).await.unwrap().unwrap();
+    assert_eq!(doc.published.unwrap().0.version, saved.version);
+    assert!(doc.draft.is_none());
+}
+
+#[tokio::test]
+async fn names_must_exist_and_schedules_must_come_up() {
+    let (core, _d) = core().await;
+    let with = |trigger: Value, crew: Value| {
+        let g = serde_json::json!({
+            "nodes": [
+                {"id":"t","type":"trigger","title":"Go","config":trigger},
+                {"id":"c","type":"crew","title":"Work","config":crew}
+            ],
+            "edges": [{"from":"t","to":"c"}]
+        });
+        let g = Graph::parse(&g.to_string()).unwrap();
+        render("W", "", true, &g.to_json())
+    };
+    let manual = serde_json::json!({"kind":"manual"});
+    let agent = |a: &str| serde_json::json!({"dispatch":"worker","agent":a,"brief":"Do it."});
+    let path = "workflows/w.yaml";
+    let refused = async |text: &str| {
+        let e = library_fs::check(&core, path, text).await.unwrap_err();
+        format!("{e:#}")
+    };
+    let why = refused(&with(manual.clone(), agent("nobody"))).await;
+    assert!(why.contains("no agent named nobody"), "{why}");
+    let crew = serde_json::json!({"dispatch":"crew","crew":"nobody","brief":"Do it."});
+    let why = refused(&with(manual.clone(), crew)).await;
+    assert!(why.contains("no crew named nobody"), "{why}");
+    let never = serde_json::json!({"kind":"cron","cron":"0 3 31 2 *","tz":"UTC"});
+    let why = refused(&with(never, agent("belai:builder"))).await;
+    assert!(why.contains("never comes up"), "{why}");
+    assert!(core.store().workflows(true).await.unwrap().is_empty());
+
+    library_fs::check(&core, path, &with(manual.clone(), agent("belai:builder")))
+        .await
+        .unwrap();
+    // A name the published version already uses stays allowed.
+    let g = parse(&with(manual.clone(), agent("on-a-host")))
+        .unwrap()
+        .graph;
+    let w = ops::create_workflow(
+        &core,
+        ops::NewWorkflow {
+            name: "W".into(),
+            slug: Some("w".into()),
+            graph: Some(g),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    ops::publish(&core, &w.id, w.draft_version, "")
+        .await
+        .unwrap();
+    library_fs::check(&core, path, &with(manual, agent("on-a-host")))
+        .await
+        .unwrap();
+}

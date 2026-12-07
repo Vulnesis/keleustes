@@ -53,7 +53,51 @@ Built-in profiles (`kls-broker profiles`):
 | `gemma-4-e4b-vllm-cpu-bf16` | vLLM CPU, BF16 | no |
 | `gemma-4-e2b-*` | the same four for Gemma 4 E2B | llama-server |
 
-Built-in profiles are read only. Save a copy to change one.
+Built-in profiles are read only in the app. Save a copy to change one, or put
+a file in its place.
+
+### Profiles as files
+
+Your profiles are files in the library folder ([The library as
+files](library.md)): `launch-profiles/<id>.yaml`, one profile each.
+
+```yaml
+name: Gemma E2B, short context
+card: google/gemma-4-E2B-it
+runtime: llama-server
+model: {type: hf, repo: unsloth/gemma-4-E2B-it-GGUF, quant: Q4_K_M}
+served_model_name: gemma-4-e2b
+values:
+  ctx_size: 32768
+  n_gpu_layers: 99
+```
+
+- The id is the file's name. A file with a built-in's id is used in its place;
+  deleting it puts the built-in back. The built-in ones are
+  `library/launch-profiles/` in the repository, copied to
+  `builtin/launch-profiles/`. They follow each release.
+- A file is the whole profile, checked as it is in the app. An unknown field is
+  refused, and the last working version stays in use.
+- A file cannot use the `custom` runtime, which runs any program, or hold
+  anything that looks like a secret. Profiles that do stay in the app only.
+- A profile a provider uses cannot be deleted or change its
+  `served_model_name`.
+
+When a file changes how a running server starts, the server is restarted with
+it within a few seconds of its broker being online. A change to the name,
+labels, card or `preferred` restarts nothing.
+
+### When a profile does not start
+
+Keleustes remembers, for each provider, the last profile that got its server
+ready. If a changed or newly chosen one crashes, is refused by the broker, or is
+not ready after 30 minutes, that last one is started again. Local models says
+which profile failed and why. The failed one is not tried again until it
+changes, you pick it, or you press **Try again**.
+
+With no earlier profile to go back to, the broker keeps retrying as before. If
+the kill switch is on, nothing is sent, and the server takes the change at its
+next start.
 
 ## Sandbox
 
@@ -98,8 +142,8 @@ GPU and RAM the broker reported:
 | --- | --- |
 | fits easily | Q4 weights (parameters x 0.62 bytes) plus 1.5 GiB fit in 85% of free GPU memory. On a GPU that shares system memory (its total is at least half the RAM), weights over 10 GB read "tight fit, slow" instead. |
 | tight fit, slow | The weights plus overhead fit in 70% of RAM, so part runs on the CPU. |
-| needs a bigger GPU | Neither. |
-| unknown | The broker reported no memory figures, or the model has no parameter count. |
+| needs a bigger machine | Neither. |
+| size unknown | The broker reported no memory figures, or the model has no parameter count. |
 
 "Fits this machine" (on by default) keeps only "fits easily" and "tight fit"
 results. The context memory
@@ -126,6 +170,38 @@ mints its client key (shown once) and starts the server.
 
 **Running.** Each provider's state, port and pid, speed, first-token time,
 request and error counts, queue and context, then the broker's log stream.
+
+### Your own advice
+
+The figures and texts above are defaults: `library/model-advice/` in the
+repository, copied to `builtin/model-advice/` in the library folder
+([The library as files](library.md)). To change some, put only those values
+in `model-advice/<name>.yaml`:
+
+```yaml
+fit:
+  gpu_share: 0.75          # leave more GPU memory free
+tasks:
+  coding:
+    words: [code, coder, devstral]
+quants:
+  "Q8*": { note: our default on the big machine }
+contexts:
+  65536: whole repositories
+  262144: null             # no longer offered
+default_quant: Q5_K_M
+```
+
+- Maps merge by key, `null` removes an entry, and a list or a single value
+  replaces the default. Values you leave out follow later releases; a full
+  copy of the builtin file does not.
+- `quants` keys are sizes, with `*` at either end for anything. An exact
+  name counts first, then the longest pattern.
+- A `recommend` text can hold `{size}`, and `recommend.gpu` also `{backend}`.
+- The screen uses a saved file at once. A file with an unknown field or a
+  figure out of range is refused, and its last working version stays in use.
+
+How results are found, folded and ranked is not configurable.
 
 ## Set up a broker
 

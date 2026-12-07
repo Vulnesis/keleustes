@@ -18,6 +18,7 @@ kls-vault = { path = "crates/kls-vault" }
 kls-forge = { path = "crates/kls-forge" }
 kls-engine = { path = "crates/kls-engine" }
 kls-libsearch = { path = "crates/kls-libsearch" }
+kls-builtin = { path = "crates/kls-builtin" }
 kls-llm-presets = { path = "crates/kls-llm-presets" }
 kls-broker = { path = "crates/kls-broker" }
 kls-scan = { path = "crates/kls-scan" }

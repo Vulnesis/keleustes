@@ -12,6 +12,7 @@ kls-store.workspace = true
 async-trait.workspace = true
 kls-readiness.workspace = true
 kls-scan.workspace = true
+kls-builtin.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 serde.workspace = true

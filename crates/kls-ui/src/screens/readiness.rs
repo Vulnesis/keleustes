@@ -470,8 +470,12 @@ impl Screen {
         }
         if a.state == "done" && !a.done_by.is_empty() {
             ui.label(
-                RichText::new(format!("Done {} by {}", fmt::when(a.done_at), a.done_by))
-                    .color(pal.muted),
+                RichText::new(if a.done_by == kls_readiness::reconcile::RULE_OFF {
+                    format!("Closed {}: this rule is turned off", fmt::when(a.done_at))
+                } else {
+                    format!("Done {} by {}", fmt::when(a.done_at), a.done_by)
+                })
+                .color(pal.muted),
             );
         }
         let details: Value = serde_json::from_str(&a.details_json).unwrap_or_default();

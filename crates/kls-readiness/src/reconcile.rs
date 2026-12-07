@@ -7,6 +7,8 @@
 //! - an open action whose gap is gone is done (`done_by = "scan"`), or
 //!   `"gone"` when its repository is no longer on the machine (for a
 //!   project-wide action: when none of the clones it lists is);
+//! - an open action whose rule is turned off is done (`"rule_off"`), and
+//!   reopens when the rule is back on and the gap is still there;
 //! - an "unknown" scope leaves its action exactly as it was.
 //!
 //! Dismissed actions stay dismissed while their gap persists.
@@ -16,6 +18,9 @@ use std::collections::{HashMap, HashSet};
 
 use crate::model::{Finding, Outcome};
 
+/// `done_by` of an action whose rule was turned off.
+pub const RULE_OFF: &str = "rule_off";
+
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Counts {
@@ -23,6 +28,8 @@ pub struct Counts {
     pub reopened: i64,
     pub resolved: i64,
     pub gone: i64,
+    /// Closed because their rule is turned off.
+    pub rule_off: i64,
     /// Open after this run.
     pub open: i64,
 }
@@ -32,7 +39,8 @@ pub struct Plan {
     pub insert: Vec<ReadinessAction>,
     pub update: Vec<ReadinessAction>,
     pub counts: Counts,
-    /// (fingerprint, change): "new", "reopened", "resolved", "gone".
+    /// (fingerprint, change): "new", "reopened", "resolved", "gone",
+    /// "rule_off".
     pub changes: Vec<(String, &'static str)>,
 }
 
@@ -60,6 +68,7 @@ pub fn plan(
     let mut found: Vec<(String, &Finding)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut unknown: HashSet<String> = HashSet::new();
+    let mut off: HashSet<&str> = HashSet::new();
     for o in outcomes {
         match o {
             Outcome::Found(f) => {
@@ -70,6 +79,9 @@ pub fn plan(
             }
             Outcome::Unknown(s) => {
                 unknown.insert(s.fingerprint(machine_key));
+            }
+            Outcome::Off(rule) => {
+                off.insert(rule);
             }
         }
     }
@@ -148,10 +160,19 @@ pub fn plan(
         let mut a = old.clone();
         a.state = "done".into();
         a.done_at = now;
-        a.done_by = if gone { "gone".into() } else { "scan".into() };
+        let off = off.contains(old.rule_id.as_str());
+        a.done_by = match (gone, off) {
+            (true, _) => "gone",
+            (_, true) => RULE_OFF,
+            _ => "scan",
+        }
+        .into();
         if gone {
             p.counts.gone += 1;
             p.changes.push((old.fingerprint.clone(), "gone"));
+        } else if off {
+            p.counts.rule_off += 1;
+            p.changes.push((old.fingerprint.clone(), RULE_OFF));
         } else {
             p.counts.resolved += 1;
             p.changes.push((old.fingerprint.clone(), "resolved"));
@@ -285,6 +306,28 @@ mod tests {
         // Gap closes: a dismissed action is left alone.
         let p = plan("m", &[], &db, &r, 3);
         assert!(p.update.is_empty());
+    }
+
+    #[test]
+    fn a_rule_turned_off_closes_its_actions_but_not_as_fixed() {
+        t_rules();
+        let mut db = Vec::new();
+        let r = repos(&["~/a"]);
+        let p = plan("m", &[found("t.x", "~/a")], &db, &r, 1);
+        store(&mut db, &p);
+        let p = plan("m", &[Outcome::Off("t.x".into())], &db, &r, 2);
+        assert_eq!(
+            (p.counts.rule_off, p.counts.resolved, p.counts.open),
+            (1, 0, 0)
+        );
+        store(&mut db, &p);
+        assert_eq!(
+            (db[0].state.as_str(), db[0].done_by.as_str()),
+            ("done", RULE_OFF)
+        );
+        // Back on, gap still there.
+        let p = plan("m", &[found("t.x", "~/a")], &db, &r, 3);
+        assert_eq!((p.counts.new, p.counts.reopened, p.counts.open), (0, 1, 1));
     }
 
     #[test]

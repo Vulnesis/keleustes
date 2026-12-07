@@ -102,6 +102,7 @@ pub fn options_from(c: Option<&pb::ReadinessConfig>, o: &ReporterOpts) -> Option
             .filter_map(|h| h.split_once('|'))
             .map(|(f, h)| (f.to_string(), h.to_string()))
             .collect();
+        opts.tools = c.tools.clone();
     }
     opts
 }

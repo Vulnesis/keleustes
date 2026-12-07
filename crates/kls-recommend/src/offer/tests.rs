@@ -3,7 +3,7 @@ use kls_readiness::context::{Harness as Found, Manifest, RepoContext};
 use kls_readiness::facts::{Item, Remote};
 
 fn rule(id: &str) -> Rule {
-    crate::rules::load(None)
+    crate::rules::merge(&[], &[])
         .0
         .into_iter()
         .find(|r| r.id == id)
@@ -57,7 +57,7 @@ fn run(id: &str, f: &Facts, st: &State) -> Option<Finding> {
     let r = rule(id);
     match evaluate(&r, r.offer.as_ref().unwrap(), f, Some(st))? {
         Outcome::Found(x) => Some(x),
-        Outcome::Unknown(s) => panic!("unknown {s:?}"),
+        o @ (Outcome::Unknown(_) | Outcome::Off(_)) => panic!("{o:?}"),
     }
 }
 
@@ -204,7 +204,7 @@ fn offers_are_checked() {
 async fn state_reads_workflows_and_the_fix_drafts_one() {
     let dir = tempfile::tempdir().unwrap();
     let core = Core::open(dir.path(), None).await.unwrap();
-    let rules = crate::rules::load(None).0;
+    let rules = crate::rules::merge(&[], &[]).0;
     let s = core.store();
     s.gh_upsert_org(&kls_store::github::GhOrg {
         login: "Acme".into(),

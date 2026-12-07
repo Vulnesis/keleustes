@@ -62,6 +62,53 @@ async fn probe_tool(
     }
 }
 
+/// Programs looked for besides the catalogue, at most.
+pub const MAX_EXTRA: usize = 50;
+
+/// Whether `s` is a program name to look up on PATH: no folder, no
+/// arguments.
+pub fn bare_program(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+}
+
+/// The entries of `list` ("name|program") to look for besides the
+/// catalogue: well formed, and not a name the catalogue has.
+pub fn extra(list: &[String]) -> Vec<String> {
+    list.iter()
+        .filter(|e| {
+            e.split_once('|').is_some_and(|(name, program)| {
+                crate::catalog::by_id(tool_id(name)).is_none()
+                    && (1..=64).contains(&name.len())
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                    && bare_program(program)
+            })
+        })
+        .take(MAX_EXTRA)
+        .cloned()
+        .collect()
+}
+
+/// The programs of `extra` found on PATH. They are never run, so they have
+/// no version.
+pub fn present(extra: &[String]) -> Vec<pb::ReadinessTool> {
+    extra
+        .iter()
+        .filter_map(|e| e.split_once('|'))
+        .filter_map(|(name, program)| {
+            Some(pb::ReadinessTool {
+                name: name.into(),
+                path: crate::machine::home_rel(&crate::which::which(program)?),
+                version: String::new(),
+            })
+        })
+        .collect()
+}
+
 /// The tool id of a [`pb::ReadinessTool`] name ("gpg:gpg2" → "gpg").
 pub fn tool_id(name: &str) -> &str {
     name.split(':').next().unwrap_or(name)
@@ -198,5 +245,17 @@ mod tests {
     fn tool_ids() {
         assert_eq!(tool_id("gpg:gpg2"), "gpg");
         assert_eq!(tool_id("semgrep"), "semgrep");
+    }
+
+    #[test]
+    fn extra_tools_are_bare_names_the_catalogue_lacks() {
+        let list = ["x|sh", "gh|gh", "x|/bin/sh", "x|-sh", "x|a b", "X|sh", "x"];
+        let extra = extra(&list.map(String::from));
+        assert_eq!(extra, ["x|sh"]);
+        let many: Vec<String> = (0..60).map(|i| format!("t{i}|sh")).collect();
+        assert_eq!(super::extra(&many).len(), MAX_EXTRA);
+        #[cfg(unix)]
+        assert_eq!(present(&extra)[0].name, "x");
+        assert!(present(&["x|kls-nope-bin".into()]).is_empty());
     }
 }

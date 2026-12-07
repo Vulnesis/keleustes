@@ -29,9 +29,14 @@ Library, Files shows the folder as a tree, with each file's state:
 | Refused | The checks refused this text. The reason is shown; the file is left as written. |
 | Read-only | A builtin copy under `builtin/`. |
 
-- Save writes the file and runs a pass at once, so a refusal shows
-  straight away. A pass can rewrite the file in its usual form (an
+- Save checks the text, then writes the file and puts it in use. A text
+  the checks refuse changes nothing: the reason is shown and your edit
+  stays in the editor. A save can rewrite the file in its usual form (an
   agent's front matter in a fixed order); the editor shows the result.
+- Save is refused when the file changed since you opened it. Open it
+  again first.
+- Restore previous goes back one version (see
+  [The last working version](#the-last-working-version)).
 - New file takes a path from the layout below (`agents/ana.md`,
   `workflows/nightly.yaml`) and opens the shape of that kind.
 - Delete removes the file and the item it holds, the same as deleting
@@ -43,6 +48,29 @@ Library, Files shows the folder as a tree, with each file's state:
 
 The tab writes only library files and `models.yaml`; a path with `..`, a
 hidden part or outside the layout is refused.
+
+With `library.files` off, the tab shows and changes the items in the
+database, without files. Change the model tiers in Settings then.
+
+## The last working version
+
+A change takes effect only when it passes its checks. Until then the last
+version that passed stays in use, also after a restart. Changes take
+effect without a restart.
+
+Keleustes keeps two texts of every file in the database: the version in
+use and the one before it. Restore previous in the Files tab uses them:
+
+- When the file holds an edit that was refused, it puts back the version
+  in use.
+- Otherwise it puts back the version before, which is checked again
+  first. Pressing it again undoes the restore.
+
+Older versions are in the folder's git history.
+
+Recommendation rules, readiness changes and model advice are used from the
+accepted text, never straight from the folder. Rule files that were in use before Keleustes kept accepted
+texts are taken in once, at the first start.
 
 ## The Map tab
 
@@ -78,7 +106,10 @@ Workflows. Only items a published workflow reaches are drawn.
 | Workflow | `workflows/<slug>.yaml` |
 | Recommendation rules (docs/recommendations.md) | `recommendations/<name>.yaml` |
 | Checks that recommended git hooks run (docs/recommendations.md) | `git-hooks/<name>.sh` |
-| Builtin agents, crews, rules and checks (read-only) | `builtin/agents/<name>.md`, `builtin/crews/<name>.yaml`, `builtin/recommendations.yaml`, `builtin/git-hooks/<name>.sh` |
+| Readiness rules: changes and your own (docs/readiness.md) | `readiness/<name>.yaml` |
+| Advice for finding a local model (docs/local-llm.md) | `model-advice/<name>.yaml` |
+| Launch profile (docs/local-llm.md) | `launch-profiles/<id>.yaml` |
+| What Keleustes ships (read-only) | The same paths under `builtin/` |
 
 A `:` in a name is written as `+` in the file name, so `belai:security` is
 `agents/belai+security.md`. The name inside the file is the one that counts.
@@ -151,9 +182,12 @@ graph:
 ```
 
 - Saving the file publishes a new version (note "edited on disk"),
-  through the same checks as Publish in the editor. A graph they refuse
-  is left on disk and nothing is published.
-- The draft in the app is replaced by the published edit.
+  through the same checks as Publish in the editor. Every schedule must
+  also come up, and a crew or agent the edit adds must exist.
+- Graph, name, description, enabled state and triggers change together. A
+  file the checks refuse is left on disk and changes none of them.
+- A draft in the app is left as it is. Publishing it later replaces the
+  file's version.
 - `enabled: false` turns the workflow off.
 - A new file creates and publishes a workflow; deleting the file
   archives it (refused while it has active runs, and the file comes
@@ -164,15 +198,57 @@ graph:
 
 Runs keep the version they started on.
 
-## Builtin agents and crews
+## What Keleustes ships
 
-`builtin/` holds read-only copies of the agents, crews and recommendation
-rules Keleustes ships, written again on every pass (an edit there is
-undone). To change an agent or crew, copy it into `agents/` or `crews/`;
-to change a rule, copy it into a file in `recommendations/` (a rule with
-a built-in's id replaces it); to change a check, copy it into
-`git-hooks/`. A saved agent with a builtin's name is used
-in its place; a saved crew with a builtin's name sets that crew's members.
+`builtin/` holds read-only copies of what Keleustes ships, written again on
+every pass (an edit there is undone).
+
+- **Agents and crews**: copy one into `agents/` or `crews/` to change it. A
+  saved agent with a builtin's name is used in its place; a saved crew with
+  a builtin's name sets that crew's members.
+- **Recommendation rules**: copy a rule into a file in `recommendations/`.
+  A rule with a built-in's id replaces it.
+- **Checks**: copy one into `git-hooks/`. A check with a built-in's name
+  replaces it.
+- **Readiness rules and model advice**: write only the values you change in
+  `readiness/` or `model-advice/`. The rest follows the builtin files.
+
+In the repository, the shipped files other than the agents and crews are in
+`library/`, in this same layout. They are compiled in, so the app works
+without any file, and a test runs each one through its checks.
+
+## Proposing a file to Keleustes
+
+**Propose to Keleustes** in the Files tab, or asking Tune, offers up to ten of
+your files to everyone, at the same paths under `library/` in
+`Vulnesis/keleustes`. It uses the GitHub account Keleustes is signed in with:
+
+- **With push access**, it opens a pull request.
+- **Without it**, the branch goes to your fork, which is created if you have
+  none, and an issue that links to the change is opened. No pull request is
+  opened for you. A maintainer takes it from the issue.
+
+What to know:
+
+- All of it is **public**. You see the repository, the account, the branch, the
+  title, the description and every file whole before anything is sent.
+- The commit shows the account's email address, unless **Keep my email
+  addresses private** is on in its GitHub settings.
+- Only a version that is in use can be proposed. If a file changes after you
+  reviewed it, review it again.
+- These stop a file: something that looks like a secret, characters that do
+  not show, a path in a home folder, the full name of a private repository
+  Keleustes knows, a hook that carries scripts, and an MCP server with a
+  written-out value in its environment or headers.
+- These are pointed out: the name of one of your hosts, the short name of a
+  private repository, an email address. Other private details are yours to
+  spot.
+- Settings, budgets, keys, `models.yaml`, checks in `git-hooks/` and launch
+  profiles with a custom runtime cannot be proposed.
+
+Once merged and released, recommendation rules, readiness changes, model advice
+and launch profiles become defaults. Other kinds become read-only copies under
+`builtin/` that people can choose to use.
 
 ## Model tiers: models.yaml
 
@@ -223,8 +299,8 @@ Each pass reads the folder first, then writes what the database holds.
 
 - **Edited on disk**: the file is saved through the same checks as a save
   in the app, as a new version with the note "edited on disk".
-- **Refused**: a file the checks refuse is left on disk as you wrote it.
-  The refusal is in the audit ledger, and the file is not tried again until
+- **Refused**: a file the checks refuse is left on disk as you wrote it,
+  and the last working version stays in use. The refusal is in the audit ledger, and the file is not tried again until
   it changes.
 - **New file**: a new item.
 - **Name changed in the file**: the item is renamed and its file moves.
@@ -232,6 +308,13 @@ Each pass reads the folder first, then writes what the database holds.
 - **Saved or deleted in the app**: the file is written or removed.
 - **First pass**: with an empty folder, the whole library is written out.
   Files already in the folder are read in, and nothing is deleted.
+  Changing `library.dir` starts with a first pass on the new folder.
+
+Machines that share a database each keep their own folder, and Keleustes
+tracks each one separately: a file that was never in your folder is written
+there, not taken as deleted. Deleting a file that was in step deletes the
+item for every machine. `library.id` in the data directory names this
+install; do not copy it to another machine.
 
 Renaming a file without changing the name inside it deletes the item and
 creates a new one, so its version history starts again. Change the name in

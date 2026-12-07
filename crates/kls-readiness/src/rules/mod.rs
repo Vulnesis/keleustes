@@ -14,6 +14,8 @@ pub mod tools;
 use crate::facts::Facts;
 use crate::lookups::Lookups;
 use crate::model::{Out, Outcome};
+use crate::overrides::{self, Overrides};
+use std::sync::Arc;
 
 /// Rules another crate adds (the recommender, `kls-recommend`): they see the
 /// same facts and lookups and their findings go through the same
@@ -32,11 +34,12 @@ pub fn register(name: &'static str, rules: ExtraRules) {
     v.push((name, rules));
 }
 
-/// Whether this process evaluates `rule`: a built-in rule, or one in a
-/// registered extra set (named by its prefix: "recommend" covers
+/// Whether this process evaluates `rule`: a built-in rule, a custom one, or
+/// one in a registered extra set (named by its prefix: "recommend" covers
 /// "recommend.*").
 pub fn evaluated(rule: &str) -> bool {
     RULES.iter().any(|(id, _)| *id == rule)
+        || rule.starts_with(crate::custom::PREFIX)
         || EXTRA
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -98,16 +101,21 @@ pub const RULES: &[(&str, &str)] = &[
     (ingress::UNREACHABLE, "Webhook deliveries arrive"),
 ];
 
-/// Options the rules take from settings.
+/// Options the rules take from settings and the library.
 #[derive(Clone, Debug)]
 pub struct RuleOpts {
     /// SLSA build level to aim for (security.slsa_min, default 2).
     pub slsa_target: u8,
+    /// One copy for the whole evaluation, whatever changes meanwhile.
+    pub overrides: Arc<Overrides>,
 }
 
 impl Default for RuleOpts {
     fn default() -> Self {
-        Self { slsa_target: 2 }
+        Self {
+            slsa_target: 2,
+            overrides: Arc::new(overrides::merge(&[]).0),
+        }
     }
 }
 
@@ -120,6 +128,8 @@ pub fn evaluate(f: &Facts, l: &Lookups, o: &RuleOpts) -> Vec<Outcome> {
     history::eval(f, &mut out);
     slsa::eval(f, l, o, &mut out);
     ingress::eval(l, &mut out);
+    out.0 = o.overrides.apply(out.0);
+    crate::custom::eval(f, &o.overrides, &mut out);
     for (_, rules) in EXTRA.read().unwrap_or_else(|e| e.into_inner()).iter() {
         out.0.extend(rules(f, l, o));
     }

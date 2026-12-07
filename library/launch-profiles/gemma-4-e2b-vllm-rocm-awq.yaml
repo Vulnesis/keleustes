@@ -1,0 +1,14 @@
+card: google/gemma-4-E2B-it
+labels:
+- experimental on this GPU
+model:
+  repo: cyankiwi/gemma-4-E2B-it-AWQ-INT4
+  type: hf
+name: vLLM ROCm (AWQ INT4)
+runtime: vllm-rocm
+served_model_name: gemma-4-e2b
+values:
+  enable_prefix_caching: 'true'
+  hsa_override_gfx_version: 11.0.0
+  max_model_len: '131072'
+  max_num_seqs: '8'

@@ -14,6 +14,7 @@ use egui::RichText;
 use kls_core::hosts::Origin;
 use kls_core::llm::models::{self, ModelCard};
 use kls_core::llm::providers::{self, ProviderInput};
+use kls_core::llm::rollout;
 use kls_core::llm::status::{BrokerCaps, BrokerStatus};
 use kls_llm_presets::{LaunchProfile, Runtime};
 use kls_store::llm::{BrokerLogLine, LlmProvider};
@@ -39,9 +40,17 @@ struct BrokerView {
 struct Data {
     brokers: Vec<BrokerView>,
     providers: Vec<LlmProvider>,
+    runs: Vec<kls_store::llm_runs::ProviderRun>,
     profiles: Vec<LaunchProfile>,
     on_disk: Vec<models::OnDisk>,
     cards: Vec<ModelCard>,
+}
+
+/// The name of a stored launch profile.
+fn name_in(json: &str) -> Option<String> {
+    serde_json::from_str::<LaunchProfile>(json)
+        .ok()
+        .map(|p| p.name)
 }
 
 /// A result an async step fills: nothing yet, a value, or an error to show.
@@ -128,6 +137,7 @@ impl Screen {
                 Ok(Arc::new(Data {
                     brokers,
                     providers: core.store().llm_providers().await?,
+                    runs: core.store().provider_runs().await?,
                     profiles,
                     on_disk,
                     cards: models::cards(&core).await?,
@@ -598,6 +608,33 @@ impl Screen {
                             });
                         }
                     });
+                    let run = data.runs.iter().find(|r| r.provider_id == pr.id);
+                    if let Some((r, failed)) = run
+                        .filter(|r| !r.failed_json.is_empty())
+                        .and_then(|r| Some((r, name_in(&r.failed_json)?)))
+                    {
+                        ui.horizontal_wrapped(|ui| {
+                            let back = match r.sent_json != r.failed_json {
+                                true => " The last profile that worked is used instead.",
+                                false => "",
+                            };
+                            ui.colored_label(
+                                p.amber,
+                                format!("{failed} did not start: {}.{back}", r.failed_why),
+                            );
+                            let id = pr.id.clone();
+                            if ui
+                                .small_button("Try again")
+                                .on_hover_text("Start the provider's own profile again")
+                                .clicked()
+                            {
+                                model.act(move |m| async move {
+                                    rollout::retry(m.core(), &id).await?;
+                                    Ok(None)
+                                });
+                            }
+                        });
+                    }
                 }
             },
         );

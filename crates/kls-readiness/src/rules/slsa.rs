@@ -151,6 +151,10 @@ pub fn eval(f: &Facts, l: &Lookups, o: &RuleOpts, out: &mut Out) {
             projects.entry(m.slug()).or_default().push((r, m));
         }
     }
+    let signed_percent = o
+        .overrides
+        .threshold(LEVEL, crate::overrides::SIGNED_PERCENT)
+        .unwrap_or(80) as usize;
     for (slug, clones) in projects {
         let paths: Vec<&str> = clones.iter().map(|(r, _)| r.path.as_str()).collect();
         let latest = |r: &Repo| r.commits.iter().map(|c| c.at_ms).max().unwrap_or(0);
@@ -176,7 +180,7 @@ pub fn eval(f: &Facts, l: &Lookups, o: &RuleOpts, out: &mut Out) {
         if a.protected == Some(false) {
             gaps.push("default branch unprotected".to_string());
         }
-        if a.recent_total > 0 && a.recent_signed * 10 < a.recent_total * 8 {
+        if a.recent_total > 0 && a.recent_signed * 100 < a.recent_total * signed_percent {
             gaps.push(format!(
                 "{} of {} recent commits signed",
                 a.recent_signed, a.recent_total

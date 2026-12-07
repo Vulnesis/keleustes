@@ -8,6 +8,7 @@ license.workspace = true
 kls-store.workspace = true
 kls-vault.workspace = true
 kls-libsearch.workspace = true
+kls-builtin.workspace = true
 anyhow.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
 tracing.workspace = true
@@ -20,6 +21,7 @@ sha2.workspace = true
 hex.workspace = true
 base64.workspace = true
 serde_norway.workspace = true
+similar.workspace = true
 jiff.workspace = true
 reqwest.workspace = true
 kls-llm-presets.workspace = true

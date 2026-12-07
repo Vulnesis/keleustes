@@ -112,6 +112,91 @@ Recommendations are rules too: `recommend.*` actions suggest git hooks
 chosen from each repository's context and the tools installed. See
 [Recommendations](recommendations.md).
 
+### Changing a rule
+
+Files in `readiness/*.yaml` in the library folder ([The library as
+files](library.md)) change how a rule in the table above reports. What it
+looks for stays in the app.
+
+```yaml
+rules:
+  - id: forge.unsupported
+    disabled: true
+  - id: signing.off
+    severity: medium
+    title: "{title} (release policy)"
+    why: Releases are only cut from signed commits.
+    docs: https://example.com/signing
+  - id: slsa.level
+    thresholds:
+      signed_percent: 50
+```
+
+| Field | Meaning |
+|---|---|
+| `disabled` | `true` turns the rule off. Its open actions close as `rule_off`, not as fixed, and reopen if you turn it back on and the gap is still there. |
+| `severity` | `info`, `low`, `medium` or `high`, for everything the rule finds. |
+| `title` | Replaces the title. `{title}` is the rule's own title, `{subject}` what it is about and `{repo}` the repository path (empty for the whole machine). |
+| `why` | Replaces the explanation. |
+| `docs` | An `https://` link, offered beside the rule's own remedies. |
+| `thresholds.signed_percent` | `slsa.level` only: the percent of recent commits that must be signed (80). |
+
+- A field you leave out keeps its value. Files apply in name order over the
+  ones Keleustes ships (`library/readiness/` in the repository, copied to
+  `builtin/readiness/`).
+- A change applies from the next scan.
+- An unknown rule, field or threshold is refused, and the last working
+  version of the file stays in use.
+- `recommend.*` rules are changed in `recommendations/` instead.
+
+### Your own rules
+
+The same files can add rules. A new rule's id starts with `custom.`, and it
+needs a `title` and a `when`. Every condition under `when` must hold.
+
+```yaml
+tools:
+  - id: buf-cli
+    program: buf
+    label: Buf
+rules:
+  - id: custom.buf
+    title: Install Buf
+    severity: low
+    why: We lint protobuf with it before pushing.
+    when:
+      tool_missing: buf-cli
+      languages: [protobuf]
+    remedies:
+      - label: Install with Homebrew
+        command: brew install buf
+  - id: custom.work-email
+    title: "{repo} commits with a private address"
+    when:
+      git_config: {key: user.email, not_ends_with: "@example.com"}
+      languages: [go]
+```
+
+| Condition | Holds when |
+|---|---|
+| `tool_missing` | The machine does not have this tool: one Keleustes already looks for, or one under `tools` in the same file. |
+| `git_config` | The repository's `key` compares as given with one of `is`, `is_not`, `ends_with` and `not_ends_with`, ignoring case. An unset key is empty. Keys: `user.name`, `user.email`, `commit.gpgsign`, `tag.gpgsign`, `gpg.format`, `gpg.ssh.allowedSignersFile`. |
+| `languages`, `ecosystems` | The repository uses one of them. |
+| `files` | The repository has one of them among the files a scan records: package manifests, infrastructure files, CI definitions, and scanner and linter configs. A name matches in any folder, a path with `/` matches whole, and `*` may stand at either end. |
+
+- A rule with `tool_missing` opens one action for the machine and lists the
+  repositories. Any other rule opens one for each repository.
+- `severity` is `info` unless you set it. `why` and `docs` work as above. A
+  title takes `{subject}` and `{repo}`.
+- Remedies are commands to copy. Keleustes never runs them.
+- A tool under `tools` is looked for on `PATH` and never run, so it has no
+  version. `program` is a bare name. Up to 50 are looked for.
+- Other machines get the list with their next heartbeat and are asked for one
+  scan. Until a machine has looked, the rule does not say the tool is missing.
+  A broker or satellite from before this feature never looks, so update it.
+- Removing a rule, or turning it off, closes its open actions as `rule_off` at
+  the next scan.
+
 ## Actions
 
 An action is opened once. Later scans refresh it silently, so you are
@@ -128,6 +213,7 @@ New readiness actions**, Mute, and quiet hours.
   an allowed signers file), then checks the action. Every fix is audited and
   respects the kill switch.
 - When every clone of a repository is deleted, its actions close as `gone`.
+- When a rule is turned off, its open actions close as `rule_off`.
 
 ## Command line
 

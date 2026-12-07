@@ -3,7 +3,7 @@ use kls_readiness::context::{Hook, Language, Manifest, TestSuite};
 use kls_readiness::facts::{Item, Tool};
 
 fn rules() -> Vec<Rule> {
-    crate::rules::load(None).0
+    crate::rules::merge(&[], &[]).0
 }
 
 fn npm_repo() -> Repo {
@@ -59,7 +59,7 @@ fn found(f: &Facts) -> Vec<Finding> {
         .into_iter()
         .map(|o| match o {
             Outcome::Found(x) => x,
-            Outcome::Unknown(s) => panic!("unknown {s:?}"),
+            o => panic!("{o:?}"),
         })
         .collect()
 }
@@ -252,8 +252,7 @@ fn a_tracked_hooks_path_rules_out_a_local_install() {
 
 #[test]
 fn registered_rules_run_with_the_readiness_rules() {
-    let d = tempfile::tempdir().unwrap();
-    crate::register(d.path());
+    crate::register();
     assert!(kls_readiness::rules::evaluated("recommend.sca-on-manifest"));
     assert!(!kls_readiness::rules::evaluated("recommendx.sca"));
     let f = facts(&["vulnesis"], npm_repo());

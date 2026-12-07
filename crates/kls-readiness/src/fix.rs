@@ -98,6 +98,7 @@ pub async fn propose_pr(core: &Core, args: &serde_json::Value, who: &str) -> Res
         title: s("title"),
         body: s("body"),
         message: s("message"),
+        fork: false,
     };
     let pr = kls_forge::forge::propose::propose_file(&c, &key, &p, &format!("user:{who}")).await?;
     Ok(format!(

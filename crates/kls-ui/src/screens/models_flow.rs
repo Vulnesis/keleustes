@@ -15,6 +15,7 @@ use crate::kit;
 use crate::model::{Model, Notice};
 use crate::theme::{Palette, palette, primary_button};
 use egui::RichText;
+use kls_core::llm::advice;
 use kls_core::llm::models;
 use kls_core::llm::providers::{self, ProviderInput};
 use kls_core::llm::search::{self, Fit, Hit, Machine, Quant, Task};
@@ -686,12 +687,13 @@ impl Screen {
         let ms = machines(data);
         let m = primary(data, &ms, &self.flow.broker).cloned();
         let quants = self.flow.quants.lock().unwrap().clone();
+        let advice = advice::in_use();
         if self.flow.quant.is_empty()
             && let Some(Ok(qs)) = &quants
         {
             self.flow.quant = qs
                 .iter()
-                .find(|q| q.tag == "Q4_K_M")
+                .find(|q| q.tag == advice.default_quant)
                 .or_else(|| {
                     qs.iter()
                         .rev()
@@ -735,12 +737,11 @@ impl Screen {
                         }
                         ui.label(kit::caps("On this machine", p.muted));
                     });
-                    let common = ["Q3_K_M", "Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0"];
                     let shown: Vec<&Quant> = qs
                         .iter()
                         .filter(|q| {
                             self.flow.all_quants
-                                || common.contains(&q.tag.as_str())
+                                || advice.common_quants.contains(&q.tag)
                                 || q.tag == self.flow.quant
                         })
                         .collect();
@@ -750,7 +751,7 @@ impl Screen {
                         let on = self.flow.quant == q.tag;
                         let (resp, _) = kit::list_row(ui, ("quant", &q.tag), on, |ui| {
                             ui.horizontal(|ui| {
-                                let (name, note) = q.quality();
+                                let advice::QuantNote { name, note } = q.quality();
                                 kit::fixed(
                                     ui,
                                     240.0,
@@ -865,7 +866,7 @@ impl Screen {
                 ui.label(format!(
                     "{} · {} ({}) · {} · llama-server",
                     h.name,
-                    q.quality().0,
+                    q.quality().name,
                     q.tag,
                     search::gb(q.bytes)
                 ));
@@ -1071,12 +1072,7 @@ impl Screen {
                 ui.add_space(6.0);
                 ui.label(kit::caps("How much text it remembers (context)", p.muted));
                 ui.horizontal_wrapped(|ui| {
-                    for (n, note) in [
-                        (8_192u32, "short chats"),
-                        (32_768, "documents"),
-                        (131_072, "long work"),
-                        (262_144, "the most"),
-                    ] {
+                    for (&n, note) in &advice::in_use().contexts {
                         if n > max_ctx {
                             continue;
                         }
@@ -1186,7 +1182,7 @@ impl Screen {
                         RichText::new("No broker has reported its hardware yet.").color(p.muted),
                     );
                 } else {
-                    let ok = need as f64 <= room as f64 * 0.9;
+                    let ok = need as f64 <= room as f64 * advice::in_use().fit.launch_share;
                     ui.label(
                         RichText::new(format!(
                             "{} · {} of {} free on {wher}",

@@ -12,8 +12,8 @@ use anyhow::{Context, Result, bail};
 use kls_core::Core;
 use kls_core::engine::kinds;
 use kls_store::engine::{
-    ACTIVE_RUN_STATUSES, Approval, Run, RunFilter, RunStep, Schedule, ScheduleSpec, StepUpdate,
-    Workflow, WorkflowVersion,
+    ACTIVE_RUN_STATUSES, Approval, PublishedGraph, Run, RunFilter, RunStep, Schedule, ScheduleSpec,
+    StepUpdate, Workflow, WorkflowPublish, WorkflowVersion,
 };
 use kls_store::now_ms;
 use serde::{Deserialize, Serialize};
@@ -420,6 +420,141 @@ pub async fn publish(core: &Core, id: &str, version: i64, note: &str) -> Result<
     )
     .await?;
     Ok(Published { version, schedules })
+}
+
+/// A whole workflow, as a library file holds it.
+#[derive(Clone, Debug)]
+pub struct WholeWorkflow {
+    pub name: String,
+    pub description: String,
+    pub enabled: bool,
+    pub graph: Graph,
+}
+
+/// Whether [`publish_whole`] would publish `f` over `old` (`None`: as a new
+/// workflow called `slug`). Changes nothing. Beyond the publish checks of
+/// the editor, every schedule must come up and every crew and agent must
+/// exist, unless `old` already names it (a host can have its own).
+pub async fn check_whole(
+    core: &Core,
+    old: Option<&Workflow>,
+    slug: &str,
+    f: &WholeWorkflow,
+) -> Result<()> {
+    if f.name.trim().is_empty() {
+        bail!("give the workflow a name");
+    }
+    match old {
+        Some(w) if w.status == "archived" => bail!(
+            "the workflow {} is archived; restore it in the app first",
+            w.slug
+        ),
+        None if slug.starts_with(SYSTEM_SLUG_PREFIX) => bail!(
+            "\"{SYSTEM_SLUG_PREFIX}\" is kept for the factory's default workflows; pick another name"
+        ),
+        _ => {}
+    }
+    let issues = validate::validate(&f.graph, Mode::Publish);
+    if validate::has_errors(&issues) {
+        return Err(Invalid(issues).into());
+    }
+    for t in trigger_specs_in(&f.graph, now_ms(), &settings_tz(core).await) {
+        if t.kind == "cron" && t.next_run_at.is_none() {
+            bail!("the schedule \"{}\" never comes up", t.cron);
+        }
+    }
+    let s = core.store();
+    let before = match old {
+        Some(w) => s.workflow_version(&w.id, w.published_version).await?,
+        None => None,
+    };
+    let before = before.as_ref().map(graph_of).unwrap_or_default();
+    let crews = s.crews().await?;
+    for n in f.graph.nodes.iter().filter(|n| n.kind == "crew") {
+        for key in ["crew", "agent"] {
+            let name = n.str(key).trim();
+            if name.is_empty() || before.nodes.iter().any(|o| o.str(key).trim() == name) {
+                continue;
+            }
+            let known = if key == "crew" {
+                crews.iter().any(|c| c.name == name || c.id == name)
+                    || crate::catalogue::crew(name).is_some()
+            } else {
+                crate::catalogue::profile(name).is_some()
+                    || s.agent_profile_by_name(name).await?.is_some()
+            };
+            if !known {
+                bail!("in \"{}\", there is no {key} named {name}", n.title);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Publishes a whole workflow in one step, or changes nothing: graph, name,
+/// description, enabled flag and triggers together. A draft in the editor
+/// is left alone. Returns the workflow's id.
+pub async fn publish_whole(
+    core: &Core,
+    old: Option<&Workflow>,
+    slug: &str,
+    f: &WholeWorkflow,
+    note: &str,
+) -> Result<String> {
+    check_whole(core, old, slug, f).await?;
+    let s = core.store();
+    let before = match old {
+        Some(w) => s.workflow_version(&w.id, w.published_version).await?,
+        None => None,
+    };
+    let same = before.is_some_and(|v| graph_of(&v).to_json() == f.graph.to_json());
+    let triggers = trigger_specs_in(&f.graph, now_ms(), &settings_tz(core).await);
+    let p = WorkflowPublish {
+        id: old.map_or_else(new_id, |w| w.id.clone()),
+        slug: slugify(slug),
+        name: f.name.trim().to_string(),
+        description: f.description.trim().to_string(),
+        enabled: f.enabled,
+        graph: (!same).then(|| PublishedGraph {
+            json: f.graph.to_json(),
+            sha256: f.graph.sha256(),
+            est: dryrun::estimate(&f.graph),
+            note: note.to_string(),
+            triggers: triggers.clone(),
+        }),
+    };
+    let Some(version) = s
+        .publish_graph(old.map(|w| w.published_version), &p)
+        .await?
+    else {
+        return Err(match old {
+            Some(w) => {
+                EngineError::BadState(format!("{} changed in the meantime; try again", w.name))
+            }
+            None => EngineError::SlugTaken(p.slug),
+        }
+        .into());
+    };
+    if old.is_none() {
+        core.emit(
+            kinds::WORKFLOW_CREATED,
+            &p.id,
+            &json!({ "slug": p.slug, "name": p.name, "templateId": "" }),
+        )
+        .await?;
+    }
+    if same {
+        core.emit(kinds::WORKFLOW_UPDATED, &p.id, &json!({ "what": "file" }))
+            .await?;
+    } else {
+        core.emit(
+            kinds::WORKFLOW_PUBLISHED,
+            &p.id,
+            &json!({ "version": version, "note": note, "triggers": triggers.len() }),
+        )
+        .await?;
+    }
+    Ok(p.id)
 }
 
 pub async fn discard_draft(core: &Core, id: &str) -> Result<()> {

@@ -1,0 +1,18 @@
+card: google/gemma-4-E2B-it
+labels:
+- slow at 128K
+- testing
+model:
+  repo: google/gemma-4-E2B-it
+  type: hf
+name: vLLM CPU (BF16)
+runtime: vllm-cpu
+served_model_name: gemma-4-e2b
+values:
+  cpu_kvcache_space: '16'
+  dtype: bfloat16
+  # vLLM 0.29 reserves this share of all RAM on the CPU backend (the default
+  # 0.92 refuses to start on a machine already using 8%).
+  gpu_memory_utilization: '0.5'
+  max_model_len: '131072'
+  max_num_seqs: '4'

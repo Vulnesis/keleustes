@@ -15,6 +15,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::llm::advice;
 use crate::llm::status::{BrokerCaps, BrokerStatus};
 
 const HF: &str = "https://huggingface.co";
@@ -69,15 +70,19 @@ impl Task {
     /// Whether a result matches beyond what the API filtered.
     fn keeps(self, h: &Hit) -> bool {
         let words = format!("{} {}", h.repo, h.tags.join(" ")).to_ascii_lowercase();
+        advice::in_use().keeps(self, &words, h.params)
+    }
+
+    /// The name advice files use.
+    pub fn id(self) -> &'static str {
         match self {
-            Task::Coding => ["code", "coder", "programming"]
-                .iter()
-                .any(|w| words.contains(w)),
-            Task::Reasoning => ["reason", "think", "-r1", "qwq", "math"]
-                .iter()
-                .any(|w| words.contains(w)),
-            Task::Small => h.params.is_some_and(|p| p <= 4_000_000_000),
-            _ => true,
+            Task::All => "all",
+            Task::Chat => "chat",
+            Task::Coding => "coding",
+            Task::Reasoning => "reasoning",
+            Task::Vision => "vision",
+            Task::Embeddings => "embeddings",
+            Task::Small => "small",
         }
     }
 }
@@ -117,17 +122,12 @@ impl Hit {
 
     /// Plain words for what the model does, from its pipeline and tags.
     pub fn summary(&self) -> String {
-        let mut what = match self.pipeline.as_str() {
-            "image-text-to-text" => "Chat and image understanding",
-            "any-to-any" => "Chat with images and audio",
-            "text-generation" => "Text and chat",
-            "feature-extraction" | "sentence-similarity" => "Embeddings for search and retrieval",
-            "automatic-speech-recognition" => "Speech to text",
-            "text-to-image" => "Image generation (not served by these runtimes)",
-            "" => "Model",
-            other => other,
-        }
-        .to_string();
+        let advice = advice::in_use();
+        let mut what = match advice.pipelines.get(&self.pipeline) {
+            Some(s) => s.clone(),
+            None if self.pipeline.is_empty() => "Model".into(),
+            None => self.pipeline.clone(),
+        };
         let t = self.tags.join(" ").to_ascii_lowercase();
         if t.contains("code") || self.repo.to_ascii_lowercase().contains("coder") {
             what.push_str(", tuned for code");
@@ -183,13 +183,8 @@ pub enum Fit {
 }
 
 impl Fit {
-    pub fn label(self) -> &'static str {
-        match self {
-            Fit::Easy => "fits easily",
-            Fit::Tight => "tight fit, slow",
-            Fit::No => "needs a bigger machine",
-            Fit::Unknown => "size unknown",
-        }
+    pub fn label(self) -> String {
+        advice::in_use().label(self).to_string()
     }
 }
 
@@ -251,11 +246,8 @@ pub fn gb(b: u64) -> String {
 /// The size of a 4-bit (`Q4_K_M`) build of a model this many parameters,
 /// from measured files: Gemma 4 E4B's 8.0B parameters are 4.98 GB.
 pub fn q4_bytes(params: u64) -> u64 {
-    (params as f64 * 0.62) as u64
+    (params as f64 * advice::in_use().fit.bytes_per_param) as u64
 }
-
-/// Room a 32K context and the runtime take beside the weights.
-const OVERHEAD: u64 = 1_610_612_736;
 
 /// Whether a model of `params` parameters, as a 4-bit build, fits `m`.
 pub fn fit(params: Option<u64>, m: Option<&Machine>) -> Fit {
@@ -265,25 +257,23 @@ pub fn fit(params: Option<u64>, m: Option<&Machine>) -> Fit {
     judge(q4_bytes(params), m)
 }
 
-/// Weights a GPU that shares system memory (an integrated GPU) still runs
-/// at a usable speed: it reads them at RAM bandwidth, so a larger model
-/// runs, but slowly.
-const SHARED_FAST: u64 = 10_000_000_000;
-
 /// The fit of `weights` bytes plus a context on `m`.
 fn judge(weights: u64, m: &Machine) -> Fit {
-    let need = weights + OVERHEAD;
+    let a = advice::in_use();
+    let need = weights.saturating_add(a.fit.overhead_bytes);
     if let Some((_, _, free, total)) = &m.gpu
-        && need as f64 <= *free as f64 * 0.85
+        && need as f64 <= *free as f64 * a.fit.gpu_share
     {
+        // An integrated GPU reads the weights at RAM bandwidth: a larger
+        // model runs, but slowly.
         let shared = m.ram_total > 0 && total.saturating_mul(2) >= m.ram_total;
-        return if shared && weights > SHARED_FAST {
+        return if shared && weights > a.fit.shared_gpu_bytes {
             Fit::Tight
         } else {
             Fit::Easy
         };
     }
-    if m.ram_total > 0 && need as f64 <= m.ram_total as f64 * 0.7 {
+    if m.ram_total > 0 && need as f64 <= m.ram_total as f64 * a.fit.ram_share {
         return Fit::Tight;
     }
     if m.ram_total == 0 && m.gpu.is_none() {
@@ -298,8 +288,10 @@ pub fn recommend(h: &Hit, fit: Fit, m: Option<&Machine>) -> String {
         h.pipeline.as_str(),
         "feature-extraction" | "sentence-similarity"
     ) {
-        return "llama-server with embeddings on, or vLLM".into();
+        return advice::in_use().recommend.embeddings.clone();
     }
+    let advice = advice::in_use();
+    let r = &advice.recommend;
     let size = h
         .params
         .map(|p| format!(", about {}", gb(q4_bytes(p))))
@@ -308,18 +300,16 @@ pub fn recommend(h: &Hit, fit: Fit, m: Option<&Machine>) -> String {
         .and_then(|m| m.gpu.as_ref())
         .map(|(_, b, _, _)| b.clone())
         .filter(|b| !b.is_empty());
-    match fit {
+    let text = match fit {
         Fit::Easy => match backend {
-            Some(b) => format!(
-                "Balanced (Q4_K_M) on llama-server with {}{size}",
-                backend_label(&b)
-            ),
-            None => format!("Balanced (Q4_K_M) on llama-server{size}"),
+            Some(b) => r.gpu.replace("{backend}", &backend_label(&b)),
+            None => r.easy.clone(),
         },
-        Fit::Tight => format!("Balanced (Q4_K_M) on llama-server, part on the CPU{size}"),
-        Fit::No => format!("Too large here{size} for the 4-bit build"),
-        Fit::Unknown => format!("Balanced (Q4_K_M) on llama-server{size}"),
-    }
+        Fit::Tight => r.tight.clone(),
+        Fit::No => r.no.clone(),
+        Fit::Unknown => r.unknown.clone(),
+    };
+    text.replace("{size}", &size)
 }
 
 /// A readable name from a repository id: `google/gemma-4-E4B-it` gives
@@ -720,25 +710,8 @@ pub struct Quant {
 
 impl Quant {
     /// What a person picks by: `Balanced`, `Small`, `Original`.
-    pub fn quality(&self) -> (&'static str, &'static str) {
-        let t = self.tag.to_ascii_uppercase();
-        if t.starts_with("BF16") || t.starts_with("F16") || t.starts_with("F32") {
-            ("Original", "full quality, largest")
-        } else if t.starts_with("Q8") {
-            ("Near original", "hard to tell apart from full")
-        } else if t.starts_with("Q6") {
-            ("Very good", "a little smaller than Q8")
-        } else if t.starts_with("Q5") {
-            ("Good", "slightly better than balanced")
-        } else if t == "Q4_K_M" {
-            ("Balanced", "the usual choice")
-        } else if t.starts_with("Q4") || t.starts_with("IQ4") {
-            ("Balanced", "a close cousin of Q4_K_M")
-        } else if t.starts_with("Q3") || t.starts_with("IQ3") || t.contains("Q3_K") {
-            ("Small", "noticeably weaker answers")
-        } else {
-            ("Smallest", "only when nothing else fits")
-        }
+    pub fn quality(&self) -> advice::QuantNote {
+        advice::in_use().quant(&self.tag)
     }
 }
 
@@ -948,7 +921,7 @@ mod tests {
         let q = quants_from("u/m-GGUF", &v);
         assert_eq!(q.len(), 2);
         assert_eq!(q[0].tag, "Q4_K_M");
-        assert_eq!(q[0].quality().0, "Balanced");
+        assert_eq!(q[0].quality().name, "Balanced");
         assert_eq!(q[1].tag, "BF16");
         assert_eq!(q[1].bytes, 14u64 << 30);
         assert_eq!(q[1].files.len(), 2);

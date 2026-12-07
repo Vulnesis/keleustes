@@ -57,6 +57,9 @@ To change a check, copy `builtin/git-hooks/<name>.sh` in the library folder
 to `git-hooks/<name>.sh`. A new file there is a new check for your own
 rules. A check is the body of a POSIX `sh` script: it gets the hook's
 arguments and standard input, and a non-zero exit stops the commit or push.
+A check that `sh` cannot parse is refused and its last working version stays
+in use. The same goes for a rule that names a check that does not exist. Deleting a check
+stops the rules that use it. Tune does not write checks, because they run code.
 A hook that is already installed keeps its text until you install it again.
 
 `git commit --no-verify` and `git push --no-verify` skip hooks, as always.
@@ -196,8 +199,8 @@ work, for example after a failed pre-push check.
 ## Your own rules
 
 Rules are YAML. The built-in catalogue is
-`crates/kls-recommend/src/builtin.yaml`; the library folder keeps a
-read-only copy at `builtin/recommendations.yaml` to copy from. Files in
+`library/recommendations/` in the repository; the library folder keeps a
+read-only copy in `builtin/recommendations/` to copy from. Files in
 `recommendations/*.yaml` in the library folder (docs/library.md; on Linux
 `~/.local/share/keleustes/library`, or `library.dir`) are applied over it
 in name order:
@@ -206,12 +209,12 @@ in name order:
 - `disabled: true` turns a rule off.
 - A new `id` adds a rule.
 
-Files are read again at every scan. A file that does not parse is skipped
-at the scan. The library sync also checks each file when it changes: a
-broken one is shown as refused, with the reason, in Library, Files (and
-by `keleustes library sync`), and every change is a commit in the
-library folder. Name files `.yaml`: a `.yml` file is read at scans but
-not checked or listed.
+A changed file is checked within a few seconds and applies from the next
+scan. A broken one is shown as refused, with the reason, in Library, Files
+(and by `keleustes library sync`), and its last working version stays in
+use (docs/library.md, The last working version). Every change is a commit
+in the library folder. Name files `.yaml`; a `.yml` file is ignored. The
+first start after an upgrade renames `.yml` files that were in use.
 
 ```yaml
 rules:

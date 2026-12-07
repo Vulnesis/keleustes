@@ -9,3 +9,5 @@ description = "Local model server presets, launch profiles, model cards and sand
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_norway.workspace = true
+kls-builtin.workspace = true

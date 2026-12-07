@@ -1,0 +1,65 @@
+# The readiness rules. What each one looks for is in the app; these files
+# change how it reports. Put changes in <library>/readiness/<anything>.yaml:
+# a field you leave out keeps its value. See docs/readiness.md, Changing a
+# rule.
+#
+#   - id: signing.off
+#     disabled: true          # closes its open actions as "rule_off"
+#     severity: low           # info, low, medium or high
+#     title: "{title} (team rule)"   # {title}, {subject} and {repo}
+#     why: Our release policy needs signed commits.
+#     docs: https://example.com/signing
+#
+# A new rule has an id under custom., a title, and conditions that must all
+# hold. See docs/readiness.md, Your own rules.
+#
+# tools:                        # looked for on PATH, never run
+#   - {id: buf-cli, program: buf, label: Buf}
+# rules:
+#   - id: custom.buf
+#     title: Install Buf
+#     severity: low
+#     when:
+#       tool_missing: buf-cli   # also git_config, ecosystems, files
+#       languages: [protobuf]
+#     remedies:                 # to copy; Keleustes never runs them
+#       - {label: Install with Homebrew, command: brew install buf}
+#
+rules:
+  # Forge CLI installed and signed in for each forge the repositories use.
+  - id: forge.cli
+  # Keleustes can reach each forge the repositories use.
+  - id: forge.unreachable
+  # Remotes on forges Keleustes does not support yet.
+  - id: forge.unsupported
+  # Programs the CI definitions use, installed or runnable through a CI runner.
+  - id: tools.missing
+  # A CI runner for steps with no local equivalent.
+  - id: tools.runner
+  # git user.name and user.email set.
+  - id: identity.missing
+  # Commit email verified on the forge account.
+  - id: identity.unverified
+  # Commit signing on.
+  - id: signing.off
+  # A signing key configured and present.
+  - id: signing.no_key
+  # The signing key registered on the forge account.
+  - id: signing.not_on_forge
+  # SSH signatures verifiable locally.
+  - id: signing.allowed_signers
+  # Recent commits signed.
+  - id: history.signatures
+  # SLSA source and build track level against the target.
+  - id: slsa.level
+    thresholds:
+      # Percent of recent commits that must be signed.
+      signed_percent: 80
+  # Webhooks point at an address forges can reach.
+  - id: ingress.address
+  # Webhooks as Keleustes set them.
+  - id: ingress.drift
+  # Keleustes may add the webhooks.
+  - id: ingress.permission
+  # Webhook deliveries arrive.
+  - id: ingress.unreachable

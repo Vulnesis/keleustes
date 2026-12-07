@@ -382,6 +382,9 @@ message ReadinessScope {
   repeated string answers = 10;
   // The fixes run for those requests, before the rescan.
   repeated ReadinessFixResult fix_results = 11;
+  // Programs looked for besides the tool catalogue, found or not, as main
+  // listed them in ReadinessConfig.tools ("name|program").
+  repeated string looked_for = 12;
 }
 
 message ReadinessRepo {
@@ -632,8 +635,9 @@ message ReadinessConfig {
   // Forge hosts the machine's known repositories use, so a partial scan
   // still probes every forge CLI: "forge|host".
   repeated string forge_hosts = 6;
-  // Programs to look for, as "name|program": a reporter without the tool
-  // catalogue (belai) reports each one it finds under that name.
+  // Programs to look for on PATH, as "name|program": a reporter reports
+  // each one it finds under that name. One that is not in the reporter's own
+  // tool catalogue is never run.
   repeated string tools = 7;
 }
 

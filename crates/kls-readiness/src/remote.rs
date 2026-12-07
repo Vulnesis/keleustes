@@ -8,6 +8,8 @@ use kls_core::Core;
 use kls_scan::pb;
 use kls_store::readiness::ReadinessRequest;
 use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
 
 use crate::ingest::{self, IngestOpts, Reporter};
 use crate::settings;
@@ -89,8 +91,28 @@ pub async fn config_for(core: &Core, machine_key: &str) -> pb::ReadinessConfig {
         tools: kls_scan::catalog::probe_names()
             .into_iter()
             .map(|(n, b)| format!("{n}|{b}"))
+            .chain(crate::overrides::in_use().probes())
             .collect(),
     }
+}
+
+/// What a reporter was last told to look for besides the catalogue.
+#[derive(Default)]
+struct Told {
+    /// In the last answer, so its next scan looks for these.
+    sent: Vec<String>,
+    /// The list it was last asked to scan for. Asked once: a reporter from
+    /// before the list existed would be asked at every heartbeat.
+    asked: Vec<String>,
+}
+
+/// By (machine, node). Forgotten at a restart: the next scan is then asked
+/// for again.
+static TOLD: LazyLock<Mutex<HashMap<(String, String), Told>>> = LazyLock::new(Default::default);
+
+fn told<T>(machine: &str, node: &str, f: impl FnOnce(&mut Told) -> T) -> T {
+    let mut all = TOLD.lock().unwrap_or_else(|e| e.into_inner());
+    f(all.entry((machine.into(), node.into())).or_default())
 }
 
 /// Takes in a report or heartbeat from `node_id` (a node of `node_kind`).
@@ -120,7 +142,13 @@ pub async fn receive(
                 *m = kls_scan::git::remote(&m.name, &m.url);
             }
         }
+        // It looks for what the last answer listed, without saying so.
+        if let Some(s) = &mut report.scope {
+            s.looked_for = told(&key, node_id, |t| t.sent.clone());
+        }
     }
+    let config = config_for(core, &key).await;
+    let extra = kls_scan::probe::extra(&config.tools);
     let scope = report.scope.clone().unwrap_or_default();
     let who = Reporter {
         id: node_id.to_string(),
@@ -132,9 +160,10 @@ pub async fn receive(
         let b = ingest::heartbeat(core, &report, &who).await?;
         let want = if !b.owner {
             "none"
-        } else if b.current {
+        } else if b.current && told(&key, node_id, |t| t.asked == extra) {
             "digest"
         } else {
+            told(&key, node_id, |t| t.asked = extra.clone());
             "full"
         };
         (b.owner, b.generation, want)
@@ -199,13 +228,14 @@ pub async fn receive(
     } else {
         Vec::new()
     };
+    told(&key, node_id, |t| t.sent = extra);
     Ok(pb::ReadinessAck {
         accepted_generation: generation,
         owner,
         want: want.into(),
         interval_s: s.interval.as_secs() as u32,
         heartbeat_s: HEARTBEAT_S,
-        config: Some(config_for(core, &key).await),
+        config: Some(config),
         rescans,
     })
 }

@@ -2,17 +2,18 @@
 //! (docs/library.md), added to `kls_core::library_fs` by [`register`].
 //!
 //! - `workflows/<slug>.yaml`: a workflow's published version (name,
-//!   description, enabled, graph). An edit on disk is saved as a draft and
-//!   published, through the same checks as the editor; deleting the file
-//!   archives the workflow. Drafts stay in the app. A default the factory
-//!   seeded is a file once a person has changed it.
+//!   description, enabled, graph). An edit on disk is checked and published
+//!   in one step (`ops::publish_whole`), or changes nothing; deleting the
+//!   file archives the workflow. Drafts stay in the app, untouched. A
+//!   default the factory seeded is a file once a person has changed it.
 //! - `builtin/agents/<name>.md`, `builtin/crews/<name>.yaml`: read-only
 //!   copies of the builtin catalogue, rewritten on every pass. Copy one to
 //!   `agents/` or `crews/` to make your own.
 
 use crate::graph::Graph;
 use crate::ops;
-use anyhow::{Context, Result, anyhow, bail};
+
+use anyhow::{Context, Result};
 use kls_core::Core;
 use kls_core::engine::kinds;
 use kls_core::library_fs::{self, FileKind};
@@ -59,17 +60,38 @@ pub fn render(name: &str, description: &str, enabled: bool, graph_json: &str) ->
     )
 }
 
-fn parse(text: &str) -> Result<(WorkflowFile, Graph)> {
+fn parse(text: &str) -> Result<ops::WholeWorkflow> {
     let f: WorkflowFile =
         serde_norway::from_str(text).context("the workflow file is not valid YAML")?;
-    let g = Graph::parse(&f.graph.to_string()).context("the graph is not a workflow graph")?;
-    Ok((f, g))
+    let graph = Graph::parse(&f.graph.to_string()).context("the graph is not a workflow graph")?;
+    Ok(ops::WholeWorkflow {
+        name: f.name,
+        description: f.description,
+        enabled: f.enabled,
+        graph,
+    })
 }
 
 /// Whether the file is a workflow of its own: a person's, or a seeded
 /// default a person changed (the others follow the catalogue).
 fn kept(w: &kls_store::engine::Workflow) -> bool {
     w.status != "archived" && w.published_version > 0 && (w.origin != "system" || w.customised)
+}
+
+/// The workflow a file replaces: the one it was synced with, else the one
+/// its file name names.
+async fn find(
+    core: &Core,
+    slug: &str,
+    known_id: Option<&str>,
+) -> Result<Option<kls_store::engine::Workflow>> {
+    let s = core.store();
+    if let Some(id) = known_id
+        && let Some(w) = s.workflow(id).await?
+    {
+        return Ok(Some(w));
+    }
+    s.workflow(slug).await
 }
 
 struct Workflows;
@@ -98,6 +120,18 @@ impl FileKind for Workflows {
         Ok(out)
     }
 
+    async fn check(
+        &self,
+        core: &Core,
+        name: &str,
+        text: &str,
+        known_id: Option<&str>,
+    ) -> Result<()> {
+        let f = parse(text)?;
+        let old = find(core, name, known_id).await?;
+        ops::check_whole(core, old.as_ref(), name, &f).await
+    }
+
     async fn apply(
         &self,
         core: &Core,
@@ -105,74 +139,14 @@ impl FileKind for Workflows {
         text: &str,
         known_id: Option<&str>,
     ) -> Result<String> {
-        let (f, g) = parse(text)?;
-        let s = core.store();
-        let found = match known_id {
-            Some(id) => s.workflow(id).await?,
-            None => None,
+        let f = parse(text)?;
+        let old = find(core, name, known_id).await?;
+        let note = if old.is_some() {
+            "edited on disk"
+        } else {
+            "created on disk"
         };
-        let found = match found {
-            Some(w) => Some(w),
-            None => s.workflow(name).await?,
-        };
-        let w = match found {
-            Some(w) if w.status == "archived" => {
-                bail!("the workflow {name} is archived; restore it in the app first")
-            }
-            Some(w) => w,
-            None => {
-                let w = ops::create_workflow(
-                    core,
-                    ops::NewWorkflow {
-                        name: f.name.clone(),
-                        slug: Some(name.to_string()),
-                        description: f.description.clone(),
-                        template_id: String::new(),
-                        graph: Some(g),
-                    },
-                )
-                .await
-                .map_err(|e| anyhow!("{e:#}"))?;
-                ops::publish(core, &w.id, w.draft_version.max(1), "created on disk")
-                    .await
-                    .map_err(|e| anyhow!("{e:#}"))?;
-                if !f.enabled {
-                    ops::set_workflow_enabled(core, &w.id, false).await?;
-                }
-                return Ok(w.id);
-            }
-        };
-        if f.name != w.name || f.description != w.description {
-            ops::rename_workflow(core, &w.id, &f.name, &f.description).await?;
-        }
-        let current = match w.published_version {
-            0 => None,
-            v => s.workflow_version(&w.id, v).await?,
-        };
-        let same = current
-            .as_ref()
-            .and_then(|v| Graph::parse(&v.graph_json).ok())
-            .is_some_and(|c| c.to_json() == g.to_json());
-        if !same {
-            let revision = match w.draft_version {
-                0 => 0,
-                d => s
-                    .workflow_version(&w.id, d)
-                    .await?
-                    .map(|v| v.revision)
-                    .unwrap_or(0),
-            };
-            let saved = ops::save_draft(core, &w.id, revision, &g)
-                .await
-                .map_err(|e| anyhow!("{e:#}"))?;
-            ops::publish(core, &w.id, saved.version, "edited on disk")
-                .await
-                .map_err(|e| anyhow!("{e:#}"))?;
-        }
-        if f.enabled != w.enabled {
-            ops::set_workflow_enabled(core, &w.id, f.enabled).await?;
-        }
-        Ok(w.id)
+        ops::publish_whole(core, old.as_ref(), name, &f, note).await
     }
 
     async fn remove(&self, core: &Core, id: &str) -> Result<bool> {
@@ -192,7 +166,7 @@ impl FileKind for Workflows {
 pub fn builtins() -> Vec<(String, String)> {
     let mut out = vec![(
         "README.md".to_string(),
-        "# Builtin agents, crews and recommendation rules\n\nRead-only copies of what Keleustes ships, rewritten on every sync. Copy an\nagent or crew into `agents/` or `crews/` at the top of the library to make\nit your own: yours is used in place of the builtin with that name. Rules\nin `recommendations/` replace a built-in rule with the same id.\n".to_string(),
+        "# What Keleustes ships\n\nRead-only copies of what Keleustes ships, rewritten on every sync. Copy an\nagent or crew into `agents/` or `crews/` at the top of the library to make\nit your own: yours is used in place of the builtin with that name. So is a file in `launch-profiles/`.\nFiles in `recommendations/`, `readiness/` and `model-advice/` go over the\nbuiltin ones.\n".to_string(),
     )];
     for p in crate::catalogue::profiles() {
         let mut meta = p.clone();
