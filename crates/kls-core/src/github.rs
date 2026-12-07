@@ -78,6 +78,12 @@ pub mod kinds {
     pub const ISSUE_PUSH_FAILED: &str = "github.issue.push_failed";
     /// A forge connection was added, changed, disabled or removed.
     pub const CONNECTION: &str = "forge.connection";
+    /// A signed webhook delivery arrived (subject: the repository key; data
+    /// `{event, delivery, outcome}`).
+    pub const WEBHOOK: &str = "forge.webhook";
+    /// The webhook listener started, stopped or could not listen (data
+    /// `{state, listen, error}`).
+    pub const INGRESS: &str = "forge.ingress";
     /// A forge action was refused (kill switch, capability); data says why.
     pub const REFUSED: &str = "forge.refused";
 }
@@ -100,6 +106,18 @@ pub mod settings {
     /// `{project, repo, inbound, outbound, rules, escalateHours}`
     /// (`kls_core::board::sync::MirrorRow`).
     pub const ISSUE_MIRROR: &str = "github.issue_mirror";
+    /// Take webhook deliveries ("on", "off" default; docs/webhooks.md).
+    pub const INGRESS: &str = "ingress.webhooks";
+    /// Where the webhook listener binds.
+    pub const INGRESS_LISTEN: &str = "ingress.listen";
+    /// The address forges deliver to: `http(s)://<ip or name>[:port]`.
+    pub const INGRESS_PUBLIC: &str = "ingress.public_base";
+    /// "http" (default), "insecure_ssl" or "cert".
+    pub const INGRESS_TLS: &str = "ingress.tls";
+    pub const INGRESS_CERT: &str = "ingress.cert_file";
+    pub const INGRESS_KEY: &str = "ingress.key_file";
+    /// Part of every derived webhook secret: raising it changes them all.
+    pub const INGRESS_GENERATION: &str = "ingress.generation";
     /// Poll org audit logs and repository posture ("on" default, "off").
     pub const RISK_POLL: &str = "github.risk_poll";
 }
@@ -107,6 +125,7 @@ pub mod settings {
 pub const DEFAULT_FACTORY_SHARE: i64 = 10;
 pub const DEFAULT_RESERVE: i64 = 20;
 pub const DEFAULT_POLL_INTERVAL_S: i64 = 120;
+pub const DEFAULT_INGRESS_LISTEN: &str = "0.0.0.0:7480";
 
 /// The eight human action sources, in display order.
 pub const SOURCES: [&str; 8] = [

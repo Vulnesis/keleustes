@@ -20,6 +20,22 @@ jiff.workspace = true
 uuid.workspace = true
 similar.workspace = true
 reqwest.workspace = true
+# Webhook ingress: the listener, its TLS and the delivery signatures.
+axum.workspace = true
+futures.workspace = true
+hex.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["service"] }
+rand.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+sha2.workspace = true
+tokio-rustls.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
+kls-vault.workspace = true
+tower.workspace = true
 tempfile.workspace = true
