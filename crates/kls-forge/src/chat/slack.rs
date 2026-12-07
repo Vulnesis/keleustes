@@ -1,24 +1,17 @@
 //! Slack: the Web API to post, Socket Mode to hear replies. Both are
 //! connections this machine opens, so no public address is needed.
 
-use super::{Config, Reply, SLACK, on_event, state, take};
+use super::{App, Config, Poster, Reply, heard, http, secrets, state};
 use crate::service::Service;
 use anyhow::{Context, Result, anyhow, bail};
 use futures::{SinkExt, StreamExt};
-use kls_core::vault::connectors;
-use kls_core::{Core, control};
+use kls_core::Core;
 use kls_vault::SecretString;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::broadcast::error::RecvError;
 use tokio_tungstenite::tungstenite::Message;
 
-/// First wait before connecting again; doubled while it keeps failing.
-pub const RETRY: Duration = Duration::from_secs(5);
-pub const MAX_RETRY: Duration = Duration::from_secs(300);
-/// A connection that lasted this long was a good one.
-pub const STEADY: Duration = Duration::from_secs(60);
 /// How often Settings are read while connected.
 const RECHECK: Duration = Duration::from_secs(30);
 /// Slack pings more often than this; a quieter connection is dead.
@@ -46,20 +39,8 @@ fn unescape(s: &str) -> String {
 
 /// The Slack connector in the vault that has an app token.
 pub async fn open(core: &Core) -> Result<Slack> {
-    let provider = connectors::provider_of(SLACK);
-    for m in core.store().vault_secrets().await? {
-        if m.provider != provider {
-            continue;
-        }
-        let v = connectors::open(core, &m.id, "chat", SLACK).await?;
-        if let (Some(bot), Some(app)) = (
-            connectors::field(&v, "botToken"),
-            connectors::field(&v, "appToken"),
-        ) {
-            return Slack::new("https://slack.com/api", bot, app);
-        }
-    }
-    bail!("no Slack connector with an app token in the vault (docs/chat.md)")
+    let s = secrets(core, App::Slack, None, &["botToken", "appToken"]).await?;
+    Slack::new("https://slack.com/api", s[0].clone(), s[1].clone())
 }
 
 impl Slack {
@@ -68,11 +49,7 @@ impl Slack {
             base: base.into(),
             bot,
             app,
-            http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(15))
-                .redirect(reqwest::redirect::Policy::none())
-                .user_agent(concat!("keleustes/", env!("CARGO_PKG_VERSION")))
-                .build()?,
+            http: http()?,
         })
     }
 
@@ -97,10 +74,16 @@ impl Slack {
         }
         Ok(v)
     }
+}
 
-    /// Posts mrkdwn `text` (already escaped). Returns the message's id.
-    pub async fn post(&self, channel: &str, thread: Option<&str>, text: &str) -> Result<String> {
-        let mut b = json!({ "channel": channel, "text": text, "unfurl_links": false });
+#[async_trait::async_trait]
+impl Poster for Slack {
+    fn app(&self) -> App {
+        App::Slack
+    }
+
+    async fn post(&self, channel: &str, thread: Option<&str>, text: &str) -> Result<String> {
+        let mut b = json!({ "channel": channel, "text": escape(text), "unfurl_links": false });
         if let Some(t) = thread {
             b["thread_ts"] = json!(t);
         }
@@ -108,7 +91,7 @@ impl Slack {
         let ts = v["ts"]
             .as_str()
             .context("chat.postMessage: no message id")?;
-        Ok(ts.into())
+        Ok(thread.unwrap_or(ts).into())
     }
 }
 
@@ -125,16 +108,17 @@ pub fn reply(envelope: &Value) -> Option<Reply> {
         return None;
     }
     let r = Reply {
-        channel: s("channel"),
+        // Slack's message ids are unique per channel only.
+        message: format!("{} {}", s("channel"), s("ts")),
+        channel: Some(s("channel")),
         thread: s("thread_ts"),
-        message: s("ts"),
         user: s("user"),
         text: unescape(&s("text")),
     };
-    (!r.thread.is_empty() && r.thread != r.message && !r.user.is_empty()).then_some(r)
+    (!r.thread.is_empty() && r.thread != s("ts") && !r.user.is_empty()).then_some(r)
 }
 
-fn tls() -> Result<tokio_tungstenite::Connector> {
+pub(super) fn tls() -> Result<tokio_tungstenite::Connector> {
     let roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
@@ -146,25 +130,10 @@ fn tls() -> Result<tokio_tungstenite::Connector> {
     Ok(tokio_tungstenite::Connector::Rustls(Arc::new(cfg)))
 }
 
-async fn heard(svc: &Service, cfg: &Config, api: &Slack, r: Reply) {
-    match take(svc, cfg, &r).await {
-        Ok(Some(say)) => {
-            if let Err(e) = api.post(&r.channel, Some(&r.thread), &say).await {
-                tracing::warn!("chat: {e:#}");
-            }
-        }
-        Ok(None) => {}
-        // The kill switch audits its own refusals.
-        Err(e) if control::is_blocked(&e) => {}
-        Err(e) => tracing::warn!("chat reply: {e:#}"),
-    }
-}
-
-/// One connection: posts questions and takes replies until Slack closes it
+/// One connection: takes replies until Slack closes it
 /// or Settings change (`Ok`), or it fails.
 pub async fn run(svc: &Service, cfg: &Config, api: &Slack, last: &mut String) -> Result<()> {
     let core = svc.core();
-    let mut bus = core.subscribe();
     let v = api
         .call("apps.connections.open", &api.app, &json!({}))
         .await?;
@@ -198,18 +167,12 @@ pub async fn run(svc: &Service, cfg: &Config, api: &Slack, last: &mut String) ->
                 match v["type"].as_str() {
                     Some("hello") => state(core, last, "connected").await,
                     Some("disconnect") => return Ok(()),
-                    _ => if let Some(r) = reply(&v) { heard(svc, cfg, api, r).await },
+                    _ => if let Some(r) = reply(&v) {
+                        let channel = r.channel.clone().unwrap_or_default();
+                        heard(svc, cfg, api, &channel, r).await
+                    },
                 }
             }
-            ev = bus.recv() => match ev {
-                Ok(ev) => if let Err(e) = on_event(core, cfg, api, &ev).await
-                    && !control::is_blocked(&e)
-                {
-                    tracing::warn!("chat: {e:#}");
-                },
-                Err(RecvError::Lagged(_)) => {}
-                Err(RecvError::Closed) => return Ok(()),
-            },
             _ = recheck.tick() => {
                 if Config::wanted(core).await?.as_ref() != Some(cfg) {
                     return Ok(());

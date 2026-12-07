@@ -1,4 +1,5 @@
-//! Chat threads that carry questions, and the replies taken (migration 0286).
+//! Chat threads that carry questions and runs, and the replies taken
+//! (migration 0286).
 
 use crate::{Store, now_ms};
 use anyhow::Result;
@@ -8,19 +9,22 @@ use sqlx::Row;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatThread {
-    /// "slack".
+    /// "slack", "discord", "teams", "google_chat".
     pub connector: String,
     pub channel: String,
-    /// The id of the thread's first message.
+    /// What the service calls the thread.
     pub thread: String,
+    /// The question it carries ...
     pub session_id: String,
     pub ask_id: String,
-    /// The issue or pull request shown in the thread, "" until there is one.
+    /// ... or the workflow run.
+    pub run_id: String,
+    /// The issue or pull request replies go to, "" until there is one.
     pub url: String,
     pub created_at: i64,
 }
 
-const COLS: &str = "connector, channel, thread, session_id, ask_id, url, created_at";
+const COLS: &str = "connector, channel, thread, session_id, ask_id, run_id, url, created_at";
 
 fn row(r: &sqlx::any::AnyRow) -> Result<ChatThread> {
     Ok(ChatThread {
@@ -29,6 +33,7 @@ fn row(r: &sqlx::any::AnyRow) -> Result<ChatThread> {
         thread: r.try_get("thread")?,
         session_id: r.try_get("session_id")?,
         ask_id: r.try_get("ask_id")?,
+        run_id: r.try_get("run_id")?,
         url: r.try_get("url")?,
         created_at: r.try_get("created_at")?,
     })
@@ -37,13 +42,14 @@ fn row(r: &sqlx::any::AnyRow) -> Result<ChatThread> {
 impl Store {
     pub async fn add_chat_thread(&self, t: &ChatThread) -> Result<()> {
         sqlx::query(self.sql(&format!(
-            "INSERT INTO chat_threads ({COLS}) VALUES (?, ?, ?, ?, ?, ?, ?)"
+            "INSERT INTO chat_threads ({COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
         )))
         .bind(&t.connector)
         .bind(&t.channel)
         .bind(&t.thread)
         .bind(&t.session_id)
         .bind(&t.ask_id)
+        .bind(&t.run_id)
         .bind(&t.url)
         .bind(now_ms())
         .execute(&self.pool)
@@ -51,34 +57,63 @@ impl Store {
         Ok(())
     }
 
-    pub async fn chat_thread(
-        &self,
-        connector: &str,
-        channel: &str,
-        thread: &str,
-    ) -> Result<Option<ChatThread>> {
-        let r = sqlx::query(self.sql(&format!(
-            "SELECT {COLS} FROM chat_threads WHERE connector = ? AND channel = ? AND thread = ?"
-        )))
-        .bind(connector)
-        .bind(channel)
-        .bind(thread)
-        .fetch_optional(&self.pool)
-        .await?;
+    async fn chat_thread_where(&self, cond: &str, args: &[&str]) -> Result<Option<ChatThread>> {
+        let sql = format!(
+            "SELECT {COLS} FROM chat_threads WHERE {cond} ORDER BY created_at DESC LIMIT 1"
+        );
+        let mut q = sqlx::query(self.sql(&sql));
+        for a in args {
+            q = q.bind(a.to_string());
+        }
+        let r = q.fetch_optional(&self.pool).await?;
         r.as_ref().map(row).transpose()
     }
 
-    /// The thread that carries a session's question.
-    pub async fn chat_thread_of(&self, session: &str, ask: &str) -> Result<Option<ChatThread>> {
-        let r = sqlx::query(self.sql(&format!(
-            "SELECT {COLS} FROM chat_threads WHERE session_id = ? AND ask_id = ? \
-             ORDER BY created_at DESC LIMIT 1"
-        )))
-        .bind(session)
-        .bind(ask)
-        .fetch_optional(&self.pool)
-        .await?;
-        r.as_ref().map(row).transpose()
+    /// The thread a message is in. Without a channel, the service's thread
+    /// ids are unique on their own.
+    pub async fn chat_thread(
+        &self,
+        connector: &str,
+        channel: Option<&str>,
+        thread: &str,
+    ) -> Result<Option<ChatThread>> {
+        match channel {
+            Some(c) => {
+                self.chat_thread_where(
+                    "connector = ? AND channel = ? AND thread = ?",
+                    &[connector, c, thread],
+                )
+                .await
+            }
+            None => {
+                self.chat_thread_where("connector = ? AND thread = ?", &[connector, thread])
+                    .await
+            }
+        }
+    }
+
+    /// The thread that carries a session's question on `connector`.
+    pub async fn chat_thread_of_ask(
+        &self,
+        connector: &str,
+        session: &str,
+        ask: &str,
+    ) -> Result<Option<ChatThread>> {
+        self.chat_thread_where(
+            "connector = ? AND session_id = ? AND ask_id = ?",
+            &[connector, session, ask],
+        )
+        .await
+    }
+
+    /// The thread that carries a run on `connector`.
+    pub async fn chat_thread_of_run(
+        &self,
+        connector: &str,
+        run: &str,
+    ) -> Result<Option<ChatThread>> {
+        self.chat_thread_where("connector = ? AND run_id = ?", &[connector, run])
+            .await
     }
 
     pub async fn set_chat_thread_url(&self, t: &ChatThread, url: &str) -> Result<()> {
@@ -94,24 +129,64 @@ impl Store {
         Ok(())
     }
 
-    /// Claims a message. False when it was taken before.
-    pub async fn take_chat_reply(
-        &self,
-        connector: &str,
-        channel: &str,
-        message: &str,
-    ) -> Result<bool> {
+    /// Claims a message (its id is unique on the service, or made so by the
+    /// caller). False when it was taken before.
+    pub async fn take_chat_reply(&self, connector: &str, message: &str) -> Result<bool> {
         let n = sqlx::query(self.sql(
-            "INSERT INTO chat_replies (connector, channel, message, taken_at) \
-             VALUES (?, ?, ?, ?) ON CONFLICT (connector, channel, message) DO NOTHING",
+            "INSERT INTO chat_replies (connector, message, taken_at) \
+             VALUES (?, ?, ?) ON CONFLICT (connector, message) DO NOTHING",
         ))
         .bind(connector)
-        .bind(channel)
         .bind(message)
         .bind(now_ms())
         .execute(&self.pool)
         .await?
         .rows_affected();
         Ok(n > 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn threads_are_found_by_what_they_carry() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open_sqlite(&dir.path().join("t.db")).await.unwrap();
+        let ask = ChatThread {
+            connector: "slack".into(),
+            channel: "C1".into(),
+            thread: "1.1".into(),
+            session_id: "s1".into(),
+            ask_id: "a1".into(),
+            ..Default::default()
+        };
+        let run = ChatThread {
+            channel: "C2".into(),
+            session_id: String::new(),
+            ask_id: String::new(),
+            run_id: "r1".into(),
+            ..ask.clone()
+        };
+        s.add_chat_thread(&ask).await.unwrap();
+        s.add_chat_thread(&run).await.unwrap();
+        // Slack's thread ids are unique per channel only.
+        let at = s.chat_thread("slack", Some("C2"), "1.1").await.unwrap();
+        assert_eq!(at.unwrap().run_id, "r1");
+        let of = s.chat_thread_of_ask("slack", "s1", "a1").await.unwrap();
+        assert_eq!(of.unwrap().channel, "C1");
+        assert!(
+            s.chat_thread_of_run("discord", "r1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        s.set_chat_thread_url(&run, "https://x/1").await.unwrap();
+        let of = s.chat_thread_of_run("slack", "r1").await.unwrap();
+        assert_eq!(of.unwrap().url, "https://x/1");
+        assert!(s.take_chat_reply("slack", "C1 2").await.unwrap());
+        assert!(!s.take_chat_reply("slack", "C1 2").await.unwrap());
+        assert!(s.take_chat_reply("discord", "C1 2").await.unwrap());
     }
 }

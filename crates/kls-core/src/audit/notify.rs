@@ -152,7 +152,8 @@ pub fn line(ev: &kls_store::Event) -> String {
     parts.join(" | ")
 }
 
-fn quiet_now(eff: &Effective, now: i64) -> bool {
+/// Whether quiet hours (or Mute) hold what nobody has to act on.
+pub fn quiet_now(eff: &Effective, now: i64) -> bool {
     if eff.notify_muted {
         return true;
     }

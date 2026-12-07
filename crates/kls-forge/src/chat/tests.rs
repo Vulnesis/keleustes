@@ -1,12 +1,18 @@
+use super::config::{people, routes};
+use super::post::{about, send};
 use super::*;
 use crate::LocalGh;
 use crate::fake::{FakeExec, FakeGh};
+use crate::sync::Authored;
 use futures::{SinkExt, StreamExt};
 use kls_core::belai::ExtrasUpdate;
+use kls_core::github::settings;
 use kls_store::belai::AskOption;
+use kls_store::belai::PendingAsk;
 use kls_store::github::{GhOrg, GhRepo};
 use kls_store::sessions::Session;
 use kls_vault::SecretString;
+use slack::Slack;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
@@ -54,14 +60,16 @@ fn said(p: &Posts) -> Vec<String> {
 
 fn cfg() -> Config {
     Config {
+        app: App::Slack,
         channel: "C1".into(),
+        routes: Default::default(),
         people: people("U1=Ana").unwrap(),
     }
 }
 
 fn says(user: &str, message: &str, text: &str) -> Reply {
     Reply {
-        channel: "C1".into(),
+        channel: Some("C1".into()),
         thread: "100.1".into(),
         message: message.into(),
         user: user.into(),
@@ -132,6 +140,34 @@ async fn asks(core: &Core, forge_url: &str) {
     core.session_extras_apply("n1", "s1", up).await.unwrap();
 }
 
+/// Puts what the bus would carry through the posting path.
+async fn tell(
+    core: &Core,
+    cfg: &Config,
+    api: &dyn Poster,
+    kind: &str,
+    subject: &str,
+    data: Value,
+) -> Result<()> {
+    let ev = kls_store::Event {
+        id: 0,
+        at: 0,
+        kind: kind.into(),
+        subject: subject.into(),
+        data_json: data.to_string(),
+    };
+    assert!(post::wants(kind));
+    match about(core, cfg, &ev).await? {
+        Some(m) => send(core, cfg, api, m).await,
+        None => Ok(()),
+    }
+}
+
+async fn post_question(core: &Core, cfg: &Config, api: &dyn Poster) -> Result<()> {
+    let kind = kls_core::belai::kinds::SESSION_EXTRAS;
+    tell(core, cfg, api, kind, "s1", json!({ "ask": "a1" })).await
+}
+
 async fn answers(core: &Core) -> Vec<Value> {
     let items = core.store().inbox_items("s1", 50).await.unwrap();
     items
@@ -149,6 +185,15 @@ fn people_are_ids_with_names() {
     for bad in ["U1", "U1=", "=Ana", "@ana=Ana"] {
         assert!(people(bad).is_err(), "{bad}");
     }
+    let c = Config {
+        routes: routes("failed=C2, notify=off").unwrap(),
+        ..cfg()
+    };
+    let to = |t| c.channel_for(t);
+    assert_eq!(to(Topic::Question), Some("C1"));
+    assert_eq!(to(Topic::Failed), Some("C2"));
+    assert_eq!((to(Topic::Notify), to(Topic::Finished)), (None, None));
+    assert!(routes("broken=C1").is_err());
 }
 
 #[test]
@@ -180,7 +225,7 @@ async fn a_listed_person_answers_once_and_the_issue_keeps_the_record() {
     let (api, posts) = web_api(String::new()).await;
     asks(core, ISSUE).await;
     for _ in 0..2 {
-        post_question(core, &cfg(), &api, "s1", "a1").await.unwrap();
+        post_question(core, &cfg(), &api).await.unwrap();
     }
     let p = said(&posts);
     assert_eq!(p.len(), 2, "{p:?}");
@@ -190,7 +235,7 @@ async fn a_listed_person_answers_once_and_the_issue_keeps_the_record() {
 
     // Someone not listed, another channel, another thread: nothing happens.
     let mut elsewhere = says("U1", "3", "Allow once");
-    elsewhere.channel = "C2".into();
+    elsewhere.channel = Some("C2".into());
     let mut other = says("U1", "3", "Allow once");
     other.thread = "9.9".into();
     for r in [says("U9", "2", "Allow once"), elsewhere, other] {
@@ -237,10 +282,10 @@ async fn later_replies_are_comments_and_a_stopped_factory_takes_none() {
     let (api, posts) = web_api(String::new()).await;
     core.set_factory_stopped(true, "test").await.unwrap();
     asks(core, ISSUE).await;
-    let e = post_question(core, &cfg(), &api, "s1", "a1").await;
+    let e = post_question(core, &cfg(), &api).await;
     assert!(control::is_blocked(&e.unwrap_err()) && said(&posts).is_empty());
     core.set_factory_stopped(false, "").await.unwrap();
-    post_question(core, &cfg(), &api, "s1", "a1").await.unwrap();
+    post_question(core, &cfg(), &api).await.unwrap();
 
     core.set_factory_stopped(true, "test").await.unwrap();
     let e = take(&svc, &cfg(), &says("U1", "1", "yes")).await;
@@ -260,6 +305,159 @@ async fn later_replies_are_comments_and_a_stopped_factory_takes_none() {
     assert!(!own.await);
 }
 
+async fn run(core: &Core, id: &str, dry_run: bool) {
+    // The first call adds it, later ones change nothing.
+    let w = kls_store::engine::Workflow {
+        id: "w1".into(),
+        slug: "nightly".into(),
+        name: "nightly".into(),
+        status: "published".into(),
+        origin: "user".into(),
+        ..Default::default()
+    };
+    let v = kls_store::engine::WorkflowVersion {
+        workflow_id: "w1".into(),
+        version: 1,
+        ..Default::default()
+    };
+    core.store().insert_workflow(&w, &v).await.unwrap();
+    let r = kls_store::engine::Run {
+        id: id.into(),
+        workflow_id: "w1".into(),
+        trigger_kind: "manual".into(),
+        repo: "acme/api".into(),
+        status: "running".into(),
+        dry_run,
+        ..Default::default()
+    };
+    core.store().insert_run(&r).await.unwrap();
+}
+
+async fn step(core: &Core, run: &str, id: &str, url: &str) {
+    let st = kls_store::engine::RunStep {
+        id: id.into(),
+        run_id: run.into(),
+        node_id: id.into(),
+        node_type: "github".into(),
+        status: "succeeded".into(),
+        details_json: json!({ "url": url }).to_string(),
+        attempt: 1,
+        ..Default::default()
+    };
+    core.store().insert_step(&st).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_run_keeps_one_thread_and_replies_go_to_its_issue() {
+    use kls_core::engine::kinds as k;
+    let (svc, gh, _dir) = setup().await;
+    let core = svc.core();
+    let (api, posts) = web_api(String::new()).await;
+    let cfg = Config {
+        routes: routes("approval=C2").unwrap(),
+        ..cfg()
+    };
+    run(core, "r1", false).await;
+    run(core, "dry", true).await;
+    step(core, "r1", "st1", "https://github.com/acme/api/pull/8").await;
+    let done = json!({ "status": "succeeded", "reason": "" });
+    // Nobody has to look yet, or ever: no thread.
+    let on = async |kind, id, data| tell(core, &cfg, &api, kind, id, data).await.unwrap();
+    on(
+        k::RUN_STEP,
+        "r1",
+        json!({ "stepId": "st1", "status": "succeeded" }),
+    )
+    .await;
+    on(k::RUN_FINISHED, "r1", done.clone()).await;
+    on(k::RUN_NOTIFY, "dry", json!({ "message": "hi" })).await;
+    assert!(said(&posts).is_empty());
+
+    let wait = json!({ "runId": "r1", "title": "Deploy" });
+    on(k::APPROVAL_REQUESTED, "ap1", wait).await;
+    step(core, "r1", "st2", ISSUE).await;
+    on(
+        k::RUN_STEP,
+        "r1",
+        json!({ "stepId": "st2", "status": "succeeded" }),
+    )
+    .await;
+    on(k::RUN_FINISHED, "r1", done).await;
+    let p = said(&posts);
+    assert_eq!(
+        p[0],
+        "Run of nightly in acme/api\nWaiting for approval in Keleustes: Deploy"
+    );
+    assert_eq!(
+        p[1..],
+        [
+            "https://github.com/acme/api/pull/8",
+            ISSUE,
+            "Finished: succeeded"
+        ]
+    );
+    for (i, (_, b)) in posts.lock().unwrap().iter().enumerate() {
+        assert_eq!(b["channel"], "C2");
+        assert_eq!(b["thread_ts"].is_null(), i == 0);
+    }
+
+    // The issue, not the pull request; and its triggers may act on it.
+    let mut r = says("U1", "1", "use the old schema");
+    r.channel = Some("C2".into());
+    let say = take(&svc, &cfg, &r).await.unwrap().unwrap();
+    assert_eq!(
+        (say, gh.count("POST", COMMENTS)),
+        (format!("Added to {ISSUE}#c55"), 1)
+    );
+
+    // A failure in quiet hours waits in Keleustes; an approval does not.
+    run(core, "r2", false).await;
+    let muted = kls_core::audit::config::keys::NOTIFY_MUTED;
+    core.store().set_setting(muted, "true").await.unwrap();
+    let n = said(&posts).len();
+    on(
+        k::RUN_FINISHED,
+        "r2",
+        json!({ "status": "failed", "reason": "x" }),
+    )
+    .await;
+    assert_eq!(said(&posts).len(), n);
+    on(
+        k::APPROVAL_REQUESTED,
+        "ap2",
+        json!({ "runId": "r2", "title": "Go" }),
+    )
+    .await;
+    assert_eq!(said(&posts).len(), n + 1);
+    let mut r = says("U1", "2", "why?");
+    r.channel = Some("C2".into());
+    r.thread = format!("100.{}", n + 1);
+    let say = take(&svc, &cfg, &r).await.unwrap().unwrap();
+    assert!(say.contains("no issue or pull request yet"), "{say}");
+}
+
+#[test]
+fn issue_links_of_every_forge() {
+    let t = |u: &str| take::target(u).map(|(h, p, n)| format!("{h} {p} {n}"));
+    for (url, want) in [
+        (ISSUE, "github.com acme/api 7"),
+        ("https://codeberg.org/a/b/pulls/3#c", "codeberg.org a/b 3"),
+        (
+            "https://GitLab.com/g/sub/p/-/merge_requests/4",
+            "gitlab.com g/sub/p 4",
+        ),
+    ] {
+        assert_eq!(t(url).as_deref(), Some(want));
+    }
+    for no in [
+        "http://github.com/a/b/issues/1",
+        "https://github.com/a/issues/1",
+        "https://x/a/b/c/1",
+    ] {
+        assert_eq!(t(no), None, "{no}");
+    }
+}
+
 /// The whole round trip over a real socket.
 #[tokio::test]
 async fn a_question_goes_out_and_its_reply_comes_back() {
@@ -276,8 +474,9 @@ async fn a_question_goes_out_and_its_reply_comes_back() {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let socket = format!("ws://{}/link?ticket=t", l.local_addr().unwrap());
     let (api, posts) = web_api(socket).await;
+    let api = Arc::new(api);
     let client = {
-        let svc = svc.clone();
+        let (svc, cfg, api) = (svc.clone(), cfg.clone(), api.clone());
         tokio::spawn(async move {
             let mut last = String::new();
             let r = slack::run(&svc, &cfg, &api, &mut last).await;
@@ -299,7 +498,7 @@ async fn a_question_goes_out_and_its_reply_comes_back() {
         panic!("{n} posts expected, got {:?}", said(&posts));
     };
     asks(&core, "").await;
-    until(1).await;
+    post_question(&core, &cfg, api.as_ref()).await.unwrap();
     assert_eq!(posts.lock().unwrap()[0].0, "Bearer xoxb-1");
     let event = json!({ "type": "message", "channel": "C1", "user": "U1", "ts": "5",
                         "thread_ts": "100.1", "text": "Allow once" });
