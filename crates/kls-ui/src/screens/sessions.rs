@@ -15,9 +15,9 @@ use kls_core::DispatchSpec;
 use kls_core::belai::{Accepts, PendingAsk, SessionExtras};
 use kls_core::gateway::McpBinding;
 use kls_core::sessions::catalog::{self, Row};
-use kls_core::sessions::purge;
 use kls_core::sessions::start::StartFields;
 use kls_core::sessions::{Dispatch, Entry, InboxBody, InboxItem, Session, SessionQuery};
+use kls_core::sessions::{original, purge};
 use kls_store::native::NativeSession;
 use kls_store::{Node, now_ms};
 use std::collections::{HashMap, HashSet};
@@ -47,6 +47,8 @@ struct ListData {
     crews: Arc<Vec<(String, String)>>,
     /// Node id to why its sessions cannot be deleted there now.
     no_delete: Arc<HashMap<String, String>>,
+    /// Native key to what becomes of it after a teleport that removes it.
+    originals: Arc<HashMap<String, String>>,
 }
 
 #[derive(Clone, Default)]
@@ -457,7 +459,9 @@ async fn load_list(core: kls_core::Core, per_host: i64) -> anyhow::Result<ListDa
     // Brokers serve models; they never run sessions.
     nodes.retain(|n| n.kind == "node");
     let mut no_delete = HashMap::new();
+    let mut originals = HashMap::new();
     for n in &nodes {
+        originals.extend(original::notes(&core, &n.id).await?);
         if let Some(why) = purge::blocked(&core, &n.id).await? {
             no_delete.insert(n.id.clone(), why);
         }
@@ -470,6 +474,7 @@ async fn load_list(core: kls_core::Core, per_host: i64) -> anyhow::Result<ListDa
         online: Arc::new(online),
         crews: Arc::new(crews),
         no_delete: Arc::new(no_delete),
+        originals: Arc::new(originals),
     })
 }
 
@@ -828,7 +833,7 @@ impl Screen {
 
         self.new_dialog(ui.ctx(), model, &data);
         self.native
-            .dialogs_ui(ui.ctx(), model, &data.rows, &data.nodes);
+            .dialogs_ui(ui.ctx(), model, &data.rows, &data.nodes, &data.no_delete);
         if let Some(mut d) = self.delete.take() {
             match d.ui(ui.ctx(), model) {
                 None => self.delete = Some(d),
@@ -1153,6 +1158,9 @@ impl Screen {
                 if !n.refusal.is_empty() {
                     ui.label(RichText::new(&n.refusal).color(p.muted));
                 }
+                if let Some(note) = data.originals.get(&n.key) {
+                    ui.label(icons::label(icons::ROCKET, note));
+                }
                 ui.add_space(10.0);
                 if let Some(node) = data.nodes.iter().find(|x| x.id == n.node_id) {
                     ui.horizontal(|ui| self.native.actions_ui(ui, model, n, node));
@@ -1396,6 +1404,10 @@ impl Screen {
                 }
                 if open {
                     self.git_strip_ui(ui, model, data, &s, detail.extras.as_ref());
+                }
+                let note = row.native.as_ref().and_then(|n| data.originals.get(&n.key));
+                if let Some(note) = note {
+                    ui.label(icons::label(icons::ROCKET, note));
                 }
                 if !detail.context.is_empty() {
                     let label = icons::label(icons::TREE_STRUCTURE, "Factory");

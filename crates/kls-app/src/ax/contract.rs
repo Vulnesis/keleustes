@@ -272,7 +272,7 @@ fn data_doc(verb: &str) -> &'static str {
             "{nodeId, sessionId, key, deleted, recordOnly, files: [{path, size, files}], steps: [{argv}], notes}; deleted is false without --yes, and nothing was removed"
         }
         "sessions adopt" => {
-            "{adoptionId, dispatchId, teleportId}: resume/follow queue a session dispatch; teleport asks the source for a bundle and the target continues it once stored"
+            "{adoptionId, dispatchId, teleportId, teleportStatus, removes: {files, steps, notes}|null}: resume/follow queue a session dispatch; teleport asks the source for a bundle and the target continues it once stored; removes is what --remove-original deletes after that"
         }
         "sessions migrate" => {
             "{adoptionId, dispatchId, harness, mode}: the node converts a copy and continues it in harness; the original stays"

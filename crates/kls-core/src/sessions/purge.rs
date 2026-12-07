@@ -132,6 +132,22 @@ pub async fn blocked(core: &Core, node_id: &str) -> Result<Option<String>> {
     })
 }
 
+/// The host did not answer in time; it may still do what it was asked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoAnswer {
+    action: String,
+    state: String,
+}
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (id, state) = (&self.action, &self.state);
+        write!(f, "the host has not answered yet (action {id}, {state})")
+    }
+}
+
+impl std::error::Error for NoAnswer {}
+
 async fn settled(core: &Core, id: &str, wait: Duration) -> Result<HostActionRow> {
     let deadline = tokio::time::Instant::now() + wait;
     loop {
@@ -147,7 +163,11 @@ async fn settled(core: &Core, id: &str, wait: Duration) -> Result<HostActionRow>
             bail!("{}", if r.error.is_empty() { r.state } else { r.error });
         }
         if tokio::time::Instant::now() >= deadline {
-            bail!("the host has not answered yet (action {id}, {})", r.state);
+            return Err(NoAnswer {
+                action: id.into(),
+                state: r.state,
+            }
+            .into());
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }

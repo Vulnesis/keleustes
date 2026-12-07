@@ -257,7 +257,7 @@ impl Dialog {
     }
 }
 
-fn preview_ui(ui: &mut egui::Ui, pre: &Preview) {
+pub(super) fn preview_ui(ui: &mut egui::Ui, pre: &Preview) {
     let p = palette(ui.ctx());
     ui.label("This is deleted from the host and cannot be undone:");
     ui.add_space(4.0);

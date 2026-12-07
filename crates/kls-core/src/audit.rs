@@ -727,6 +727,31 @@ impl Core {
         if let Some(s) = &session
             && s.kind == "harness"
         {
+            // Once it has ended, its files are a native session of its host,
+            // which moves to the same directory on the target.
+            if let Ok(t) = crate::sessions::purge::target_of(self, session_id).await
+                && let Some(n) = self
+                    .store()
+                    .native_session(&t.node_id, &t.native_key)
+                    .await?
+            {
+                let got = self
+                    .adopt_native(&crate::native::AdoptRequest {
+                        node_id: n.node_id,
+                        key: n.key,
+                        action: "teleport".into(),
+                        target_node: to_node.into(),
+                        target_cwd: n.cwd,
+                        actor: "owner".into(),
+                        ..Default::default()
+                    })
+                    .await?;
+                return self
+                    .store()
+                    .teleport(&got.teleport_id)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("the teleport vanished"));
+            }
             return Err(self
                 .teleport_refuse_harness(session_id, from_node, to_node, "owner")
                 .await);
@@ -835,6 +860,7 @@ impl Core {
             let t2 = t.clone();
             let (native_key, dst_cwd) = (meta.key.clone(), meta.dst_cwd.clone());
             let confirm = meta.confirm_uncertain;
+            let sidecars = meta.sidecars;
             tokio::spawn(async move {
                 // belai's native form: nativeKey in place of sessionId.
                 let mut payload = json!({ "task": "teleport_upload", "teleportId": t2.id,
@@ -843,6 +869,10 @@ impl Core {
                 if confirm {
                     // The owner's confirmation that an uncertain session ended.
                     payload["nativeConfirm"] = json!("uncertain");
+                }
+                if sidecars {
+                    // Both hosts know the files beside the transcript.
+                    payload["sidecars"] = json!(true);
                 }
                 let r = g
                     .job(

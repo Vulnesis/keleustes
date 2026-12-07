@@ -19,6 +19,8 @@ pub mod axes;
 pub mod catalog;
 /// Run step, budgets, PR checks, cards and todo around a session (WP5).
 pub mod context;
+/// Removing the original of a teleported session once the target continued it.
+pub mod original;
 /// How a session ended, and role-manager decisions in transcripts (WP5).
 pub mod outcome;
 /// Deleting a session from its host and from here, and scanning hosts now.

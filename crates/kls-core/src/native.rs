@@ -45,6 +45,9 @@ pub mod kinds {
     pub const NATIVE_REFUSED: &str = "native.refused";
     /// A native bundle was stored and the target asked to take it.
     pub const NATIVE_TELEPORT: &str = "native.teleport";
+    /// The original of a teleport can go, was removed or was kept (`outcome`,
+    /// `reason`).
+    pub const NATIVE_ORIGINAL: &str = "native.original";
     pub const PREFIXES: [&str; 1] = ["native."];
 }
 
@@ -63,6 +66,11 @@ pub const OPT_MIGRATE_MODE: &str = "migrate_mode";
 pub const FEATURE: &str = "native_adopt";
 /// The dispatch feature a host lists when it takes `native_adopt` "migrate".
 pub const FEATURE_MIGRATE: &str = "native_migrate";
+/// The dispatch feature a host lists when its native bundles carry, and it
+/// takes, the files a session keeps beside its transcript ([`SIDECARS`]).
+pub const FEATURE_SIDECARS: &str = "native_sidecars";
+/// The bundle file those travel in.
+pub const SIDECARS: &str = "sidecars.tar";
 /// The session mode belai upserts a follow mirror with.
 pub const FOLLOW_MODE: &str = "follow";
 
@@ -149,6 +157,10 @@ pub struct AdoptRequest {
     /// [`MODE_HISTORY`] or [`MODE_SUMMARY`].
     pub target_harness: String,
     pub mode: String,
+    /// teleport: the delete preview the owner approved, to remove the original
+    /// once the target has continued it ([`crate::sessions::original`]).
+    /// Empty keeps it.
+    pub remove_preview: String,
     /// Who asked: "owner", "owner:cli".
     pub actor: String,
     /// The owner confirmed that a session reported "uncertain" is not
@@ -190,6 +202,10 @@ pub struct TeleportNative {
     /// file, or "rows" for a sqlite dialect), for the `native.teleport` audit.
     /// The target checks the bundle against the same list before importing.
     pub files: Vec<NativeFileRef>,
+    /// Both hosts take [`SIDECARS`]: the source is asked to add them.
+    pub sidecars: bool,
+    /// The original goes once the target has continued it.
+    pub removal: Option<crate::sessions::original::Removal>,
 }
 
 /// One part of a native bundle as its upload header names it.
@@ -469,7 +485,7 @@ pub fn native_teleport_key(session_id: &str) -> Option<&str> {
 }
 
 impl Core {
-    async fn native_audit(
+    pub(crate) async fn native_audit(
         &self,
         event: &str,
         msg: String,
@@ -633,6 +649,27 @@ impl Core {
         {
             return Err(self.native_refuse(&req, &row.harness, why).await);
         }
+        let mut removal = None;
+        if !req.remove_preview.is_empty() {
+            use crate::sessions::original;
+            let got = match &target {
+                None => Err(anyhow::anyhow!("only a teleport removes the original")),
+                Some(t) => match original::blocked(self, &source, t).await {
+                    Ok(None) => {
+                        original::approved(self, &req.node_id, &req.key, &req.remove_preview).await
+                    }
+                    Ok(Some(why)) => Err(anyhow::anyhow!(why)),
+                    Err(e) => Err(e),
+                },
+            };
+            match got {
+                Ok(r) => removal = Some(r),
+                Err(e) => {
+                    let why = format!("the original cannot be removed: {e:#}");
+                    return Err(self.native_refuse(&req, &row.harness, why).await);
+                }
+            }
+        }
         let uncertain = row.live == "uncertain";
         let adoption_id = uuid::Uuid::now_v7().to_string();
         let mut origin = json!({"actor": req.actor, "adoptionId": adoption_id});
@@ -702,6 +739,11 @@ impl Core {
                     schema_version: String::new(),
                     confirm_uncertain: uncertain && req.confirm_uncertain,
                     files: Vec::new(),
+                    sidecars: target
+                        .iter()
+                        .chain([&source])
+                        .all(|n| n.host.capabilities.takes_feature(FEATURE_SIDECARS)),
+                    removal: removal.clone(),
                 };
                 let t = match self
                     .teleport_request_native(&req.node_id, &req.target_node, &row, &meta)
@@ -728,6 +770,7 @@ impl Core {
                    "live": row.live, "confirmedUncertain": uncertain && req.confirm_uncertain,
                    "targetNode": req.target_node, "targetCwd": dir,
                    "targetHarness": req.target_harness, "mode": req.mode,
+                   "removeOriginal": removal.is_some(),
                    "dispatchId": out.dispatch_id, "teleportId": out.teleport_id,
                    "adoptionId": adoption_id, "origin": origin, "outcome": adoption.outcome}),
             &req.node_id,

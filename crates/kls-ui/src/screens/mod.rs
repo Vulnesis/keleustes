@@ -30,6 +30,7 @@ pub mod routing;
 pub mod runs;
 pub mod session_delete;
 pub mod session_migrate;
+pub mod session_teleport;
 pub mod sessions;
 pub mod settings;
 pub mod templates;

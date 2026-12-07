@@ -1024,3 +1024,170 @@ async fn an_uncertain_teleport_needs_and_carries_the_owners_confirmation() {
         e.message()
     );
 }
+
+/// The source's answer to the delete that waits for it.
+async fn answer_delete(core: &Core, node: &str, dry: bool) {
+    use kls_core::hosts::{Update, apply_update};
+    for _ in 0..500 {
+        let rows = core.store().host_actions(node, 50).await.unwrap();
+        if let Some(r) = rows.iter().find(|r| r.dry_run == dry && !r.settled()) {
+            let u = Update {
+                action_id: r.id.clone(),
+                seq: 1,
+                state: "done".into(),
+                preview_json: if dry { r#"{"files":[]}"# } else { "" }.into(),
+                preview_sha256: if dry { "p1" } else { "" }.into(),
+                ..Default::default()
+            };
+            apply_update(core, node, u).await.unwrap();
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("no delete was asked for (dry run: {dry})");
+}
+
+#[tokio::test]
+async fn an_ended_harness_session_moves_whole_and_its_original_goes_after_it_resumed() {
+    use kls_core::hosts::{HostManage, Inventory, KINDS, Origin, report_inventory};
+    use kls_core::sessions::purge;
+    let h = start().await;
+    let features = ["native_adopt", "native_sidecars"];
+    let a = join_with(&h, "a", true, &features, &["claude-code"]).await;
+    let b = join_with(&h, "b", true, &features, &["claude-code"]).await;
+    let (atx, mut adown) = a.link().await;
+    let (_btx, mut bdown) = b.link().await;
+    let core = h.core().clone();
+    let inv = Inventory {
+        manage: HostManage {
+            host_actions: KINDS.iter().map(|(k, _)| k.to_string()).collect(),
+            manage_level: "config".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    report_inventory(&core, &a.id, &inv).await.unwrap();
+    let rows = vec![native('a', "idle")];
+    report(&core, &atx, &a.id, frame(true, rows, vec![]), 1).await;
+
+    // belai ran it on a: its record teleports once it has ended.
+    a.sessions()
+        .upsert(pb::SessionUpsert {
+            session_id: "hs".into(),
+            kind: "harness".into(),
+            state: "live".into(),
+            harness: "claude-code".into(),
+            provider: "claude-code".into(),
+            harness_session_id: "0b7ea".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let e = core.teleport_request("hs", &a.id, &b.id).await.unwrap_err();
+    assert!(e.to_string().contains("cannot be teleported"), "{e}");
+    core.session_end(&a.id, "hs", 1, "done").await.unwrap();
+    let t = core.teleport_request("hs", &a.id, &b.id).await.unwrap();
+    let job = next_job(&mut adown).await;
+    let payload: serde_json::Value = serde_json::from_str(&job.payload_json).unwrap();
+    assert_eq!(payload["teleportId"], t.id.as_str());
+    assert_eq!(payload["nativeKey"], key('a').as_str());
+    assert_eq!(payload["dstCwd"], "/work/api");
+    assert_eq!(payload["sidecars"], true);
+
+    // Again, with the removal of the original approved.
+    let target = purge::target_of_native(&core, &a.id, &key('a'))
+        .await
+        .unwrap();
+    assert_eq!(target.session_id, "hs");
+    let (p, ()) = tokio::join!(
+        purge::preview(
+            &core,
+            &target,
+            false,
+            Origin::fleet("sessions"),
+            purge::WAIT
+        ),
+        answer_delete(&core, &a.id, true)
+    );
+    let mut req = adopt(&a.id, 'a', "teleport");
+    req.target_node = b.id.clone();
+    req.target_cwd = "/work/api".into();
+    req.remove_preview = p.unwrap().action_id;
+    let got = core.adopt_native(&req).await.unwrap();
+    let _ = next_job(&mut adown).await;
+    let body = b"bundle".to_vec();
+    let file = |name: &str| pb::NativeBundleFile {
+        name: name.into(),
+        sha256: "ab".repeat(32),
+        size: 3,
+    };
+    let header = pb::TeleportHeader {
+        from_node: a.id.clone(),
+        to_node: b.id.clone(),
+        size: body.len() as i64,
+        sha256: sha(&body),
+        native: Some(pb::NativeBundleMeta {
+            harness: "claude-code".into(),
+            format: "jsonl-claude".into(),
+            native_id: "0b7ea".into(),
+            key: key('a'),
+            files: vec![file("0b7ea.jsonl"), file("sidecars.tar")],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    a.teleport()
+        .upload(tokio_stream::iter(upload_parts(
+            &got.teleport_id,
+            header,
+            &body,
+        )))
+        .await
+        .unwrap();
+    let d = next_dispatch(&mut bdown).await;
+    b.sessions()
+        .upsert(pb::SessionUpsert {
+            session_id: "moved".into(),
+            dispatch_id: d.id.clone(),
+            kind: "harness".into(),
+            state: "live".into(),
+            harness: "claude-code".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(core.store().host_actions(&a.id, 50).await.unwrap().len(), 1);
+    b.sessions()
+        .append(pb::SessionEntries {
+            session_id: "moved".into(),
+            entries: vec![pb::Entry {
+                role: "system".into(),
+                text: "continuity verified: session_id".into(),
+                meta_json: r#"{"type":"system","id":"harness_continuity","meta":{"own":"harness_continuity","nativeId":"0b7ea"}}"#.into(),
+                ..Default::default()
+            }],
+        })
+        .await
+        .unwrap();
+    answer_delete(&core, &a.id, true).await;
+    answer_delete(&core, &a.id, false).await;
+    for _ in 0..500 {
+        if ledger_has(
+            &core,
+            "original of a teleported claude-code session removed",
+        )
+        .await
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(ledger_has(&core, "claude-code session removed").await);
+    assert!(rows_gone(&core, &a.id).await);
+    assert!(core.store().session("hs").await.unwrap().is_none());
+    assert!(core.store().session("moved").await.unwrap().is_some());
+}
+
+async fn rows_gone(core: &Core, node: &str) -> bool {
+    rows(core, node).await.is_empty()
+}

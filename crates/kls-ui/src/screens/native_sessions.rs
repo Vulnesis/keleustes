@@ -7,7 +7,7 @@
 //! sessions recorded here.
 
 use crate::model::{Model, Notice};
-use crate::screens::session_migrate;
+use crate::screens::{session_migrate, session_teleport};
 use crate::theme::{Palette, palette};
 use crate::{fmt, icons, kit, theme};
 use egui::RichText;
@@ -15,6 +15,7 @@ use kls_core::native::{AdoptAction, AdoptRequest, UNCERTAIN_REFUSAL, refusal};
 use kls_core::sessions::catalog::Row;
 use kls_store::native::NativeSession;
 use kls_store::{Node, now_ms};
+use std::collections::HashMap;
 
 /// The age filter.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -72,16 +73,6 @@ pub fn title_text(r: &NativeSession) -> String {
     }
 }
 
-/// A teleport being set up: the session and the picked target.
-#[derive(Clone, Default)]
-struct TeleportPick {
-    node_id: String,
-    key: String,
-    target: String,
-    dir: String,
-    confirm_uncertain: bool,
-}
-
 /// An uncertain session the owner is asked about before it is continued.
 #[derive(Clone)]
 struct Confirm {
@@ -129,7 +120,7 @@ pub fn facts_ui(ui: &mut egui::Ui, r: &NativeSession, node: &str) {
 /// The actions on a native session and the dialogs they open.
 #[derive(Default)]
 pub struct NativeActions {
-    teleport: Option<TeleportPick>,
+    teleport: Option<session_teleport::Pick>,
     migrate: Option<session_migrate::Pick>,
     confirm: Option<Confirm>,
 }
@@ -152,11 +143,48 @@ fn adopt(model: &Model, req: AdoptRequest) {
 }
 
 impl NativeActions {
-    /// The dialogs the actions opened.
-    pub fn dialogs_ui(&mut self, ctx: &egui::Context, model: &Model, rows: &[Row], nodes: &[Node]) {
-        self.teleport_dialog(ctx, model, rows, nodes);
+    /// The dialogs the actions opened. `no_delete`: node id to why its
+    /// sessions cannot be deleted there.
+    pub fn dialogs_ui(
+        &mut self,
+        ctx: &egui::Context,
+        model: &Model,
+        rows: &[Row],
+        nodes: &[Node],
+        no_delete: &HashMap<String, String>,
+    ) {
+        self.teleport_dialog(ctx, model, rows, nodes, no_delete);
         self.migrate_dialog(ctx, model, rows, nodes);
         self.confirm_dialog(ctx, model);
+    }
+
+    fn teleport_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        model: &Model,
+        rows: &[Row],
+        nodes: &[Node],
+        no_delete: &HashMap<String, String>,
+    ) {
+        let Some(t) = self.teleport.as_mut() else {
+            return;
+        };
+        let row = rows
+            .iter()
+            .filter_map(|r| r.native.as_ref())
+            .find(|r| r.node_id == t.node_id && r.key == t.key);
+        let done = match row {
+            Some(row) if nodes.iter().any(|n| n.id == t.node_id) => {
+                t.ui(ctx, model, &title_text(row), row, nodes, no_delete)
+            }
+            _ => Some(None),
+        };
+        if let Some(req) = done {
+            self.teleport = None;
+            if let Some(req) = req {
+                adopt(model, req);
+            }
+        }
     }
 
     fn migrate_dialog(&mut self, ctx: &egui::Context, model: &Model, rows: &[Row], nodes: &[Node]) {
@@ -209,12 +237,7 @@ impl NativeActions {
             b.clone().on_disabled_hover_text(why);
         }
         if b.clicked() {
-            self.teleport = Some(TeleportPick {
-                node_id: r.node_id.clone(),
-                key: r.key.clone(),
-                confirm_uncertain: false,
-                ..Default::default()
-            });
+            self.teleport = Some(session_teleport::Pick::new(r));
         }
         if r.live != "idle" {
             let why = refusal(r, AdoptAction::Follow, false, node, None);
@@ -291,125 +314,6 @@ impl NativeActions {
             });
         if !open || done {
             self.confirm = None;
-        }
-    }
-
-    fn teleport_dialog(
-        &mut self,
-        ctx: &egui::Context,
-        model: &Model,
-        rows: &[Row],
-        nodes: &[Node],
-    ) {
-        let Some(t) = self.teleport.as_mut() else {
-            return;
-        };
-        let (Some(row), Some(src)) = (
-            rows.iter()
-                .filter_map(|r| r.native.as_ref())
-                .find(|r| r.node_id == t.node_id && r.key == t.key),
-            nodes.iter().find(|n| n.id == t.node_id),
-        ) else {
-            self.teleport = None;
-            return;
-        };
-        let mut open = true;
-        let mut done = false;
-        egui::Window::new("Teleport a native session")
-            .collapsible(false)
-            .resizable(false)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.label(RichText::new(title_text(row)).strong());
-                ui.label(RichText::new(format!("{} · {}", row.harness, row.cwd)).small());
-                ui.add_space(6.0);
-                let targets: Vec<&Node> = nodes
-                    .iter()
-                    .filter(|n| n.id != src.id && n.revoked_at.is_none())
-                    .collect();
-                let label = targets
-                    .iter()
-                    .find(|n| n.id == t.target)
-                    .map(|n| n.name.clone())
-                    .unwrap_or_else(|| "pick a node".into());
-                ui.horizontal(|ui| {
-                    kit::field_label(ui, &icons::label(icons::HARD_DRIVES, "To"));
-                    egui::ComboBox::from_id_salt("native_tp_node")
-                        .selected_text(label)
-                        .show_ui(ui, |ui| {
-                            for n in &targets {
-                                if ui.selectable_label(t.target == n.id, &n.name).clicked() {
-                                    t.target = n.id.clone();
-                                    t.dir.clear();
-                                }
-                            }
-                        });
-                });
-                let target = targets.iter().find(|n| n.id == t.target).copied();
-                if let Some(tn) = target {
-                    ui.horizontal(|ui| {
-                        kit::field_label(ui, &icons::label(icons::FOLDER, "Directory"));
-                        let sel = if t.dir.is_empty() {
-                            "pick a trusted directory".to_string()
-                        } else {
-                            t.dir.clone()
-                        };
-                        egui::ComboBox::from_id_salt("native_tp_dir")
-                            .selected_text(sel)
-                            .show_ui(ui, |ui| {
-                                for d in &tn.host.trusted_dirs {
-                                    ui.selectable_value(&mut t.dir, d.clone(), d);
-                                }
-                            });
-                    });
-                }
-                if row.live == "uncertain" {
-                    ui.checkbox(
-                        &mut t.confirm_uncertain,
-                        "It may still be running: I know it has ended",
-                    );
-                }
-                let why = match target {
-                    None => Some("pick a node".to_string()),
-                    Some(tn) => refusal(
-                        row,
-                        AdoptAction::Teleport,
-                        t.confirm_uncertain,
-                        src,
-                        Some((tn, &t.dir)),
-                    ),
-                };
-                ui.horizontal(|ui| {
-                    let b = ui.add_enabled(
-                        why.is_none(),
-                        egui::Button::new(icons::label(icons::ROCKET, "Teleport")),
-                    );
-                    if let Some(why) = &why {
-                        b.clone().on_disabled_hover_text(why);
-                    }
-                    if b.clicked() {
-                        adopt(
-                            model,
-                            AdoptRequest {
-                                node_id: t.node_id.clone(),
-                                key: t.key.clone(),
-                                action: "teleport".into(),
-                                target_node: t.target.clone(),
-                                target_cwd: t.dir.clone(),
-                                actor: "owner".into(),
-                                confirm_uncertain: t.confirm_uncertain,
-                                ..Default::default()
-                            },
-                        );
-                        done = true;
-                    }
-                    if kit::ghost_button(ui, "Cancel").clicked() {
-                        done = true;
-                    }
-                });
-            });
-        if !open || done {
-            self.teleport = None;
         }
     }
 }

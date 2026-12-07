@@ -105,6 +105,8 @@ keleustes sessions command <id> stop --json
   looks for new ones now; `sessions adopt <node> <key>
   --action resume|follow|teleport [--to <node> --cwd <dir>]` adopts one. A
   live session can only be followed (read-only); refusals carry the reason.
+  With `--remove-original` a teleport also deletes the original for good once
+  the target has continued it: only when the owner asked for that.
 - `sessions migrate <node> <key> --to-harness <id> [--mode history|summary]`
   continues one in another harness on its node (`belai` included). The
   original stays. The target's model provider receives the conversation, so

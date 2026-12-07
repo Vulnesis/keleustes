@@ -2,7 +2,9 @@
 //! Owner: M1 sessions workstream.
 
 use crate::server::{Hub, authenticate, authenticate_any, internal};
-use kls_core::sessions::{AuditLine, Entry, InboxBody, InboxItem, Refusal, Session, kinds};
+use kls_core::sessions::{
+    AuditLine, Entry, InboxBody, InboxItem, Refusal, Session, kinds, original,
+};
 use kls_proto::v1::{self as pb, inbox_item, sessions_server::Sessions};
 use std::pin::Pin;
 use tokio::sync::broadcast::error::RecvError;
@@ -197,6 +199,22 @@ pub fn inbox_pb(item: &InboxItem) -> anyhow::Result<pb::InboxItem> {
     })
 }
 
+/// Removes the originals of `teleports` in the background: the host that
+/// reports is not kept waiting for the one that deletes.
+pub(crate) fn remove_originals(core: &kls_core::Core, teleports: Vec<String>) {
+    if teleports.is_empty() {
+        return;
+    }
+    let core = core.clone();
+    tokio::spawn(async move {
+        for t in teleports {
+            if let Err(e) = original::run(&core, &t, kls_core::sessions::purge::WAIT).await {
+                tracing::warn!("original of teleport {t}: {e:#}");
+            }
+        }
+    });
+}
+
 impl Svc {
     /// The session was deleted: what its host replays is acknowledged, so
     /// the host stops sending it, and not stored.
@@ -293,6 +311,15 @@ impl Sessions for Svc {
             .session_append(&node, &r.session_id, &entries)
             .await
             .map_err(status)?;
+        // A teleported session was continued: its original may go now. An
+        // error is answered as one, so the host sends the entries again.
+        let core = self.hub.core();
+        if let Some(t) = original::resumed(core, &node, &r.session_id, &entries)
+            .await
+            .map_err(internal)?
+        {
+            remove_originals(core, vec![t]);
+        }
         Ok(Response::new(pb::AppendResult {
             next_index: out.next_index.max(0) as u64,
         }))

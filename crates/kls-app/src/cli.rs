@@ -224,6 +224,11 @@ pub enum SessionsCmd {
         /// The session reads "uncertain" and you know it has ended (audited).
         #[arg(long)]
         confirm_uncertain: bool,
+        /// teleport: delete the original for good once the target has
+        /// continued the session, usually after its first prompt there. Lists
+        /// what will go; an original that changes first is kept.
+        #[arg(long)]
+        remove_original: bool,
         /// teleport: seconds to wait for the origin to upload the bundle (the
         /// upload runs from this process).
         #[arg(long, default_value_t = 120)]
@@ -265,7 +270,8 @@ pub enum SessionsCmd {
         attach: Vec<std::path::PathBuf>,
     },
     /// Move a session to another node (the origin uploads a bundle; run
-    /// `belai -teleport <id>` on the target to continue it).
+    /// `belai -teleport <id>` on the target to continue it). An ended session
+    /// of another harness continues by itself, in the same directory.
     Teleport {
         session: String,
         /// Target node id or name.
@@ -397,6 +403,17 @@ fn host_refusal(e: anyhow::Error) -> anyhow::Error {
         _ => Code::RefusedNode,
     };
     fail(code, format!("{e:#}"))
+}
+
+/// What a delete would remove, one thing a line.
+fn preview_lines(p: &purge::Preview) -> Vec<String> {
+    let files = p.files.iter();
+    let steps = p.steps.iter().filter(|s| !s.argv.is_empty());
+    files
+        .map(|f| format!("{}\t{}\t{}", f.path, f.size, f.files))
+        .chain(steps.map(|s| format!("runs\t{}", s.argv.join(" "))))
+        .chain(p.notes.iter().map(|n| format!("note\t{n}")))
+        .collect()
 }
 
 /// Adopts a native session; a refusal carries the code an agent can act on.
@@ -927,6 +944,11 @@ pub async fn run(core: &Core, hub: &kls_node::Hub, cmd: &SessionsCmd, ctx: &Ctx)
             let t = core.teleport_request(session, &s.node_id, &to).await?;
             ctx.out(&t.id);
             let cur = settle_teleport(core, &t.id, *wait).await?;
+            if core.teleport_native(&cur.id).await?.is_some() {
+                eprintln!("ready: {} bytes; the target continues it", cur.size);
+                return Ok(Done::data(json!({ "teleportId": cur.id,
+                    "status": cur.status, "size": cur.size })));
+            }
             eprintln!(
                 "ready: {} bytes; on the target run: belai -teleport {}",
                 cur.size, cur.id
@@ -1239,14 +1261,8 @@ pub async fn run(core: &Core, hub: &kls_node::Hub, cmd: &SessionsCmd, ctx: &Ctx)
             let p = purge::preview(core, &target, *confirm_uncertain, by.clone(), wait)
                 .await
                 .map_err(host_refusal)?;
-            for f in &p.files {
-                ctx.out(format!("{}\t{}\t{}", f.path, f.size, f.files));
-            }
-            for s in p.steps.iter().filter(|s| !s.argv.is_empty()) {
-                ctx.out(format!("runs\t{}", s.argv.join(" ")));
-            }
-            for n in &p.notes {
-                ctx.out(format!("note\t{n}"));
+            for l in preview_lines(&p) {
+                ctx.out(l);
             }
             if *yes {
                 purge::purge(core, &p.action_id, by, wait)
@@ -1314,6 +1330,7 @@ pub async fn run(core: &Core, hub: &kls_node::Hub, cmd: &SessionsCmd, ctx: &Ctx)
             to,
             cwd,
             confirm_uncertain,
+            remove_original,
             wait,
         } => {
             let id = node_id(core, node).await?;
@@ -1327,7 +1344,35 @@ pub async fn run(core: &Core, hub: &kls_node::Hub, cmd: &SessionsCmd, ctx: &Ctx)
                     "a teleport needs --to <node> and --cwd <one of its trusted directories>",
                 ));
             }
+            let mut original = None;
+            if *remove_original {
+                if action != "teleport" {
+                    return Err(fail(
+                        Code::UsageError,
+                        "--remove-original comes with --action teleport",
+                    ));
+                }
+                if let Some(why) = purge::blocked(core, &id).await? {
+                    return Err(fail(Code::RefusedNode, why));
+                }
+                let t = purge::target_of_native(core, &id, key)
+                    .await
+                    .map_err(|e| fail(Code::InvalidState, format!("{e:#}")))?;
+                let by = kls_core::hosts::Origin::fleet("sessions.cli");
+                let p = purge::preview(core, &t, *confirm_uncertain, by, purge::WAIT)
+                    .await
+                    .map_err(host_refusal)?;
+                eprintln!("deleted from the origin once the target has continued it:");
+                for l in preview_lines(&p) {
+                    eprintln!("{l}");
+                }
+                original = Some(p);
+            }
             let req = kls_core::native::AdoptRequest {
+                remove_preview: original
+                    .as_ref()
+                    .map(|p| p.action_id.clone())
+                    .unwrap_or_default(),
                 node_id: id.clone(),
                 key: key.clone(),
                 action: action.clone(),
@@ -1354,7 +1399,7 @@ pub async fn run(core: &Core, hub: &kls_node::Hub, cmd: &SessionsCmd, ctx: &Ctx)
             }
             let mut d = Done::data(json!({ "adoptionId": got.adoption_id,
                 "dispatchId": got.dispatch_id, "teleportId": got.teleport_id,
-                "teleportStatus": status }));
+                "teleportStatus": status, "removes": original }));
             if !got.dispatch_id.is_empty() {
                 d.next = vec![format!(
                     "keleustes sessions wait {} --for started",
