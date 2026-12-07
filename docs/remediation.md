@@ -174,7 +174,7 @@ crew whose name says security. The security jobs are `sca`, `sast`,
   - If none succeeded, the step fails with `vex_required`. The refusal is
     audited.
   - If it recorded a document, the document is committed to the branch as
-    `.vulnetix/vex/keleustes-<run>.openvex.json` before the pull request
+    `.vulnesis/vex/keleustes-<run>.openvex.json` before the pull request
     opens. That is the directory Belai writes VEX to.
   - If the run had no findings, there is nothing to record and the pull
     request opens without a document.

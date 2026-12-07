@@ -385,3 +385,57 @@ async fn context_is_stored_and_kept_from_older_reporters() {
         serde_json::from_str(&host.machine_json).unwrap();
     assert_eq!(m.package_firewall, vec!["npm"]);
 }
+
+/// Webhooks stay until looked up again; products come from the machine's
+/// belai host, whichever reporter owns the machine.
+#[tokio::test]
+async fn webhooks_and_products_are_facts() {
+    use kls_core::hosts::{Inventory, ProductStatus, Toggle, report_inventory};
+    let (core, _d) = core().await;
+    core.store()
+        .insert_node("n1", "build-01", &Default::default(), "serial", "tok")
+        .await
+        .unwrap();
+    let part = |id: &str, on| Toggle {
+        id: id.into(),
+        on,
+        ..Default::default()
+    };
+    let inv = Inventory {
+        products: vec![ProductStatus {
+            product: "package_firewall".into(),
+            state: "active".into(),
+            parts: vec![part("npm", true), part("pypi", false)],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    report_inventory(&core, "n1", &inv).await.unwrap();
+    let belai = Reporter {
+        id: "n1".into(),
+        kind: "belai".into(),
+        local: false,
+    };
+    let rep = report("m1", vec![repo("~/a", &[])], &[], true);
+    ingest(&core, &rep, &belai, opts()).await.unwrap();
+
+    let mut o = opts();
+    let l = o.lookups.as_mut().unwrap();
+    l.remotes.get_mut("github.com/x/a").unwrap().webhooks =
+        Some(vec![kls_forge::ingress::reconcile::Existing {
+            host: "ci.example".into(),
+            ..Default::default()
+        }]);
+    ingest(&core, &rep, &main_reporter(), o).await.unwrap();
+    ingest(&core, &rep, &main_reporter(), opts()).await.unwrap();
+
+    let rows = core.store().readiness_repos("m1", false).await.unwrap();
+    let hooks = ingest::repo_from_row(&rows[0]).remotes[0].webhooks.clone();
+    assert_eq!(hooks.unwrap()[0].host, "ci.example");
+    let host = core.store().readiness_host("m1").await.unwrap().unwrap();
+    assert_eq!(host.owner_reporter, main_reporter().id);
+    let m: kls_readiness::context::MachineContext =
+        serde_json::from_str(&host.machine_json).unwrap();
+    assert_eq!(m.products.len(), 1);
+    assert_eq!(m.products[0].on, ["npm"]);
+}

@@ -269,9 +269,9 @@ pub(crate) fn step_branch(ctx: &StepContext, node: &str) -> String {
 }
 
 /// Where a run's VEX document goes in the repository (belai's layout,
-/// `.vulnetix/vex/<id>.openvex.json`).
+/// `.vulnesis/vex/<id>.openvex.json`).
 pub fn vex_path(run_id: &str) -> String {
-    format!(".vulnetix/vex/keleustes-{}.openvex.json", short_id(run_id))
+    format!(".vulnesis/vex/keleustes-{}.openvex.json", short_id(run_id))
 }
 
 /// Marks the issue a run opened, so an attempt never opens a second one.
