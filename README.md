@@ -1,9 +1,56 @@
 # Keleustes
 
-The desktop Software Factory. A native Rust app (egui) that is the server
-for a fleet of [belai](../belai) hosts: no web console, no sign-in, and no
-sandboxes. The name is the trireme officer who called the stroke for every
-rower.
+Run every coding agent you use, on every machine you own, from one desktop app.
+
+Keleustes is the desktop Software Factory: a native Rust app that serves a fleet
+of [belai](https://github.com/Vulnesis/belai) hosts. It starts and watches agent
+sessions, routes work between agents and hosts, serves your own models, and turns
+issues into pull requests. There is no account and no web console, and your data
+stays on your disk. The name is the trireme officer who called the stroke for
+every rower.
+
+[Features](#features) · [Agents](#agents) · [Install](#install) ·
+[Quick start](#quick-start) · [Development](#development) ·
+[Contributing](#contributing)
+
+## Features
+
+| | |
+|---|---|
+| **Sessions** | Start an agent on any host, follow its transcript, answer its questions, send a prompt or stop it. Pick up sessions you started outside Keleustes, and move one to another host. |
+| **Routing** | One queue picks the agent, model and host for each piece of work from plan limits, credit, budgets, free slots and hardware. Work nothing can take waits, and says why. [docs](docs/routing.md) |
+| **Agent to agent (A2A)** | Agents message each other across hosts and harnesses. Announce to every live session and see who acknowledged. A blackout switch cuts it all off. |
+| **Memory** | Notes agents share per repository or agent profile, synced between hosts, with their origin. Search every online host's knowledge index at once. |
+| **Self-hosted models** | `kls-broker` runs llama.cpp, vLLM, Ollama, LM Studio, LiteLLM or any OpenAI-compatible server on your GPU machines. Find a Hugging Face model, see if it fits, launch it and offer it to every host. [docs](docs/local-llm.md) |
+| **Forges** | GitHub, GitHub Enterprise, GitLab, Gitea, Forgejo and Codeberg, through `gh`, `glab` and `tea`. Keleustes never holds a forge token and never merges on its own. [docs](docs/forges.md), [webhooks](docs/webhooks.md) |
+| **Workflows** | 42 templates, schedules, event triggers, gates and approvals. An issue can become several candidate pull requests, with VEX for security fixes. [docs](docs/remediation.md) |
+| **Hooks** | Git hooks recommended for what each repository is built with, installed in your clone or proposed in a pull request. Agent hooks and MCP servers install from the library. [docs](docs/recommendations.md) |
+| **Library** | Agents, crews, skills, prompts, hooks, MCP servers and workflows as files in a git folder. Search public catalogues, with a risk scan before import. A bad edit never replaces the last working version. [docs](docs/library.md) |
+| **Tune** | Ask Keleustes to change itself: settings, budgets, workflows, agents, hooks, MCP servers, and the products on your hosts. You see each change and apply it. Offer an improvement back to everyone. [docs](docs/self-config.md) |
+| **Control** | Budgets, a sealed key vault, checkpoints you can answer from [chat](docs/chat.md), [readiness checks](docs/readiness.md), a hash-chained audit ledger and a kill switch. |
+
+## Agents
+
+Each host reports the coding agents it finds. belai runs the agent's own
+interactive TUI, types your prompts into it and mirrors its native transcript, so
+it keeps its own login, settings and rules. Beside belai's own agents, Keleustes
+knows 48 agent CLIs:
+
+| Support | Agents |
+|---|---|
+| **Start** (7), checked against a real install | Antigravity CLI, Claude Code, Codex, GitHub Copilot CLI, Goose, opencode, Pi |
+| **Start** (18), once the host confirms the installed version has the flags it needs | Aider, Augment, Cline, CodeBuddy, Continue, Crush, Cursor, Factory Droid, Gemini CLI, Hermes Agent, Kilo Code, Kimi Code CLI, Kiro, Letta Code, OpenHands, Qoder, Qwen Code, Rovo Dev |
+| **Detect** (23), listed but not started until their launch profile is verified | AdaL, Amazon Q Developer, Amp, Autohand Code, Codebuff, Command Code, Deep Agents, Dexto, ForgeCode, g3, gptme, IBM Bob, iFlow CLI, Junie, Kode, Mistral Vibe, Nanocoder, Neovate, Octofriend, OpenClaw, Snowflake Cortex Code, Tabnine CLI, VT Code |
+
+- Desktop apps (AiderDesk, Antigravity, Trae, Trae CN, Warp, Windsurf, Zed) are
+  detected, not driven.
+- These sessions run on Linux and macOS hosts.
+- Claude Code, Codex, Pi, Goose and opencode sessions can move between hosts in
+  their own format.
+- An agent uses its own login unless you hand it a key from the vault.
+
+How it works, and how to add one:
+[belai docs/harness-sessions.md](https://github.com/Vulnesis/belai/blob/main/docs/harness-sessions.md).
 
 ## Install
 
@@ -13,129 +60,123 @@ rower.
 | Homebrew | macOS, Linux | `brew install vulnesis/tap/keleustes` |
 | Scoop | Windows | `scoop bucket add vulnesis https://github.com/Vulnesis/scoop-bucket; scoop install keleustes` |
 | Nix | Linux, macOS | `nix profile install github:Vulnesis/keleustes` |
-| NixOS | Linux | `services.keleustes.enable = true;` (headless; see the docs) |
-| Binary download | All | [GitHub Releases](https://github.com/Vulnesis/keleustes/releases/latest) |
+| NixOS | Linux | `services.keleustes.enable = true;` (headless) |
+| Binary | All | [GitHub Releases](https://github.com/Vulnesis/keleustes/releases/latest) |
 
-Builds: linux amd64/arm64, darwin amd64/arm64, windows amd64. The
-installer checks the Ed25519 signature on the release's `checksums.txt` (once a
-release key is pinned), the SHA-256 against it and,
-with `cosign` on `PATH`, the signed SLSA provenance. On Linux the window
-needs GTK 3 and libayatana-appindicator (tray). Details, options and
-uninstalling: [docs/install.md](docs/install.md).
+Builds cover Linux and macOS on amd64 and arm64, and Windows on amd64. On Linux
+the window needs GTK 3, and the tray needs libayatana-appindicator. The installer
+checks each download's SHA-256 and, with `cosign` on `PATH`, its SLSA provenance.
+
+To upgrade, use the method you installed with; the app does not replace its own
+binary. Options, verification and the NixOS module:
+[docs/install.md](docs/install.md).
 
 ## Quick start
 
+1. Run `keleustes`. It installs belai and the Vulnesis CLI if they are missing,
+   joins this machine as the first host and serves others on port 7443.
+2. Open **Sessions → New session**, pick an agent and a folder, and write a prompt.
+
+**Add another host.** Choose **Fleet → Add node** or run
+`keleustes token new --label build-box`, then on that host:
+
 ```sh
-just run                       # open the app; it serves nodes on 0.0.0.0:7443
-# Fleet → Add node → copy the /connect command, then on the host:
-/connect kls1.…                # in the belai TUI, or: belai connect kls1.…
-belai rc --dir ~/src/project   # the host now takes sessions from Keleustes
+belai connect kls1.…             # the single-use token
+belai rc --dir ~/src/project     # take sessions for this folder
 ```
 
-From a shell beside the running app (same data directory):
+**Add a model machine.** Install the broker there, and create its token with
+`keleustes token new --broker`:
 
 ```sh
-keleustes token new --label build-box          # single-use join token
-keleustes nodes list
-keleustes nodes revoke <node-id>
-keleustes sessions dispatch --node build-box --cwd ~/src/project \
-  --prompt "fix the flaky test" --wait 60        # prints the session id
-keleustes sessions list --open
+curl -fsSL https://raw.githubusercontent.com/Vulnesis/keleustes/main/install.sh | sh -s -- --broker --install-dir ~/.local/bin
+kls-broker join                  # paste the token, then Ctrl-D
+kls-broker service install
+```
+
+**Work from a shell**, beside the running app:
+
+```sh
+keleustes sessions harnesses build-box           # agents found on a host
+keleustes sessions dispatch --node build-box --harness codex \
+  --cwd ~/src/project --prompt "fix the flaky test"
 keleustes sessions transcript <session-id> --follow
 keleustes sessions prompt <session-id> "now add a regression test"
-keleustes sessions command <session-id> stop
-keleustes sessions teleport <session-id> --to other-box   # then on that host: belai -teleport <id>
-keleustes config node.listen_addr 0.0.0.0:7443
-keleustes config node.advertise_addrs 10.0.0.5:7443   # what tokens tell nodes to dial
-keleustes open keleustes://sessions/<session-id>      # focus the running window
-keleustes --headless                                  # serve without a window
+keleustes route list                             # what is waiting, and why
+keleustes forge login --kind gitlab
+keleustes --headless                             # serve without a window
 ```
 
-Commands work against the data directory beside a running app: the app
-picks up their events and outbox frames within a couple of seconds.
+`keleustes --help` lists the rest. Agents can drive the CLI too: `--json` prints
+one envelope, described by `keleustes contract`, and there is an
+[operator skill](docs/skills/keleustes-operator/SKILL.md).
 
-Data lives in the platform data directory (`~/.local/share/keleustes` on
-Linux), or `--data DIR`: `keleustes.db` (SQLite), `ca/` (local CA and
-server key), `artifacts/` (teleport bundles and evidence). Use Postgres
-with `--database-url postgres://…`. The vault master key is in the OS
-keyring (a 0600 `vault.key` file when there is none).
+**Your data** is in `~/.local/share/keleustes` on Linux, the platform's data
+directory elsewhere, or `--data DIR`. It holds the SQLite database, the local CA,
+teleport bundles and the library folder. Use Postgres with
+`--database-url postgres://…`. The vault's master key is in the OS keyring, or a
+[file, PEM key or TPM](docs/install.md#vault-key-backends). Closing the window
+keeps Keleustes serving from the tray.
 
-## Layout
+**How hosts connect.** A join token pins the server's key and works once. The
+local CA then issues the host a client certificate, and everything after that is
+mutual TLS 1.3. Hosts dial Keleustes, and commands sent while one is away are
+replayed when it returns. Protocol:
+[belai docs/keleustes.md](https://github.com/Vulnesis/belai/blob/main/docs/keleustes.md).
+
+## Development
+
+You need Rust 1.95 or newer, [`just`](https://github.com/casey/just) and `protoc` 3.15 or
+newer. Linux also needs `pkg-config` and the GTK 3 and D-Bus headers
+(`libgtk-3-dev libdbus-1-dev` on Debian and Ubuntu). `nix develop` provides the
+toolchain, `protoc` and GTK.
+
+```sh
+just run        # open the app from source
+just headless   # serve without a window
+just broker     # the model broker from source
+just check      # fmt, clippy -D warnings, tests: the same gate as CI
+just e2e        # real belai against a real headless Keleustes (needs Go and ../belai)
+just forge-live # Gitea and Forgejo in containers
+just package    # installers for this platform (needs cargo-packager)
+```
+
+Tests use SQLite. Set `KLS_TEST_POSTGRES_URL` to add Postgres; those tests share
+one database, so run them with `cargo test --workspace -- --test-threads=1`. Pass
+`--data DIR` to `just run` to keep a development copy away from your own data.
 
 | Crate | Role |
 |---|---|
-| `kls-proto` | node protocol, generated from `proto/keleustes/node/v1/node.proto` |
-| `kls-store` | SQLite/Postgres store over sqlx `Any`, per-dialect migrations |
-| `kls-core` | domain: sessions, board, memory, A2A, needs, audit, trust, settings, event bus |
-| `kls-node` | local CA, join tokens, gRPC services (Node, Sessions, Board, Jobs, Teleport, Broker, Llm), gateway |
-| `kls-engine` | workflows: graph, validation, dry run, executor, cron, templates, approvals |
-| `kls-forge` | GitHub through local `gh` or a node's `gh`: repos, pulls, issues, conflicts, delivery |
-| `kls-vault` | provider keys sealed with XChaCha20-Poly1305; grants to nodes |
-| `kls-llm-presets` | local model server presets, model cards, launch profiles, the bubblewrap argv |
-| `kls-broker` | the `kls-broker` binary (Linux, macOS): runs and proxies local model servers, see [docs/local-llm.md](docs/local-llm.md) |
-| `kls-ui` | egui screens, ThreatCanary theme (light/dark), Phosphor icons |
-| `kls-app` | the `keleustes` binary: window, headless, CLI, deep links, notifications, packaging |
+| `kls-app` | The `keleustes` binary: window, headless, CLI, deep links, packaging |
+| `kls-ui` | egui screens and theme |
+| `kls-core` | Domain: sessions, board, memory, A2A, library, Tune, audit, settings, events |
+| `kls-store` | SQLite and Postgres store, with migrations for each |
+| `kls-proto`, `kls-node` | Node protocol (`proto/`), local CA, join tokens, gRPC services |
+| `kls-router` | Picks the harness, model and host for each piece of work |
+| `kls-engine` | Workflows: graph, validation, dry run, executor, schedules, templates |
+| `kls-forge` | Forges through their CLIs, webhooks, chat replies, conflicts, delivery |
+| `kls-scan`, `kls-readiness`, `kls-recommend` | Scan machines and repositories, raise actions, recommend hooks and workflows |
+| `kls-libsearch`, `kls-builtin` | Search and convert public library items; the library files Keleustes ships |
+| `kls-broker`, `kls-llm-presets` | The `kls-broker` binary; model server presets, launch profiles and sandbox |
+| `kls-vault` | Provider keys sealed with XChaCha20-Poly1305, and grants to hosts |
 
-How the work was split, and the conventions every area follows:
-[docs/WORKSTREAMS.md](docs/WORKSTREAMS.md).
+## Contributing
 
-## Node protocol
+- **Share a library file without writing Rust.** Use **Library → Files → Propose
+  to Keleustes**, or ask Tune. Rules, launch profiles, agents, skills and workflows
+  go in [library/](library/README.md).
+- **Add or verify an agent.** Launch profiles are in belai, in
+  [`tools/gen-harnesses/launch.json`](https://github.com/Vulnesis/belai/blob/main/tools/gen-harnesses/launch.json).
+  The 23 detect-only agents above are a good place to start.
+- **Change the code.** Branch from `main`, run `just check` and open a pull
+  request. Its title becomes the commit, so write it as a
+  [conventional commit](https://www.conventionalcommits.org), such as
+  `fix(router): …`. Update the page in `docs/` that describes what you changed.
 
-See [belai docs/keleustes.md](../belai/docs/keleustes.md) for the node side.
-In short:
-
-- A token is `kls1.` followed by base64url JSON. It holds the server id,
-  the addresses to dial, the server SPKI pin and a single-use 256-bit secret.
-- Join uses TLS pinned to that key. The node sends a CSR, and the local CA
-  issues a client certificate. Everything after that is mutual TLS 1.3.
-- Link is one control stream per host, held by one belai process. It
-  carries presence, dispatches, jobs and factory control as sequenced,
-  acked frames that are replayed from an outbox after a reconnect. Vault
-  key values never reach the outbox table: they are held in memory and put
-  back into a frame when it is sent.
-- Sessions, Board, Jobs and Teleport are plain RPCs any belai process on the
-  host calls with the node certificate.
-
-## Status
-
-| Milestone | Scope | Status |
-|---|---|---|
-| M0 | workspace, protocol, store, CA and join, belai `/connect`, Fleet, Events | done |
-| M1 | session sync, transcript, prompts, answers, commands, dispatch | done |
-| M2 | board/kanban, memory, A2A and blackout, kill switch, Cockpit | done |
-| M3 | workflows, templates, schedules, runs, approvals, checkpoints | done |
-| M4 | GitHub through local `gh` or a node, Repos, Conflicts, signing, Delivery | done |
-| M5 | vault, budgets, providers, model jobs on nodes, agent builder, crews, library | done |
-| M6 | trust, audit chain, settings YAML, teleport, deep links, notifications, packaging | done |
-
-Closing the window keeps Keleustes serving nodes, and the tray icon offers
-Open and Quit. On Wayland an app cannot un-minimise itself, so Open (and a
-`keleustes open` link) highlights the window in the taskbar; restore it from
-there.
-
-Not built yet:
-- **Auto-update:** there is no release channel to update from yet.
+Every feature records where a change came from, writes to the audit ledger, and
+obeys the kill switch and the A2A blackout, with tests that prove it. Those rules
+and the code conventions are in [docs/WORKSTREAMS.md](docs/WORKSTREAMS.md).
 
 ## License
 
-[Apache-2.0](LICENSE).
-
-## Checks
-
-```sh
-just check   # fmt, clippy -D warnings, tests (KLS_TEST_POSTGRES_URL adds Postgres;
-             # those tests share one database, so run them with -- --test-threads=1)
-just e2e     # belai joins a real headless Keleustes
-just package # deb / pacman / AppImage via cargo-packager
-```
-
-The acceptance test lives in belai and drives both real binaries end to
-end. It runs a headless Keleustes, mints a token, joins with `belai
-connect`, and starts `belai rc`. It then dispatches a session, checks the
-transcript, sends a prompt and runs a stop:
-
-```sh
-CARGO_TARGET_DIR=target/coord cargo build -p kls-app
-cd ../belai && KELEUSTES_BIN=../keleustes/target/coord/debug/keleustes \
-  go test -run TestKeleustesRemoteControl -v ./e2e/
-```
+[Apache-2.0](LICENSE)
