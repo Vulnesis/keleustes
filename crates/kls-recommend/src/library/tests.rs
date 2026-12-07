@@ -25,8 +25,73 @@ fn title() -> Option<String> {
 
 /// As when the process starts again.
 async fn restart(core: &Core) {
-    *IN_USE.write().unwrap() = Arc::new(rules::merge(&[]).0);
+    *IN_USE.write().unwrap() = InUse::new(Vec::new(), Vec::new());
     load(core).await.unwrap();
+}
+
+const CHECK: &str = "git-hooks/mine.sh";
+
+/// The check the `guard` rule in use runs.
+fn guard() -> Option<String> {
+    in_use()
+        .iter()
+        .find(|r| r.id == "guard")
+        .map(|r| r.body.clone())
+}
+
+fn guarded_by(check: &str) -> String {
+    format!("rules:\n  - id: guard\n    title: G\n    event: pre-push\n    script: {check}\n")
+}
+
+#[tokio::test]
+async fn a_rule_keeps_its_last_working_check() {
+    let _one = ONE.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::open(dir.path(), None).await.unwrap();
+    use_library(&core).await;
+    let root = library_fs::root(&core).await;
+
+    // A rule whose check does not exist is refused.
+    let rule = guarded_by("mine");
+    let e = apply_text(&core, MINE, &rule, None).await.unwrap_err();
+    assert!(format!("{e:#}").contains(CHECK), "{e:#}");
+    assert_eq!(guard(), None);
+
+    // Both new in one pass.
+    for (path, text) in [(MINE, rule.as_str()), (CHECK, "exit 1\n")] {
+        let p = root.join(path);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+    let rep = reconcile(&core).await.unwrap();
+    assert!(rep.refused.is_empty(), "{rep:?}");
+    assert_eq!(guard().as_deref(), Some("exit 1\n"));
+
+    // A broken edit stays on disk and out of use, after a restart too.
+    std::fs::write(root.join(CHECK), "\n").unwrap();
+    let rep = reconcile(&core).await.unwrap();
+    assert_eq!(rep.refused.len(), 1, "{rep:?}");
+    restart(&core).await;
+    assert_eq!(guard().as_deref(), Some("exit 1\n"));
+    #[cfg(unix)]
+    assert!(
+        apply_text(&core, CHECK, "if true; then\n", None)
+            .await
+            .is_err()
+    );
+
+    apply_text(&core, CHECK, "exit 2\n", None).await.unwrap();
+    assert_eq!(guard().as_deref(), Some("exit 2\n"));
+    restore(&core, CHECK, None).await.unwrap();
+    assert_eq!(guard().as_deref(), Some("exit 1\n"));
+
+    // An edit that names a check that is not there leaves the rule as it was.
+    assert!(
+        apply_text(&core, MINE, &guarded_by("gone"), None)
+            .await
+            .is_err()
+    );
+    assert_eq!(guard().as_deref(), Some("exit 1\n"));
 }
 
 #[tokio::test]

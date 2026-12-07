@@ -189,6 +189,16 @@ pub struct MachineContext {
     pub package_firewall: Vec<String>,
     pub ai_firewall: Vec<String>,
     pub clouds: Vec<String>,
+    /// Coding harnesses, with the names of the agents and skills in each.
+    pub harnesses: Vec<Harness>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Harness {
+    pub id: String,
+    pub agents: Vec<String>,
+    pub skills: Vec<String>,
 }
 
 impl From<&pb::ReadinessMachineContext> for MachineContext {
@@ -197,6 +207,15 @@ impl From<&pb::ReadinessMachineContext> for MachineContext {
             package_firewall: m.package_firewall.clone(),
             ai_firewall: m.ai_firewall.clone(),
             clouds: m.clouds.clone(),
+            harnesses: m
+                .harnesses
+                .iter()
+                .map(|h| Harness {
+                    id: h.id.clone(),
+                    agents: h.agents.clone(),
+                    skills: h.skills.clone(),
+                })
+                .collect(),
         }
     }
 }

@@ -19,6 +19,7 @@ pub mod context;
 pub mod exec;
 pub mod fix;
 pub mod git;
+pub mod harness;
 pub mod hookfix;
 pub mod keys;
 pub mod machine;

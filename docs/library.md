@@ -13,7 +13,8 @@ The folder is `library` in the data directory (on Linux
 | `library.files` | `true` | `false` leaves the folder alone and keeps the library in the database only. |
 | `library.dir` | empty | Another folder for the library. |
 
-`keleustes library dir` prints the folder. `keleustes library sync` runs one
+`keleustes library install` adds an agent or skill to a coding harness
+([Offers](recommendations.md#offers)). `keleustes library dir` prints the folder. `keleustes library sync` runs one
 pass now. The running app also runs one at start, after every save in the
 app, and every 3 seconds.
 
@@ -104,6 +105,7 @@ Workflows. Only items a published workflow reaches are drawn.
 | Model tiers | `models.yaml` (see [Model tiers](#model-tiers-modelsyaml)) |
 | Workflow | `workflows/<slug>.yaml` |
 | Recommendation rules (docs/recommendations.md) | `recommendations/<name>.yaml` |
+| Checks that recommended git hooks run (docs/recommendations.md) | `git-hooks/<name>.sh` |
 | Readiness rules: changes and your own (docs/readiness.md) | `readiness/<name>.yaml` |
 | Advice for finding a local model (docs/local-llm.md) | `model-advice/<name>.yaml` |
 | Launch profile (docs/local-llm.md) | `launch-profiles/<id>.yaml` |
@@ -206,6 +208,8 @@ every pass (an edit there is undone).
   a builtin's name sets that crew's members.
 - **Recommendation rules**: copy a rule into a file in `recommendations/`.
   A rule with a built-in's id replaces it.
+- **Checks**: copy one into `git-hooks/`. A check with a built-in's name
+  replaces it.
 - **Readiness rules and model advice**: write only the values you change in
   `readiness/` or `model-advice/`. The rest follows the builtin files.
 
@@ -237,8 +241,8 @@ What to know:
 - These are pointed out: the name of one of your hosts, the short name of a
   private repository, an email address. Other private details are yours to
   spot.
-- Settings, budgets, keys, `models.yaml` and launch profiles with a custom
-  runtime cannot be proposed.
+- Settings, budgets, keys, `models.yaml`, checks in `git-hooks/` and launch
+  profiles with a custom runtime cannot be proposed.
 
 Once merged and released, recommendation rules, readiness changes, model advice
 and launch profiles become defaults. Other kinds become read-only copies under

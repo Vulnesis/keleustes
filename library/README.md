@@ -7,6 +7,7 @@ through the checks its kind has.
 | Folder | What a file here does |
 |---|---|
 | `recommendations/` | Default recommendation rules (docs/recommendations.md) |
+| `git-hooks/` | Checks that recommended git hooks run (docs/recommendations.md) |
 | `model-advice/` | Default advice for finding a local model (docs/local-llm.md) |
 | `launch-profiles/` | Built-in ways to start a local model server, also used by `kls-broker` (docs/local-llm.md) |
 | `readiness/` | Default changes to readiness rules (docs/readiness.md) |

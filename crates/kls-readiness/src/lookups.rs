@@ -12,6 +12,7 @@ use kls_forge::ingress::{self, reconcile::Step};
 use kls_forge::{Client, Connection, Dialect, ForgeKind};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use crate::facts::{Facts, Item};
 
@@ -52,6 +53,23 @@ pub struct Lookups {
     pub unreachable: HashMap<String, String>,
     /// This machine's webhooks; `None` while deliveries are off.
     pub webhooks: Option<Webhooks>,
+    /// What rules another crate adds asked for ([`register`]), by name.
+    /// Missing when it could not be read.
+    pub extra: HashMap<&'static str, Value>,
+}
+
+/// Reads something of Keleustes' own for rules another crate adds.
+pub type ExtraLookup =
+    Arc<dyn Fn(Core) -> futures::future::BoxFuture<'static, Result<Value>> + Send + Sync>;
+
+static EXTRA: std::sync::RwLock<Vec<(&'static str, ExtraLookup)>> =
+    std::sync::RwLock::new(Vec::new());
+
+/// Adds (or, under the same name, replaces) a lookup for extra rules.
+pub fn register(name: &'static str, f: ExtraLookup) {
+    let mut v = EXTRA.write().unwrap_or_else(|e| e.into_inner());
+    v.retain(|(n, _)| *n != name);
+    v.push((name, f));
 }
 
 #[derive(Clone, Debug, Default)]
@@ -175,6 +193,15 @@ pub async fn gather(core: &Core, facts: &[&Facts], only: Option<&[String]>) -> L
     }
     if facts.iter().any(|f| f.local) {
         out.webhooks = webhooks(core).await;
+    }
+    let extra = EXTRA.read().unwrap_or_else(|e| e.into_inner()).clone();
+    for (name, f) in extra {
+        match f(core.clone()).await {
+            Ok(v) => {
+                out.extra.insert(name, v);
+            }
+            Err(e) => tracing::warn!("readiness lookup {name}: {e:#}"),
+        }
     }
     out
 }

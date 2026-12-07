@@ -93,6 +93,7 @@ pub fn read(home: &Path) -> pb::ReadinessMachineContext {
         package_firewall: super::firewall_ecosystems(home, USER_REGISTRY_CONFIG),
         ai_firewall: ai,
         clouds,
+        harnesses: crate::harness::read(home),
     }
 }
 

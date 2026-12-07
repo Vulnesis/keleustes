@@ -7,21 +7,37 @@ use kls_readiness::facts::{Facts, Remote, Repo};
 use kls_readiness::model::{Finding, Outcome, Remedy, Scope, Severity};
 use serde_json::{Value, json};
 
+use crate::offer::State;
 use crate::rules::Rule;
 use crate::script;
 
 /// Managers whose files a local install would have to change.
 const SHARED_MANAGERS: &[&str] = &["pre-commit", "husky", "simple-git-hooks"];
 
-/// Whether `r` applies to a repository with `ctx`.
-pub fn applies(r: &Rule, ctx: &RepoContext) -> bool {
+/// Whether `r` applies to `repo`.
+pub fn applies(r: &Rule, repo: &Repo) -> bool {
+    let ctx = &repo.context;
     let any_of = |want: &Option<Vec<String>>, have: &[&str]| match want {
         None => true,
         Some(w) if w.is_empty() => !have.is_empty(),
         Some(w) => w.iter().any(|x| have.contains(&x.as_str())),
     };
     let langs: Vec<&str> = ctx.languages.iter().map(|l| l.name.as_str()).collect();
+    let scanners: Vec<&str> = ctx.scanners.iter().map(|s| s.tool.as_str()).collect();
     any_of(&r.when.ecosystems, &ctx.ecosystems())
+        && any_of(&r.when.scanners, &scanners)
+        && (!r.when.signing || repo.git.commit_gpgsign)
+        && (!r.when.ci || !repo.ci.is_empty())
+        && (!r.when.issues
+            || repo
+                .forge_remote()
+                .and_then(|m| m.issues.as_ref())
+                .is_some_and(|i| !i.is_empty()))
+        && (r.script.is_some()
+            || r.offer.is_some()
+            || script::applicable(r, ctx)
+                .iter()
+                .any(|c| !script::variants(c, ctx).is_empty()))
         && any_of(&r.when.iac, &ctx.iac_kinds())
         && any_of(&r.when.languages, &langs)
         && (!r.when.test_suites || !ctx.test_suites.is_empty())
@@ -59,7 +75,10 @@ pub fn runs_here(r: &Rule, ctx: &RepoContext, f: &Facts) -> Vec<String> {
         choices
             .iter()
             .filter(|c| pred(c) && installed(c))
-            .flat_map(|c| script::variants(c, ctx).into_iter().take(1))
+            .flat_map(|c| {
+                let n = if script::runs_all(c) { usize::MAX } else { 1 };
+                script::variants(c, ctx).into_iter().take(n)
+            })
             .map(|v| v.run)
             .collect()
     };
@@ -73,7 +92,7 @@ pub fn runs_here(r: &Rule, ctx: &RepoContext, f: &Facts) -> Vec<String> {
     pick(&|c| c.fallback).into_iter().take(1).collect()
 }
 
-fn severity(s: &str) -> Severity {
+pub(crate) fn severity(s: &str) -> Severity {
     match s {
         "low" => Severity::Low,
         "medium" => Severity::Medium,
@@ -100,7 +119,6 @@ pub fn local_install_ok(event: &str, h: &GitHooks) -> bool {
 /// setup takes one without editing an existing config.
 pub fn pr_files(r: &Rule, h: &GitHooks, script_text: &str) -> Option<Vec<(String, String)>> {
     let path = format!(".keleustes/hooks/{}.sh", r.hook_name());
-    let wire = format!("sh {path}");
     let mut files = vec![(path.clone(), script_text.to_string())];
     if h.managers.is_empty() {
         files.insert(
@@ -108,16 +126,17 @@ pub fn pr_files(r: &Rule, h: &GitHooks, script_text: &str) -> Option<Vec<(String
             (
                 "lefthook.yml".into(),
                 format!(
-                    "# Git hooks, run by lefthook (https://lefthook.dev): `lefthook install` once per clone.\n{}:\n  commands:\n    {}:\n      run: {wire}\n",
+                    "# Git hooks, run by lefthook (https://lefthook.dev): `lefthook install` once per clone.\n{}:\n  commands:\n    {}:\n      run: sh {path}{}\n",
                     r.event,
-                    r.hook_name()
+                    r.hook_name(),
+                    kls_scan::hookfix::lefthook_args(&r.event)
                 ),
             ),
         );
         return Some(files);
     }
     if h.managers == ["husky"] && h.for_event(&r.event).next().is_none() {
-        files.push((format!(".husky/{}", r.event), format!("{wire}\n")));
+        files.push((format!(".husky/{}", r.event), format!("sh {path} \"$@\"\n")));
         return Some(files);
     }
     None
@@ -143,12 +162,13 @@ pub fn snippet(r: &Rule, h: &GitHooks) -> String {
     }
     if h.managers.iter().any(|m| m == "lefthook") {
         return format!(
-            "{}:\n  commands:\n    {}:\n      run: sh {path}\n",
+            "{}:\n  commands:\n    {}:\n      run: sh {path}{}\n",
             r.event,
-            r.hook_name()
+            r.hook_name(),
+            kls_scan::hookfix::lefthook_args(&r.event)
         );
     }
-    format!("sh {path}\n")
+    format!("sh {path} \"$@\"\n")
 }
 
 fn pr_title(r: &Rule) -> String {
@@ -197,7 +217,7 @@ fn install_tool(id: &str) -> Vec<Remedy> {
 /// One repository against one rule.
 pub fn repo_finding(r: &Rule, repo: &Repo, f: &Facts) -> Option<Finding> {
     let ctx = &repo.context;
-    if !applies(r, ctx) || satisfied(r, ctx) {
+    if !applies(r, repo) || satisfied(r, ctx) {
         return None;
     }
     let h = &ctx.hooks;
@@ -274,6 +294,9 @@ pub fn repo_finding(r: &Rule, repo: &Repo, f: &Facts) -> Option<Finding> {
         "files": script::patterns(r.files, ctx),
         "script": text,
     });
+    if let Some(s) = &r.script {
+        details["check"] = json!(s);
+    }
     if let Some(w) = &r.webhook {
         details["webhook"] = json!({ "event": w.event, "workflow": w.workflow });
     }
@@ -297,11 +320,16 @@ pub fn repo_finding(r: &Rule, repo: &Repo, f: &Facts) -> Option<Finding> {
 }
 
 /// Every rule against every repository with a known context. Linked
-/// worktrees share their main clone's hooks and are skipped.
-pub fn evaluate(f: &Facts, rules: &[Rule]) -> Vec<Outcome> {
-    let mut out = Vec::new();
+/// worktrees share their main clone's hooks and are skipped. `st` is what
+/// offers are checked against.
+pub fn evaluate(f: &Facts, rules: &[Rule], st: Option<&State>) -> Vec<Outcome> {
+    let (offers, rules): (Vec<&Rule>, Vec<&Rule>) = rules.iter().partition(|r| r.offer.is_some());
+    let mut out: Vec<Outcome> = offers
+        .iter()
+        .filter_map(|r| crate::offer::evaluate(r, r.offer.as_ref()?, f, st))
+        .collect();
     for repo in f.repos.iter().filter(|r| r.context.known && !r.worktree) {
-        for r in rules {
+        for r in &rules {
             if let Some(x) = repo_finding(r, repo, f) {
                 out.push(Outcome::Found(x));
             }

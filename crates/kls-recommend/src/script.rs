@@ -16,7 +16,10 @@ fn changed(event: &str) -> Option<&'static str> {
             "{ git diff --name-only '@{upstream}...HEAD' 2>/dev/null || git diff --name-only HEAD~1 HEAD 2>/dev/null; }"
         }
         "post-merge" => "git diff --name-only ORIG_HEAD HEAD 2>/dev/null",
-        "post-checkout" => "git diff --name-only \"$1\" \"$2\" 2>/dev/null",
+        // The pre-commit manager gives the two commits in its environment.
+        "post-checkout" => {
+            "git diff --name-only \"${1:-$PRE_COMMIT_FROM_REF}\" \"${2:-$PRE_COMMIT_TO_REF}\" 2>/dev/null"
+        }
         _ => return None,
     })
 }
@@ -69,7 +72,7 @@ pub fn patterns(files: Files, ctx: &RepoContext) -> Vec<String> {
             for k in ctx.iac_kinds() {
                 match k {
                     "terraform" => v.extend([r".*\.tf".into(), r".*\.tfvars".into()]),
-                    "docker" => v.extend([
+                    "dockerfile" => v.extend([
                         "Dockerfile.*".into(),
                         "Containerfile.*".into(),
                         r".*\.dockerfile".into(),
@@ -102,9 +105,15 @@ pub struct Variant {
     pub run: String,
 }
 
+/// Whether the variants of `c` are separate jobs that all run (a suite or
+/// lockfile each), rather than names for one program.
+pub fn runs_all(c: &Choice) -> bool {
+    matches!(c.run.trim(), "{tests}" | "{install}")
+}
+
 /// The ways to run `c` in `ctx`: one per program name the catalogue knows
 /// for its tool (`vulnesis` or `vulnetix`), or one per test suite for
-/// `{tests}`.
+/// `{tests}` and per lockfile for `{install}`.
 pub fn variants(c: &Choice, ctx: &RepoContext) -> Vec<Variant> {
     if c.run.trim() == "{tests}" {
         return ctx
@@ -116,6 +125,9 @@ pub fn variants(c: &Choice, ctx: &RepoContext) -> Vec<Variant> {
                 run: argv(&s.command),
             })
             .collect();
+    }
+    if c.run.trim() == "{install}" {
+        return installs(ctx);
     }
     let first = c.run.split_whitespace().next().unwrap_or("").to_string();
     let rest = c.run.trim_start()[first.len()..].to_string();
@@ -138,6 +150,30 @@ pub fn variants(c: &Choice, ctx: &RepoContext) -> Vec<Variant> {
         }
     }
     v
+}
+
+/// How each lockfile at the top of the repository installs. Only for
+/// package managers that read the repository config the scan found the
+/// Package Firewall in: pip and Yarn may not, so they would go around it.
+const INSTALLS: &[(&str, &str, &str)] = &[
+    ("package-lock.json", "npm", "npm ci"),
+    ("pnpm-lock.yaml", "npm", "pnpm install --frozen-lockfile"),
+    ("Cargo.lock", "cargo", "cargo fetch --locked"),
+    ("Gemfile.lock", "gem", "bundle install"),
+];
+
+fn installs(ctx: &RepoContext) -> Vec<Variant> {
+    INSTALLS
+        .iter()
+        .filter(|(lock, eco, _)| {
+            ctx.package_firewall.iter().any(|e| e == eco)
+                && ctx.manifests.iter().any(|m| m.path == *lock)
+        })
+        .map(|(_, _, run)| Variant {
+            program: run.split(' ').next().unwrap_or_default().to_string(),
+            run: (*run).to_string(),
+        })
+        .collect()
 }
 
 /// The choices that apply to `ctx` (by ecosystem), in the rule's order.
@@ -190,12 +226,27 @@ pub fn generate(r: &Rule, ctx: &RepoContext) -> String {
             pats.join("|")
         ));
     }
+    if r.script.is_some() {
+        s.push_str(&format!(
+            "(\n{}\n) || status=$?\n{}",
+            r.body.trim_end(),
+            emit(r)
+        ));
+        return s;
+    }
     let choices = applicable(r, ctx);
     let group = |pred: &dyn Fn(&Choice) -> bool| -> Vec<Vec<Variant>> {
         choices
             .iter()
             .filter(|c| pred(c))
-            .map(|c| variants(c, ctx))
+            .flat_map(|c| {
+                let v = variants(c, ctx);
+                if runs_all(c) {
+                    v.into_iter().map(|x| vec![x]).collect()
+                } else {
+                    vec![v]
+                }
+            })
             .filter(|v| !v.is_empty())
             .collect()
     };
@@ -233,12 +284,17 @@ pub fn generate(r: &Rule, ctx: &RepoContext) -> String {
             "keleustes: {name} skipped, nothing installed to run it{hint}"
         ))
     ));
-    s.push_str(&format!(
+    s.push_str(&emit(r));
+    s
+}
+
+/// The script's end: tells a local Keleustes, then exits with the result.
+fn emit(r: &Rule) -> String {
+    format!(
         "if have keleustes; then\n  keleustes hook emit {event} --repo . --rule {id} --status \"$status\" >/dev/null 2>&1 || true\nfi\nexit $status\n",
         event = r.event,
         id = r.id,
-    ));
-    s
+    )
 }
 
 #[cfg(test)]
@@ -285,7 +341,7 @@ mod tests {
     }
 
     fn rule(id: &str) -> Rule {
-        crate::rules::merge(&[])
+        crate::rules::merge(&[], &[])
             .0
             .into_iter()
             .find(|r| r.id == id)
@@ -319,6 +375,48 @@ mod tests {
         );
         let t = generate(&rule("tests-pre-push"), &ctx());
         assert!(t.contains("have npm; then\n    npm test || status=$?"));
+    }
+
+    #[test]
+    fn every_suite_and_lockfile_runs() {
+        let mut c = ctx();
+        c.test_suites.push(TestSuite {
+            name: "cargo".into(),
+            command: vec!["cargo".into(), "test".into()],
+            ..Default::default()
+        });
+        let t = generate(&rule("tests-pre-push"), &c);
+        assert!(t.contains("  if have npm; then"), "{t}");
+        assert!(t.contains("  if have cargo; then"), "{t}");
+
+        // A lockfile below the top, or an ecosystem the firewall does not
+        // serve, is not installed.
+        for (path, eco) in [("package-lock.json", "npm"), ("Cargo.lock", "cargo")] {
+            c.manifests.push(Manifest {
+                path: path.into(),
+                kind: path.into(),
+                ecosystem: eco.into(),
+                lock: true,
+            });
+        }
+        let r = rule("update-post-merge");
+        assert!(variants(&r.choose[0], &c).is_empty());
+        c.package_firewall = vec!["npm".into()];
+        let t = generate(&r, &c);
+        assert!(t.contains("npm ci || status=$?"), "{t}");
+        assert!(!t.contains("cargo fetch"), "{t}");
+    }
+
+    #[test]
+    fn container_files_match_under_any_suffix() {
+        let c = RepoContext {
+            iac: vec![kls_readiness::context::IacFile {
+                kind: "dockerfile".into(),
+                path: "Dockerfile".into(),
+            }],
+            ..Default::default()
+        };
+        assert!(patterns(Files::Iac, &c).contains(&"Dockerfile.*".to_string()));
     }
 
     #[cfg(unix)]

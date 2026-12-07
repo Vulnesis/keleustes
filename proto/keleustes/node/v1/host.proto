@@ -565,6 +565,16 @@ message ReadinessMachineContext {
   // Clouds with CLI config on this machine ("aws", "gcp", "azure",
   // "kubernetes", "cloudflare"): names only, never profiles or accounts.
   repeated string clouds = 3;
+  // Coding harnesses used by this account.
+  repeated ReadinessHarness harnesses = 4;
+}
+
+message ReadinessHarness {
+  // belai's harness id: "claude-code", "codex", "opencode", ...
+  string id = 1;
+  // Names of the account's own agents and skills there, never their text.
+  repeated string agents = 2;
+  repeated string skills = 3;
 }
 
 message ReadinessTool {

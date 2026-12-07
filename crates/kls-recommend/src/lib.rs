@@ -16,13 +16,19 @@
 //!   to the repository in a pull request (`propose_pr`), or the tool's
 //!   install commands.
 //!
+//! A rule can offer a workflow, agents or a skill instead ([`offer`]).
+//!
 //! Findings go through the readiness reconcile, so they open, refresh,
 //! close when the hook appears and stay dismissed when dismissed.
 
+pub mod checks;
 pub mod eval;
 pub mod library;
+pub mod offer;
 pub mod rules;
 pub mod script;
+
+use std::sync::Arc;
 
 /// Rule family prefix: findings are `recommend.<id>`.
 pub const FAMILY: &str = "recommend";
@@ -32,8 +38,25 @@ pub const FAMILY: &str = "recommend";
 /// process that ingests reports calls this, and [`library::use_library`]
 /// for the user's rules, before its first ingest.
 pub fn register() {
+    kls_readiness::lookups::register(
+        FAMILY,
+        Arc::new(|core| {
+            let rules = library::in_use();
+            Box::pin(async move { Ok(serde_json::to_value(offer::state(&core, &rules).await?)?) })
+        }),
+    );
+    kls_readiness::fix::register(
+        offer::USE_TEMPLATE,
+        Arc::new(|core, args| Box::pin(offer::use_template(core, args))),
+    );
     kls_readiness::rules::register(
         FAMILY,
-        Box::new(|f, _l, _o| eval::evaluate(f, &library::in_use())),
+        Box::new(|f, l, _o| {
+            let st = l
+                .extra
+                .get(FAMILY)
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            eval::evaluate(f, &library::in_use(), st.as_ref())
+        }),
     );
 }

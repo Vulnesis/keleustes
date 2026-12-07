@@ -7,6 +7,8 @@ description = "Keleustes recommendations: contextual git hooks and webhook workf
 
 [dependencies]
 kls-core.workspace = true
+kls-engine.workspace = true
+kls-store.workspace = true
 async-trait.workspace = true
 kls-readiness.workspace = true
 kls-scan.workspace = true
