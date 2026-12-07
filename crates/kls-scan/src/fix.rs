@@ -21,6 +21,7 @@ pub const FIXES: &[&str] = &[
     "upload_signing_key",
     "allowed_signers",
     "install_hook",
+    "install_library",
 ];
 
 /// git config keys a fix may set.
@@ -156,6 +157,7 @@ async fn git_config(scope: &str, repo: &str, key: &str, value: Option<&str>) -> 
 pub async fn apply(fix: &str, a: &Value) -> Result<String> {
     match fix {
         "install_hook" => crate::hookfix::install(a).await,
+        "install_library" => crate::harness::install(a),
         "git_config" => {
             let scope = arg(a, "scope")?;
             let repo = a["repo"].as_str().unwrap_or("");

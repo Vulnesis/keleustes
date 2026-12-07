@@ -2,7 +2,9 @@
 
 Keleustes recommends git hooks for each repository, based on what the
 repository is built with (see [Repository context](readiness.md#repository-context))
-and what is installed on the machine. Recommendations are readiness actions
+and what is installed on the machine. It also [offers](#offers) workflows
+for the repositories it manages, and agents and a skill for the coding
+harnesses on a machine. Recommendations are readiness actions
 under the rule family `recommend.*`. They appear in the same list, and you
 run, dismiss and mark them done the same way.
 
@@ -16,11 +18,48 @@ run, dismiss and mark them done the same way.
 | `recommend.secrets-pre-commit` | pre-commit | Always | Vulnesis secrets, otherwise `gitleaks protect --staged` |
 | `recommend.sast-pre-push` | pre-push | The repository uses a language static analysis covers | Vulnesis SAST, otherwise `semgrep` |
 | `recommend.tests-pre-push` | pre-push | A test suite was detected | The detected test suite commands |
+| `recommend.sca-post-checkout` | post-checkout | The repository has a package manifest | Vulnesis SCA, otherwise `osv-scanner` |
+| `recommend.update-post-merge` | post-merge | The repository's own config sends npm, Cargo or Bundler through the Package Firewall, and it has a lockfile at the top | `npm ci`, `pnpm install --frozen-lockfile`, `cargo fetch --locked`, `bundle install` |
+| `recommend.signed-commit-msg` | commit-msg | `commit.gpgsign` is on in the clone | The `signed-message` check |
+| `recommend.signed-pre-push` | pre-push | `commit.gpgsign` is on in the clone | The `signed-commits` check |
+| `recommend.vex-pre-push` | pre-push | The repository has a `.vulnesis` or `.vulnetix` folder | The `vex-with-fix` check |
 
-The hooks for `sca-*` and `iac-on-change` only do work when a matching file
+The hooks for `sca-*`, `update-post-merge` and `iac-on-change` only do work when a matching file
 changed. The match uses the manifest and IaC file names this repository
 actually has (and `*.tf`, `Dockerfile*` and `Containerfile*` for Terraform
 and containers).
+
+Nothing is installed after a checkout. A branch can change the registry
+its packages come from and the scripts they run, so switching to someone
+else's branch must not install it. After a merge, the dependency check
+runs first when both hooks are installed in the clone by Keleustes, and a
+failure stops the install.
+
+## Checks
+
+Some hooks run a check, a short script, instead of choosing a command:
+
+| Check | Refuses |
+|---|---|
+| `signed-message` | A commit while `commit.gpgsign` is off (including `git -c commit.gpgsign=false`), or one whose message breaks the trailer policy. Git signs after this hook, so `--no-gpg-sign` gets past it; `signed-commits` catches that. |
+| `signed-commits` | A push that sends a commit with no signature. It does not verify signatures: the forge holds the keys. |
+| `vex-with-fix` | A push whose commits name a CVE or GHSA, or have a `fix(security):` or `security:` subject, when neither the push nor the branch has a `.json` file in `.vulnesis/vex/` or `.vulnetix/vex/`. |
+
+The trailer policy is in git config, for one clone or with `--global`, and
+empty until you set it:
+
+```
+git config --add keleustes.requireTrailer Signed-off-by
+git config --add keleustes.refuseTrailer Co-authored-by
+```
+
+To change a check, copy `builtin/git-hooks/<name>.sh` in the library folder
+to `git-hooks/<name>.sh`. A new file there is a new check for your own
+rules. A check is the body of a POSIX `sh` script: it gets the hook's
+arguments and standard input, and a non-zero exit stops the commit or push.
+A hook that is already installed keeps its text until you install it again.
+
+`git commit --no-verify` and `git push --no-verify` skip hooks, as always.
 
 ## Missing or enhance
 
@@ -83,6 +122,52 @@ existing lefthook config, or husky already running the event),
 Both fixes are audited and respect the kill switch, like every readiness
 fix. A local install on another machine is queued for that machine's
 reporter.
+
+## Offers
+
+An offer is one action per machine, whatever the number of repositories.
+
+| Rule | Offers | When |
+|---|---|---|
+| `recommend.workflow-issue-fix` | Workflow `issue-fix` | Open issues |
+| `recommend.workflow-remediation` | Workflow `remediation-candidates` | Open issues |
+| `recommend.workflow-follow-up` | Workflow `remediation-follow-up` | Open issues |
+| `recommend.workflow-ci-failure` | Workflow `ci-failure-fixer` | CI and a test suite |
+| `recommend.workflow-hardening` | Workflow `actions-workflow-hardening` | CI |
+| `recommend.workflow-dependency-alerts` | Workflow `dependabot-alert-triage` | A package manifest |
+| `recommend.workflow-secret-alerts` | Workflow `secret-leak-response` | Always |
+| `recommend.workflow-code-scanning` | Workflow `code-scanning-triage` | CodeQL or Semgrep config |
+| `recommend.agents-dependencies` | The dependency triage agent of each ecosystem | A package manifest |
+| `recommend.skill-operator` | Skill `keleustes-operator` | The machine Keleustes runs on |
+
+**Workflows.** The action is on the machine Keleustes runs on. It lists the
+managed repositories with a clone there that no workflow covers, and how
+many matching events went unanswered in the last 30 days. The fix
+(`use_template`) makes a draft limited to those repositories. Nothing runs
+until you publish it. A repository is covered by a workflow made from the
+same template (a draft counts), or by a live one the rule names in
+`satisfied_by`: a template id, `default:<key>` for a seeded default, or
+`event:<name>` for any workflow started by that event.
+
+**Agents and skills.** The action has one fix (`install_library`) for each
+harness found that can take them, which adds the files for your account
+(`~/.claude/agents`, `~/.config/opencode/agent`, `~/.agents/skills`, ...).
+Once one harness has them all, the action closes. To add an agent or skill
+from your library anywhere else, or to one repository:
+
+```
+keleustes library install agent belai:deps-go --harness claude-code
+keleustes library install skill keleustes-operator --harness codex --repo .
+```
+
+- Agents are written for Claude Code and opencode. Other harnesses' agent
+  formats are not supported yet. Skills go to every harness with a skills
+  folder.
+- The library's item is used before the builtin of the same name. The part
+  of the name before `:` is dropped.
+- An agent limited to reading stays limited. The model is left to the
+  harness.
+- A file that is already there with other text is never replaced.
 
 ## Paired workflows
 
@@ -152,8 +237,15 @@ rules:
 | `files` | Run only when a manifest (`manifests`) or IaC file (`iac`) changed, or always (`any`). |
 | `when.ecosystems`, `when.iac`, `when.languages` | The repository has one of these. An empty list means any. |
 | `when.test_suites` | The repository has a detected test suite. |
+| `when.scanners` | The repository has config for one of these scanners (`vulnesis`, `semgrep`, `gitleaks`, ...). An empty list means any. |
+| `when.ci` | The repository has CI definitions. |
+| `when.issues` | The repository has open issues. |
+| `when.local` | Offers only: the machine Keleustes runs on. |
+| `when.signing` | `commit.gpgsign` is on in the clone. |
+| `offer` | One of `workflow: <template id>`, `skill: <name>` or `agents: [{name, ecosystems}]`, instead of a hook (no `event`, `choose` or `script`). See [Offers](#offers). |
+| `script` | A [check](#checks) to run, instead of `choose`. |
 | `satisfied_by` | Programs that mean an existing hook already covers the rule. `cargo audit` also matches `cargo audit --deny warnings`. |
-| `choose[].run` | The command. `{tests}` stands for the detected test suites. |
+| `choose[].run` | The command. `{tests}` stands for the detected test suites, `{install}` for installing the lockfiles the Package Firewall serves. All of them run. |
 | `choose[].tool` | The catalogue tool that must be installed for this choice to run here. |
 | `choose[].ecosystem` | Only for repositories with this package ecosystem. |
 | `choose[].exclusive`, `choose[].fallback` | See [Choosing the command](#choosing-the-command). |

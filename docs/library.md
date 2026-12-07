@@ -13,7 +13,8 @@ The folder is `library` in the data directory (on Linux
 | `library.files` | `true` | `false` leaves the folder alone and keeps the library in the database only. |
 | `library.dir` | empty | Another folder for the library. |
 
-`keleustes library dir` prints the folder. `keleustes library sync` runs one
+`keleustes library install` adds an agent or skill to a coding harness
+([Offers](recommendations.md#offers)). `keleustes library dir` prints the folder. `keleustes library sync` runs one
 pass now. The running app also runs one at start, after every save in the
 app, and every 3 seconds.
 
@@ -76,7 +77,8 @@ Workflows. Only items a published workflow reaches are drawn.
 | Model tiers | `models.yaml` (see [Model tiers](#model-tiers-modelsyaml)) |
 | Workflow | `workflows/<slug>.yaml` |
 | Recommendation rules (docs/recommendations.md) | `recommendations/<name>.yaml` |
-| Builtin agents, crews and rules (read-only) | `builtin/agents/<name>.md`, `builtin/crews/<name>.yaml`, `builtin/recommendations.yaml` |
+| Checks that recommended git hooks run (docs/recommendations.md) | `git-hooks/<name>.sh` |
+| Builtin agents, crews, rules and checks (read-only) | `builtin/agents/<name>.md`, `builtin/crews/<name>.yaml`, `builtin/recommendations.yaml`, `builtin/git-hooks/<name>.sh` |
 
 A `:` in a name is written as `+` in the file name, so `belai:security` is
 `agents/belai+security.md`. The name inside the file is the one that counts.
@@ -168,7 +170,8 @@ Runs keep the version they started on.
 rules Keleustes ships, written again on every pass (an edit there is
 undone). To change an agent or crew, copy it into `agents/` or `crews/`;
 to change a rule, copy it into a file in `recommendations/` (a rule with
-a built-in's id replaces it). A saved agent with a builtin's name is used
+a built-in's id replaces it); to change a check, copy it into
+`git-hooks/`. A saved agent with a builtin's name is used
 in its place; a saved crew with a builtin's name sets that crew's members.
 
 ## Model tiers: models.yaml

@@ -824,6 +824,33 @@ impl Store {
         })
     }
 
+    /// The newest `limit` events since `since` whose kind starts with
+    /// `prefix`, oldest first.
+    pub async fn events_since(&self, since: i64, prefix: &str, limit: i64) -> Result<Vec<Event>> {
+        let rows = sqlx::query(self.sql(
+            "SELECT id, at, kind, subject, data_json FROM events \
+             WHERE at >= ? AND substr(kind, 1, ?) = ? ORDER BY id DESC LIMIT ?",
+        ))
+        .bind(since)
+        .bind(prefix.len() as i32)
+        .bind(prefix)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .rev()
+            .map(|r| {
+                Ok(Event {
+                    id: r.try_get("id")?,
+                    at: r.try_get("at")?,
+                    kind: r.try_get("kind")?,
+                    subject: r.try_get("subject")?,
+                    data_json: r.try_get("data_json")?,
+                })
+            })
+            .collect()
+    }
+
     pub async fn events_after(&self, after: i64, limit: i64) -> Result<Vec<Event>> {
         let rows = sqlx::query(self.sql(
             "SELECT id, at, kind, subject, data_json FROM events WHERE id > ? ORDER BY id LIMIT ?",

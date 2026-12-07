@@ -195,6 +195,16 @@ fn install_dispatched(hooks: &Path, event: &str, name: &str, script: &str) -> Re
     Ok(notes.join("\n"))
 }
 
+/// The hook's own arguments as lefthook passes them on.
+pub fn lefthook_args(event: &str) -> &'static str {
+    match event {
+        "commit-msg" | "prepare-commit-msg" => " {1}",
+        "pre-push" => " {1} {2}",
+        "post-checkout" => " {1} {2} {3}",
+        _ => "",
+    }
+}
+
 fn install_lefthook(
     repo: &Path,
     git_dir: &Path,
@@ -233,7 +243,11 @@ fn install_lefthook(
     let mut cmd = Mapping::new();
     cmd.insert(
         Y::String("run".into()),
-        Y::String(format!("sh {}", shell_quote(&target.to_string_lossy()))),
+        Y::String(format!(
+            "sh {}{}",
+            shell_quote(&target.to_string_lossy()),
+            lefthook_args(event)
+        )),
     );
     cmds.insert(Y::String(name.into()), Y::Mapping(cmd));
     std::fs::write(&local, serde_norway::to_string(&doc)?)?;

@@ -47,6 +47,7 @@ const SKIP_DIRS: &[&str] = &[
     "target",
     "dist",
     "build",
+    ".vulnesis",
     ".vulnetix",
     ".idea",
     ".vscode",
@@ -193,6 +194,7 @@ const SCANNERS: &[(&str, &str)] = &[
     (".kics.yml", "kics"),
     (".tfsec/", "tfsec"),
     (".trufflehogignore", "trufflehog"),
+    (".vulnesis/", "vulnesis"),
     (".vulnetix/", "vulnesis"),
 ];
 
@@ -369,9 +371,12 @@ pub fn read_repo(
         }
     }
     c.clouds = clouds.into_iter().collect();
-    c.vulnesis_config = root.join(".vulnetix").is_dir();
-    if c.vulnesis_config {
-        scanners.insert(("vulnesis".into(), ".vulnetix".into()));
+    // belai renames a project's .vulnetix to .vulnesis.
+    for dir in [".vulnesis", ".vulnetix"] {
+        if root.join(dir).is_dir() {
+            c.vulnesis_config = true;
+            scanners.insert(("vulnesis".into(), dir.into()));
+        }
     }
     c.scanners = scanners
         .into_iter()

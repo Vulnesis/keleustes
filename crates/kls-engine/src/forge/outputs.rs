@@ -637,6 +637,7 @@ pub const SENSITIVE_PATHS: &[&str] = &[
     "**/.env.*",
     "**/*.pem",
     "**/*.key",
+    ".vulnesis/**",
     ".vulnetix/**",
 ];
 

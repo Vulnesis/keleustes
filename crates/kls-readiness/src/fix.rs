@@ -40,6 +40,28 @@ pub async fn apply(r: &Remedy) -> Result<String> {
 /// they act on the forge, not on a clone.
 pub const MAIN_FIXES: &[&str] = &["propose_pr", "webhook_apply", "webhook_ask"];
 
+/// A fix on main that another crate runs (the recommender's
+/// `use_template`). The action is checked again right after it.
+pub type ExtraFix = std::sync::Arc<
+    dyn Fn(Core, serde_json::Value) -> futures::future::BoxFuture<'static, Result<String>>
+        + Send
+        + Sync,
+>;
+
+static EXTRA: std::sync::RwLock<Vec<(&'static str, ExtraFix)>> = std::sync::RwLock::new(Vec::new());
+
+/// Adds (or, under the same name, replaces) a fix main runs.
+pub fn register(name: &'static str, f: ExtraFix) {
+    let mut v = EXTRA.write().unwrap_or_else(|e| e.into_inner());
+    v.retain(|(n, _)| *n != name);
+    v.push((name, f));
+}
+
+fn extra(name: &str) -> Option<ExtraFix> {
+    let v = EXTRA.read().unwrap_or_else(|e| e.into_inner());
+    v.iter().find(|(n, _)| *n == name).map(|(_, f)| f.clone())
+}
+
 /// One file of a `propose_pr` fix.
 #[derive(Clone, Debug, Default, Serialize, serde::Deserialize)]
 pub struct ProposedFile {
@@ -147,16 +169,18 @@ pub async fn run_fix(core: &Core, id: &str, index: usize, who: &str) -> Result<F
     let r = remedies
         .get(index)
         .ok_or_else(|| anyhow!("action {id} has no remedy {index}"))?;
-    let main_fix = MAIN_FIXES.contains(&r.fix.as_str());
+    let extra = extra(&r.fix);
+    let main_fix = extra.is_some() || MAIN_FIXES.contains(&r.fix.as_str());
     if r.kind != "fix" || !(main_fix || kls_scan::fix::FIXES.contains(&r.fix.as_str())) {
         bail!("remedy {index} is not something Keleustes runs; run the command yourself");
     }
     kls_core::control::check(core, "readiness_fix", id, who).await?;
 
     if main_fix {
-        let result = match r.fix.as_str() {
-            "webhook_apply" => webhook_apply(core, &r.args).await,
-            "webhook_ask" => webhook_ask(core, &r.args).await,
+        let result = match (&extra, r.fix.as_str()) {
+            (Some(f), _) => f(core.clone(), r.args.clone()).await,
+            (None, "webhook_apply") => webhook_apply(core, &r.args).await,
+            (None, "webhook_ask") => webhook_ask(core, &r.args).await,
             _ => propose_pr(core, &r.args, who).await,
         };
         audit(
@@ -169,7 +193,7 @@ pub async fn run_fix(core: &Core, id: &str, index: usize, who: &str) -> Result<F
         )
         .await;
         let output = result?;
-        if r.fix == "webhook_apply" {
+        if extra.is_some() || r.fix == "webhook_apply" {
             let checked = complete(core, id, who).await?;
             return Ok(Fixed {
                 output,

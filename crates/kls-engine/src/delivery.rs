@@ -31,16 +31,11 @@ pub struct Unanswered {
     pub repos: Vec<String>,
 }
 
-/// Reads events after `after_id` (at most `limit`) and groups the GitHub
-/// ones no trigger started a run for.
+/// Groups the GitHub events since `since` (the newest `limit`) that no
+/// trigger started a run for.
 pub async fn unanswered(core: &Core, since: i64, limit: i64) -> Result<Vec<Unanswered>> {
     let s = core.store();
-    let events: Vec<Event> = s
-        .events_after(0, limit.max(1))
-        .await?
-        .into_iter()
-        .filter(|e| e.at >= since && e.kind.starts_with("github."))
-        .collect();
+    let events: Vec<Event> = s.events_since(since, "github.", limit.max(1)).await?;
     let mut answered: HashSet<i64> = HashSet::new();
     for sch in s.schedules().await? {
         for f in s.trigger_fires(&sch.id, since).await? {
@@ -309,6 +304,9 @@ mod tests {
         let u = unanswered(&core, 0, 1000).await.unwrap();
         assert_eq!(u.len(), 1);
         assert_eq!((u[0].name.as_str(), u[0].count), ("pull_request.opened", 3));
+        // The newest count, however many came before them.
+        let u2 = unanswered(&core, 0, 2).await.unwrap();
+        assert_eq!(u2[0].count, 2);
         let r = rank_templates(&u);
         assert!(
             r.iter()
