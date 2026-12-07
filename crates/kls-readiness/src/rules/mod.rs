@@ -90,6 +90,10 @@ pub const RULES: &[(&str, &str)] = &[
         ingress::ADDRESS,
         "Webhooks point at an address forges can reach",
     ),
+    (
+        ingress::PERMISSION,
+        "Permission to manage each repository's webhook",
+    ),
     (ingress::DRIFT, "Webhooks as Keleustes set them"),
     (ingress::UNREACHABLE, "Webhook deliveries arrive"),
 ];
@@ -210,5 +214,18 @@ mod tests {
         assert_eq!(q("Ada Lovelace"), "'Ada Lovelace'");
         assert_eq!(q("it's"), r"'it'\''s'");
         assert_eq!(q(""), "''");
+    }
+
+    /// Reconcile never closes an action whose rule is not listed here.
+    #[test]
+    fn every_ingress_rule_is_listed() {
+        for r in [
+            ingress::ADDRESS,
+            ingress::PERMISSION,
+            ingress::DRIFT,
+            ingress::UNREACHABLE,
+        ] {
+            assert!(evaluated(r), "{r}");
+        }
     }
 }

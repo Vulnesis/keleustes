@@ -16,7 +16,7 @@ use kls_core::github::{DEFAULT_POLL_INTERVAL_S, kinds, settings};
 use kls_store::now_ms;
 use serde::Serialize;
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 pub const CALLER: &str = "poller";
 
@@ -85,9 +85,14 @@ pub async fn connections(core: &Core) -> Result<Vec<Connection>> {
         .collect())
 }
 
-/// One pass over the managed repositories of enabled orgs, per connection.
-pub async fn poll_once(core: &Core, selector: &Selector) -> Result<PollReport> {
-    pass(core, selector, None).await
+/// One pass over the managed repositories of enabled orgs, per connection,
+/// except those in `rest` (keys).
+pub async fn poll_once(
+    core: &Core,
+    selector: &Selector,
+    rest: &BTreeSet<String>,
+) -> Result<PollReport> {
+    pass(core, selector, None, rest).await
 }
 
 /// The same pass for the repositories in `only` (keys), without the org
@@ -97,13 +102,14 @@ pub async fn poll_repos(
     selector: &Selector,
     only: &BTreeSet<String>,
 ) -> Result<PollReport> {
-    pass(core, selector, Some(only)).await
+    pass(core, selector, Some(only), &BTreeSet::new()).await
 }
 
 async fn pass(
     core: &Core,
     selector: &Selector,
     only: Option<&BTreeSet<String>>,
+    rest: &BTreeSet<String>,
 ) -> Result<PollReport> {
     let mut rep = PollReport {
         at: now_ms(),
@@ -117,9 +123,8 @@ async fn pass(
     let conns = connections(core).await?;
     let orgs = core.store().gh_orgs().await?;
     let mut managed = core.store().gh_managed_repos().await?;
-    if let Some(only) = only {
-        managed.retain(|r| only.contains(&r.full_name));
-    }
+    managed
+        .retain(|r| only.is_none_or(|o| o.contains(&r.full_name)) && !rest.contains(&r.full_name));
     // Repositories a board project mirrors (setting `github.issue_mirror`).
     let mirrored: BTreeSet<String> = core
         .issue_mirrors()
@@ -381,6 +386,44 @@ pub async fn enabled(core: &Core) -> bool {
         .ok()
         .flatten()
         .is_none_or(|v| v.trim() != "off")
+}
+
+/// A repository whose webhook works is read by the timer once in this many
+/// intervals.
+pub const HOOKED_INTERVALS: i64 = 5;
+/// A webhook works while its last delivery is this recent.
+const HEARD_MS: i64 = 24 * 60 * 60_000;
+
+/// The repositories the timer may leave out: a webhook of ours announces
+/// everything there, one delivery arrived lately (`heard`), and it was read
+/// (`read`) within [`HOOKED_INTERVALS`]. Board cards reach their issues in a
+/// timer's pass only, so a repository with cards is never left out.
+pub async fn resting(
+    core: &Core,
+    heard: &HashMap<String, i64>,
+    read: &HashMap<String, i64>,
+    interval: i64,
+) -> Result<BTreeSet<String>> {
+    let now = now_ms();
+    let within =
+        |m: &HashMap<String, i64>, k: &str, ms: i64| m.get(k).is_some_and(|at| now - at < ms);
+    let mut out = BTreeSet::new();
+    if heard.is_empty() {
+        return Ok(out);
+    }
+    for key in crate::ingress::reconcile::covered(core).await? {
+        if !within(heard, &key, HEARD_MS) || !within(read, &key, HOOKED_INTERVALS * interval) {
+            continue;
+        }
+        let issues = core.store().gh_issues(Some(&key), None).await?;
+        let cards = issues
+            .iter()
+            .any(|i| i.card_id.as_deref().is_some_and(|c| !c.is_empty()));
+        if !cards && core.issue_mirror_of(&key).await?.is_none() {
+            out.insert(key);
+        }
+    }
+    Ok(out)
 }
 
 /// When the next pass may start after `rep`.

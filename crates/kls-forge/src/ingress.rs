@@ -9,11 +9,13 @@
 //!
 //! - [`address`]: the path a repository's hook delivers to, from its key.
 //! - [`secret`]: the secret of a path, derived from one sealed master key.
+//! - [`choice`]: the events it asks for.
 //! - [`hook`]: the webhook a repository should have on its forge.
 //! - [`reconcile`]: adds it there, or edits it when it drifted.
 //! - [`server`]: the listener.
 
 pub mod address;
+pub mod choice;
 pub mod hook;
 pub mod reconcile;
 pub mod secret;

@@ -38,7 +38,7 @@ pub async fn apply(r: &Remedy) -> Result<String> {
 
 /// Fixes Keleustes main runs itself, whatever machine the action is on:
 /// they act on the forge, not on a clone.
-pub const MAIN_FIXES: &[&str] = &["propose_pr", "webhook_apply"];
+pub const MAIN_FIXES: &[&str] = &["propose_pr", "webhook_apply", "webhook_ask"];
 
 /// One file of a `propose_pr` fix.
 #[derive(Clone, Debug, Default, Serialize, serde::Deserialize)]
@@ -97,8 +97,16 @@ async fn webhook_apply(core: &Core, args: &serde_json::Value) -> Result<String> 
         Action::Update { .. } => Ok(format!("corrected the webhook of {repo}")),
         Action::Nothing { .. } => Ok(format!("the webhook of {repo} is in step")),
         Action::Elsewhere { url, .. } => bail!("the webhook of {repo} delivers to {url}"),
-        Action::Blocked { why } => bail!("{why}"),
+        Action::Blocked { why, .. } => bail!("{why}"),
     }
+}
+
+/// Asks an administrator of `args.repo` for its webhook, in an issue.
+async fn webhook_ask(core: &Core, args: &serde_json::Value) -> Result<String> {
+    let repo = args["repo"].as_str().unwrap_or("");
+    let svc = kls_forge::service(core);
+    let url = kls_forge::ingress::reconcile::ask(&svc, repo, "user").await?;
+    Ok(format!("asked in {url}"))
 }
 
 async fn audit(
@@ -148,6 +156,7 @@ pub async fn run_fix(core: &Core, id: &str, index: usize, who: &str) -> Result<F
     if main_fix {
         let result = match r.fix.as_str() {
             "webhook_apply" => webhook_apply(core, &r.args).await,
+            "webhook_ask" => webhook_ask(core, &r.args).await,
             _ => propose_pr(core, &r.args, who).await,
         };
         audit(
@@ -168,14 +177,18 @@ pub async fn run_fix(core: &Core, id: &str, index: usize, who: &str) -> Result<F
                 checked,
             });
         }
-        // The gap stays until the pull request merges; the next scan sees
-        // it open and says so on the action.
+        // The gap stays until someone acts; the next scan sees the pull
+        // request or issue and says so on the action.
+        let waiting = match r.fix.as_str() {
+            "webhook_ask" => "waiting for an administrator to add the webhook",
+            _ => "waiting for the pull request to merge",
+        };
         return Ok(Fixed {
             output,
             machine_key: a.machine_key.clone(),
             checked: Checked::Blocked {
                 action: a.clone(),
-                problems: vec!["waiting for the pull request to merge".into()],
+                problems: vec![waiting.into()],
             },
         });
     }

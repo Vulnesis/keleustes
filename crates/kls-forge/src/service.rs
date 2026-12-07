@@ -40,6 +40,10 @@ pub struct Service {
     full: AtomicBool,
     /// Repositories a webhook delivery said changed, not read yet.
     woken: Mutex<BTreeSet<String>>,
+    /// When each repository's last delivery arrived, since the start.
+    heard: Mutex<HashMap<String, i64>>,
+    /// When each repository was last read.
+    read: Mutex<HashMap<String, i64>>,
     /// One pass at a time: two would read the same cursor and emit twice.
     pass: tokio::sync::Mutex<()>,
     last: Mutex<Option<PollReport>>,
@@ -106,6 +110,8 @@ impl Service {
             kick: tokio::sync::Notify::new(),
             full: AtomicBool::new(false),
             woken: Mutex::new(BTreeSet::new()),
+            heard: Mutex::default(),
+            read: Mutex::default(),
             pass: tokio::sync::Mutex::new(()),
             last: Mutex::new(None),
             started: AtomicBool::new(false),
@@ -640,6 +646,7 @@ impl Service {
 
     /// A webhook delivery said `key` changed: the poller reads it next.
     pub fn wake_repo(&self, key: &str) {
+        self.heard.lock().unwrap().insert(key.into(), now_ms());
         self.woken.lock().unwrap().insert(key.to_string());
         self.kick.notify_one();
     }
@@ -653,16 +660,47 @@ impl Service {
         }
         let _one = self.pass.lock().await;
         let r = poller::poll_repos(&self.core, &self.selector, &only).await;
+        if let Ok(rep) = &r {
+            self.note_read(rep, only.iter().cloned());
+        }
         if r.as_ref().map_or(true, |rep| rep.refused.is_some()) {
             self.woken.lock().unwrap().extend(only);
         }
         r.map(Some)
     }
 
-    /// Runs one pass (also what the poller does).
+    /// A pass that met errors counts for no repository.
+    fn note_read(&self, rep: &PollReport, keys: impl Iterator<Item = String>) {
+        if rep.refused.is_none() && rep.errors.is_empty() {
+            let mut read = self.read.lock().unwrap();
+            read.extend(keys.map(|k| (k, rep.at)));
+        }
+    }
+
+    /// Runs one pass over every managed repository.
     pub async fn poll_once(&self) -> Result<PollReport> {
+        self.poll_except(&BTreeSet::new()).await
+    }
+
+    /// The timer's pass: repositories with a working webhook are read less
+    /// often ([`poller::resting`]).
+    pub async fn poll_due(&self, interval: i64) -> Result<PollReport> {
+        let heard = self.heard.lock().unwrap().clone();
+        let read = self.read.lock().unwrap().clone();
+        let rest = poller::resting(&self.core, &heard, &read, interval).await;
+        let rest = rest.unwrap_or_else(|e| {
+            tracing::warn!("forge poll: {e:#}");
+            BTreeSet::new()
+        });
+        self.poll_except(&rest).await
+    }
+
+    async fn poll_except(&self, rest: &BTreeSet<String>) -> Result<PollReport> {
         let _one = self.pass.lock().await;
-        let rep = poller::poll_once(&self.core, &self.selector).await?;
+        let rep = poller::poll_once(&self.core, &self.selector, rest).await?;
+        let managed = self.core.store().gh_managed_repos().await?;
+        let keys = managed.into_iter().map(|r| r.full_name);
+        self.note_read(&rep, keys.filter(|k| !rest.contains(k)));
         if !rep.errors.is_empty() {
             self.selector.invalidate();
         }
@@ -694,9 +732,15 @@ impl Service {
                         }
                     }
                 }
-                if me.full.swap(false, Ordering::SeqCst) || now_ms() >= next {
+                let full = me.full.swap(false, Ordering::SeqCst);
+                if full || now_ms() >= next {
                     next = if poller::enabled(&me.core).await {
-                        match me.poll_once().await {
+                        let pass = if full {
+                            me.poll_once().await
+                        } else {
+                            me.poll_due(interval).await
+                        };
+                        match pass {
                             Ok(rep) => poller::next_at(&rep, interval),
                             Err(e) => {
                                 tracing::warn!("forge poll: {e:#}");
