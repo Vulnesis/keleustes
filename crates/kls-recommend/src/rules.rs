@@ -1,6 +1,7 @@
 //! Recommendation rules as YAML: the built-in catalogue, replaced or
 //! extended by the files in `<data>/library/recommendations/`.
 
+use crate::checks;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -33,6 +34,10 @@ pub struct When {
     pub languages: Option<Vec<String>>,
     /// The repository has a detected test suite.
     pub test_suites: bool,
+    /// The repository has config for one of these scanners (empty: any).
+    pub scanners: Option<Vec<String>>,
+    /// Commits in this clone are signed (`commit.gpgsign`).
+    pub signing: bool,
 }
 
 /// One command a rule can run.
@@ -43,7 +48,9 @@ pub struct Choice {
     pub tool: Option<String>,
     /// Only for repositories with this package ecosystem.
     pub ecosystem: Option<String>,
-    /// The command. `{tests}` stands for the repository's test suites.
+    /// The command. `{tests}` stands for the repository's test suites,
+    /// `{install}` for installing its lockfiles through the Package
+    /// Firewall.
     pub run: String,
     /// When it can run, nothing else in the rule runs.
     pub exclusive: bool,
@@ -75,6 +82,11 @@ pub struct Rule {
     /// repository is covered.
     pub satisfied_by: Vec<String>,
     pub choose: Vec<Choice>,
+    /// A check to run instead of choosing a command ([`crate::checks`]).
+    pub script: Option<String>,
+    /// The check's text, read by [`load`].
+    #[serde(skip)]
+    pub body: String,
     /// A catalogue tool to offer installing when no choice can run here.
     pub install: Option<String>,
     pub webhook: Option<Webhook>,
@@ -113,7 +125,15 @@ impl Rule {
             if self.title.trim().is_empty() {
                 bail!("rule {}: a title is required", self.id);
             }
-            if self.choose.is_empty() || self.choose.iter().any(|c| c.run.trim().is_empty()) {
+            if let Some(s) = &self.script {
+                if !checks::valid_name(s) {
+                    bail!("rule {}: script {s:?} is not a check name", self.id);
+                }
+                if !self.choose.is_empty() {
+                    bail!("rule {}: give script or choose, not both", self.id);
+                }
+            } else if self.choose.is_empty() || self.choose.iter().any(|c| c.run.trim().is_empty())
+            {
                 bail!(
                     "rule {}: choose needs at least one command, none empty",
                     self.id
@@ -146,11 +166,13 @@ pub fn parse(text: &str) -> Result<Vec<Rule>> {
 /// The built-in rules with `dir`'s files applied in name order: a rule
 /// with a built-in's id replaces it, `disabled: true` removes it, a new id
 /// adds one. A file that does not parse is skipped and named in the
-/// returned problems.
+/// returned problems, and so is a rule whose check cannot be read. Checks
+/// come from the `git-hooks` folder beside `dir`.
 pub fn load(dir: Option<&Path>) -> (Vec<Rule>, Vec<String>) {
     let mut rules = parse(BUILTIN).expect("the built-in recommendations parse");
     let mut problems = Vec::new();
     let Some(dir) = dir else {
+        read_checks(&mut rules, None, &mut problems);
         return (rules, problems);
     };
     let mut files: Vec<_> = std::fs::read_dir(dir)
@@ -177,7 +199,25 @@ pub fn load(dir: Option<&Path>) -> (Vec<Rule>, Vec<String>) {
         }
     }
     rules.retain(|r| !r.disabled);
+    let own = dir.parent().map(|p| p.join(checks::DIR));
+    read_checks(&mut rules, own.as_deref(), &mut problems);
     (rules, problems)
+}
+
+fn read_checks(rules: &mut Vec<Rule>, dir: Option<&Path>, problems: &mut Vec<String>) {
+    rules.retain_mut(|r| {
+        let Some(name) = &r.script else { return true };
+        match checks::text(name, dir) {
+            Ok(t) => {
+                r.body = t;
+                true
+            }
+            Err(e) => {
+                problems.push(format!("rule {}: {e:#}", r.id));
+                false
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -202,6 +242,50 @@ mod tests {
         assert!(r.iter().any(|r| r.id == "lint"));
         assert_eq!(p.len(), 1, "{p:?}");
         assert!(p[0].contains("20-bad.yaml"));
+    }
+
+    #[test]
+    fn a_rules_check_comes_from_the_folder_or_the_builtins() {
+        let lib = tempfile::tempdir().unwrap();
+        let dir = lib.path().join("recommendations");
+        let own = lib.path().join(checks::DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&own).unwrap();
+        let rule = |id: &str, script: &str| {
+            format!("  - id: {id}\n    title: T\n    event: pre-push\n    script: {script}\n")
+        };
+        std::fs::write(
+            dir.join("a.yaml"),
+            format!(
+                "rules:\n{}{}",
+                rule("mine", "mine"),
+                rule("lost", "nowhere")
+            ),
+        )
+        .unwrap();
+        std::fs::write(own.join("mine.sh"), "exit 3\n").unwrap();
+        std::fs::write(own.join("vex-with-fix.sh"), "exit 4\n").unwrap();
+        let (r, p) = load(Some(&dir));
+        let body = |id: &str| r.iter().find(|r| r.id == id).map(|r| r.body.as_str());
+        assert_eq!(body("mine"), Some("exit 3\n"));
+        assert_eq!(
+            body("vex-pre-push"),
+            Some("exit 4\n"),
+            "a file replaces the built-in"
+        );
+        assert!(body("signed-pre-push").unwrap().contains("gpgsig"));
+        assert_eq!(body("lost"), None);
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0].contains("git-hooks/nowhere.sh"), "{p:?}");
+        assert!(parse(&format!("rules:\n{}", rule("x", "../x"))).is_err());
+        assert!(
+            parse(&format!(
+                "rules:\n{}    choose: [{{run: a}}]\n",
+                rule("x", "y")
+            ))
+            .is_err(),
+            "a check and a choice"
+        );
     }
 
     #[test]

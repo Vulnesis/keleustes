@@ -146,3 +146,75 @@ rules:
       event: pull_request
       workflow: ci-failure-fixer
     severity: info
+
+  - id: sca-post-checkout
+    title: Check dependencies when switching to a branch that changes them
+    description: >-
+      After a checkout that changes a manifest or lockfile, the branch's
+      dependencies are checked, so a vulnerable or malicious package is
+      known before it is installed. Nothing is installed.
+    event: post-checkout
+    files: manifests
+    when:
+      ecosystems: []
+    satisfied_by: [vulnesis, vulnetix, osv-scanner]
+    choose:
+      - tool: vulnesis
+        run: vulnesis sca --path . --fail-on high,malware --quiet
+        exclusive: true
+      - tool: osv-scanner
+        run: osv-scanner scan source -r .
+        fallback: true
+    install: vulnesis
+    severity: info
+
+  - id: update-post-merge
+    title: Install through the Package Firewall after a pull changes a lockfile
+    description: >-
+      After a merge or pull changes a manifest or lockfile, the lockfile is
+      installed through the Package Firewall the repository is set up for.
+      It runs after the dependency check for the same event, which stops it
+      when that check fails.
+    event: post-merge
+    files: manifests
+    satisfied_by: [npm ci, npm install, npm i, pnpm install, pnpm i, cargo fetch, bundle install]
+    choose:
+      - run: "{install}"
+    severity: info
+
+  - id: signed-commit-msg
+    title: Keep commit signing and the trailer policy
+    description: >-
+      A commit is refused when signing has been turned off, or when its
+      message breaks the trailer policy set in git config
+      (keleustes.requireTrailer and keleustes.refuseTrailer). In a pull
+      request this asks everyone on the repository to sign.
+    event: commit-msg
+    when:
+      signing: true
+    script: signed-message
+    severity: info
+
+  - id: signed-pre-push
+    title: Push only signed commits
+    description: >-
+      A push is refused when a commit it sends has no signature, for
+      example one made with --no-gpg-sign or rewritten by a tool that does
+      not sign. In a pull request this asks everyone on the repository to
+      sign.
+    event: pre-push
+    when:
+      signing: true
+    script: signed-commits
+    severity: info
+
+  - id: vex-pre-push
+    title: Push a vulnerability fix with its VEX document
+    description: >-
+      A push whose commits name a CVE or GHSA, or are marked as security
+      fixes, is refused until the branch also carries a VEX document.
+    event: pre-push
+    when:
+      scanners: [vulnesis]
+    script: vex-with-fix
+    severity: low

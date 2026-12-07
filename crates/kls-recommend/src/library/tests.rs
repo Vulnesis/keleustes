@@ -22,6 +22,27 @@ async fn rule_files_are_checked_kept_and_shown_with_a_builtin_copy() {
         rules::BUILTIN
     );
 
+    for (n, t) in checks::BUILTIN {
+        assert_eq!(
+            std::fs::read_to_string(root.join(format!("builtin/git-hooks/{n}.sh"))).unwrap(),
+            *t
+        );
+    }
+
+    // A check that does not parse is refused, one that does is kept.
+    let rep = save(&core, "git-hooks/mine.sh", "exit 1\n").await.unwrap();
+    assert!(rep.refused.is_empty(), "{rep:?}");
+    #[cfg(unix)]
+    {
+        let rep = save(&core, "git-hooks/mine.sh", "if true; then\n")
+            .await
+            .unwrap();
+        assert_eq!(rep.refused.len(), 1, "{rep:?}");
+        kls_core::library_fs::delete(&core, "git-hooks/mine.sh")
+            .await
+            .unwrap();
+    }
+
     // A broken edit is refused and left on disk; the reason is shown.
     let rep = save(
         &core,

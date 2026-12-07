@@ -154,7 +154,7 @@ fn an_existing_hook_is_enhanced_and_a_shared_manager_blocks_local_installs() {
     assert!(fixes(sca).is_empty(), "{:?}", fixes(sca));
     assert_eq!(
         sca.details["snippet"],
-        "sh .keleustes/hooks/keleustes-sca-on-manifest.sh\n"
+        "sh .keleustes/hooks/keleustes-sca-on-manifest.sh \"$@\"\n"
     );
     // husky has no pre-push hook: the pull request adds one.
     let mut repo = npm_repo();
@@ -263,4 +263,58 @@ fn registered_rules_run_with_the_readiness_rules() {
     );
     assert!(all.iter().any(|o| matches!(o,
         Outcome::Found(x) if x.scope.rule == "recommend.sca-on-manifest")));
+}
+
+#[test]
+fn signing_and_vex_rules_wait_for_their_conditions() {
+    let mut repo = npm_repo();
+    let v = found(&facts(&["vulnesis"], repo.clone()));
+    for id in [
+        "signed-commit-msg",
+        "signed-pre-push",
+        "vex-pre-push",
+        "update-post-merge",
+    ] {
+        assert!(one(&v, id).is_none(), "{id}");
+    }
+    assert!(one(&v, "sca-post-checkout").is_some());
+
+    repo.git.commit_gpgsign = true;
+    repo.context.package_firewall = vec!["npm".into()];
+    repo.context.manifests.push(Manifest {
+        path: "package-lock.json".into(),
+        kind: "package-lock.json".into(),
+        ecosystem: "npm".into(),
+        lock: true,
+    });
+    repo.context.scanners = vec![kls_readiness::context::ScannerConfig {
+        tool: "vulnesis".into(),
+        path: ".vulnesis".into(),
+    }];
+    let v = found(&facts(&["vulnesis"], repo.clone()));
+    let msg = one(&v, "signed-commit-msg").expect("signing is on");
+    assert_eq!(fixes(msg), ["install_hook", "propose_pr"]);
+    assert_eq!(msg.details["check"], "signed-message");
+    // lefthook hands a command the message file only when it is asked to.
+    let files = msg.remedies.iter().find(|r| r.fix == "propose_pr").unwrap();
+    assert!(
+        files.args["files"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("run: sh .keleustes/hooks/keleustes-signed-commit-msg.sh {1}\n")
+    );
+    assert!(one(&v, "signed-pre-push").is_some());
+    assert!(one(&v, "vex-pre-push").is_some());
+    assert_eq!(
+        one(&v, "update-post-merge").unwrap().details["runsHere"],
+        json!(["npm ci"])
+    );
+
+    // The installed hook closes it.
+    repo.context.hooks.hooks = vec![Hook {
+        event: "pre-push".into(),
+        source: "git".into(),
+        tokens: vec!["keleustes-vex-pre-push".into()],
+    }];
+    assert!(one(&found(&facts(&[], repo)), "vex-pre-push").is_none());
 }

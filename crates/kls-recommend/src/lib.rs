@@ -19,6 +19,7 @@
 //! Findings go through the readiness reconcile, so they open, refresh,
 //! close when the hook appears and stay dismissed when dismissed.
 
+pub mod checks;
 pub mod eval;
 pub mod library;
 pub mod rules;

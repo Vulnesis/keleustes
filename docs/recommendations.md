@@ -16,11 +16,48 @@ run, dismiss and mark them done the same way.
 | `recommend.secrets-pre-commit` | pre-commit | Always | Vulnesis secrets, otherwise `gitleaks protect --staged` |
 | `recommend.sast-pre-push` | pre-push | The repository uses a language static analysis covers | Vulnesis SAST, otherwise `semgrep` |
 | `recommend.tests-pre-push` | pre-push | A test suite was detected | The detected test suite commands |
+| `recommend.sca-post-checkout` | post-checkout | The repository has a package manifest | Vulnesis SCA, otherwise `osv-scanner` |
+| `recommend.update-post-merge` | post-merge | The repository's own config sends npm, Cargo or Bundler through the Package Firewall, and it has a lockfile at the top | `npm ci`, `pnpm install --frozen-lockfile`, `cargo fetch --locked`, `bundle install` |
+| `recommend.signed-commit-msg` | commit-msg | `commit.gpgsign` is on in the clone | The `signed-message` check |
+| `recommend.signed-pre-push` | pre-push | `commit.gpgsign` is on in the clone | The `signed-commits` check |
+| `recommend.vex-pre-push` | pre-push | The repository has a `.vulnesis` or `.vulnetix` folder | The `vex-with-fix` check |
 
-The hooks for `sca-*` and `iac-on-change` only do work when a matching file
+The hooks for `sca-*`, `update-post-merge` and `iac-on-change` only do work when a matching file
 changed. The match uses the manifest and IaC file names this repository
 actually has (and `*.tf`, `Dockerfile*` and `Containerfile*` for Terraform
 and containers).
+
+Nothing is installed after a checkout. A branch can change the registry
+its packages come from and the scripts they run, so switching to someone
+else's branch must not install it. After a merge, the dependency check
+runs first when both hooks are installed in the clone by Keleustes, and a
+failure stops the install.
+
+## Checks
+
+Some hooks run a check, a short script, instead of choosing a command:
+
+| Check | Refuses |
+|---|---|
+| `signed-message` | A commit while `commit.gpgsign` is off (including `git -c commit.gpgsign=false`), or one whose message breaks the trailer policy. Git signs after this hook, so `--no-gpg-sign` gets past it; `signed-commits` catches that. |
+| `signed-commits` | A push that sends a commit with no signature. It does not verify signatures: the forge holds the keys. |
+| `vex-with-fix` | A push whose commits name a CVE or GHSA, or have a `fix(security):` or `security:` subject, when neither the push nor the branch has a `.json` file in `.vulnesis/vex/` or `.vulnetix/vex/`. |
+
+The trailer policy is in git config, for one clone or with `--global`, and
+empty until you set it:
+
+```
+git config --add keleustes.requireTrailer Signed-off-by
+git config --add keleustes.refuseTrailer Co-authored-by
+```
+
+To change a check, copy `builtin/git-hooks/<name>.sh` in the library folder
+to `git-hooks/<name>.sh`. A new file there is a new check for your own
+rules. A check is the body of a POSIX `sh` script: it gets the hook's
+arguments and standard input, and a non-zero exit stops the commit or push.
+A hook that is already installed keeps its text until you install it again.
+
+`git commit --no-verify` and `git push --no-verify` skip hooks, as always.
 
 ## Missing or enhance
 
@@ -152,8 +189,11 @@ rules:
 | `files` | Run only when a manifest (`manifests`) or IaC file (`iac`) changed, or always (`any`). |
 | `when.ecosystems`, `when.iac`, `when.languages` | The repository has one of these. An empty list means any. |
 | `when.test_suites` | The repository has a detected test suite. |
+| `when.scanners` | The repository has config for one of these scanners (`vulnesis`, `semgrep`, `gitleaks`, ...). An empty list means any. |
+| `when.signing` | `commit.gpgsign` is on in the clone. |
+| `script` | A [check](#checks) to run, instead of `choose`. |
 | `satisfied_by` | Programs that mean an existing hook already covers the rule. `cargo audit` also matches `cargo audit --deny warnings`. |
-| `choose[].run` | The command. `{tests}` stands for the detected test suites. |
+| `choose[].run` | The command. `{tests}` stands for the detected test suites, `{install}` for installing the lockfiles the Package Firewall serves. All of them run. |
 | `choose[].tool` | The catalogue tool that must be installed for this choice to run here. |
 | `choose[].ecosystem` | Only for repositories with this package ecosystem. |
 | `choose[].exclusive`, `choose[].fallback` | See [Choosing the command](#choosing-the-command). |

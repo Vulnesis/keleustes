@@ -537,6 +537,7 @@ pub fn starter(path: &str) -> String {
         "recommendation" => {
             "rules:\n  - id: \n    title: \n    event: pre-commit\n    files: any\n".into()
         }
+        "git_hook" => "# Runs as a git hook; a non-zero exit stops it.\nexit 0\n".into(),
         k => lf::render_item(k, &name, "", ""),
     }
 }
