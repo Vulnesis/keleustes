@@ -13,6 +13,7 @@
 mod actions;
 mod budgets;
 mod files;
+mod hosts;
 mod provider;
 #[cfg(test)]
 mod tests;
@@ -179,10 +180,11 @@ impl Session {
     }
 
     /// Applies or rejects the pending write, then lets the model answer.
-    pub async fn decide(&mut self, core: &Core, apply: bool) -> Result<()> {
+    /// `typed` is what the person typed for [`Pending::confirm`].
+    pub async fn decide(&mut self, core: &Core, apply: bool, typed: &str) -> Result<()> {
         trial::require(core, &self.target).await?;
         let target = self.target.clone();
-        self.decide_with(core, apply, |h| {
+        self.decide_with(core, apply, typed, |h| {
             let (core, target) = (core.clone(), target.clone());
             async move { provider::complete(&core, &target, &system_prompt(), &h).await }
         })
@@ -209,16 +211,29 @@ impl Session {
         self.run(core, model).await
     }
 
-    async fn decide_with<F, Fut>(&mut self, core: &Core, apply: bool, model: F) -> Result<()>
+    async fn decide_with<F, Fut>(
+        &mut self,
+        core: &Core,
+        apply: bool,
+        typed: &str,
+        model: F,
+    ) -> Result<()>
     where
         F: Fn(Vec<Msg>) -> Fut,
         Fut: Future<Output = Result<String>>,
     {
+        // A mistyped name leaves the write waiting.
+        if let Some(name) = self.pending.as_ref().and_then(Pending::confirm)
+            && apply
+            && typed.trim() != name
+        {
+            bail!("type {name} to apply this");
+        }
         let Some(p) = self.pending.take() else {
             bail!("nothing is waiting");
         };
         let (kind, result) = if apply {
-            match p.apply(core).await {
+            match p.apply(core, typed).await {
                 Ok(done) => (kinds::APPLIED, format!("applied: {done}")),
                 Err(e) => (kinds::REJECTED, format!("not applied: {e:#}")),
             }

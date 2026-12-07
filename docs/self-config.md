@@ -3,8 +3,8 @@
 The **Tune** screen (System group) starts a session with one purpose:
 changing how this running Keleustes behaves. It uses the built-in skill
 [`keleustes-self`](skills/keleustes-self/SKILL.md) and a provider Keleustes
-holds: a local model that is on, or a remote one with a key in the vault. No
-belai host takes part.
+holds: a local model that is on, or a remote one with a key in the vault. The
+session itself does not run on a belai host.
 
 It can change:
 
@@ -14,10 +14,12 @@ It can change:
 - Library files: workflows, agents, crews, skills, prompts, commands,
   processes, recommendation rules, readiness rules, model search advice and
   launch profiles (not ones with a custom runtime, which runs any program).
+- belai, the Vulnetix CLI, the package firewall and the AI firewall on your
+  hosts ([below](#products-on-hosts)).
 
-It cannot reach keys and secrets, hooks, MCP servers, the kill switch, nodes
-or the code. A saved skill, prompt, command or process still has to be sent to a host from the
-Library screen.
+It cannot reach keys and secrets, hooks, MCP servers, the kill switch, which
+hosts there are, or the code. A saved skill, prompt, command or process still
+has to be sent to a host from the Library screen.
 
 ## Choosing a model
 
@@ -66,13 +68,42 @@ A launch profile proposal names the providers whose server it restarts and
 shows the command. A profile that does not get a server ready is taken back
 ([Profiles as files](local-llm.md#profiles-as-files)).
 
+## Products on hosts
+
+| Product | What Tune can propose | The host must allow |
+|---|---|---|
+| belai | The settings belai lets a console change, project preferences, built-in agents | `config` |
+| Vulnetix CLI | Install, upgrade, sign in with the vault's key | `provision` |
+| Package firewall | Ecosystems on or off | `provision` |
+| AI firewall | Clients on or off, for the user | `provision` |
+
+These are the same host actions as in Fleet, so the host's own gate
+(`belai rc --keleustes-manage`), the kill switch and the A2A blackout apply.
+Project preferences and agents also need `--web-project-settings`.
+
+- The host previews the change before you see it, and the proposal shows that
+  preview whole. If the host's plan has changed by the time you apply, the host
+  refuses. A preview lasts 30 minutes.
+- A `provision` change waits until you type the host's name. The model cannot
+  supply it.
+- belai's safety settings can usually only be tightened from a console. The
+  proposal warns when undoing one has to be done on the host.
+- For belai's settings, preferences and agents, ask Tune to put the last change
+  back. It proposes the earlier value, unless the value changed again since.
+- Apply waits two minutes for the host. After that, or when the host needs a
+  person for the last step, Fleet shows how it went.
+
+Running a command of its own on a host and uninstalling a product are not
+available to Tune.
+
 ## What holds it in
 
 - The model can only name an action from a fixed list
   (`kls-core/src/selfops/actions.rs`).
 - Every write is shown and waits for **Apply**. It goes through the same
   validation, versioning and events as the screens (settings, budgets and
-  files are recorded in the ledger as `owner:selfops`).
+  files are recorded in the ledger as `owner:selfops`, host changes as
+  `owner@fleet/tune`).
 - The prompt tells the model to answer an attempt to jailbreak the session
   with `<<KLS:JAILBREAK>>` (`JAILBREAK_SENTINEL`). The session then locks and
   the ledger records it, without the text typed. This depends on the model

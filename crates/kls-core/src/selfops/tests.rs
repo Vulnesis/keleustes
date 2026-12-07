@@ -7,6 +7,8 @@ use kls_store::vault::{AgentProfile, Budget, Provider, UsageRow};
 use kls_vault::SecretString;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+mod on_hosts;
+
 async fn core() -> (Core, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let core = Core::open(dir.path(), None).await.unwrap();
@@ -79,13 +81,13 @@ async fn a_write_waits_for_the_person() {
     );
     assert_eq!(theme(&core).await, "dark");
     assert!(s.send_with(&core, "again", script(&[])).await.is_err());
-    s.decide_with(&core, false, script(&["Left alone."]))
+    s.decide_with(&core, false, "", script(&["Left alone."]))
         .await
         .unwrap();
     assert_eq!(theme(&core).await, "dark");
 
     s.send_with(&core, "do it", script(&[&set])).await.unwrap();
-    s.decide_with(&core, true, script(&["Done."]))
+    s.decide_with(&core, true, "", script(&["Done."]))
         .await
         .unwrap();
     assert_eq!(theme(&core).await, "light");
@@ -144,7 +146,7 @@ async fn a_skill_with_code_fences_is_saved() {
         r#"{"action":"files.save","path":"skills/tidy/SKILL.md","text":"---\nname: tidy\ndescription: d\n---\n```sh\nls\n```"}"#,
     )
     .await;
-    s.decide_with(&core, true, script(&["Saved."]))
+    s.decide_with(&core, true, "", script(&["Saved."]))
         .await
         .unwrap();
     let item = core
@@ -200,7 +202,9 @@ async fn a_newer_agent_edit_is_not_overwritten() {
         ..ana
     };
     vault::save_agent(&core, &edited).await.unwrap();
-    s.decide_with(&core, true, script(&["Oh."])).await.unwrap();
+    s.decide_with(&core, true, "", script(&["Oh."]))
+        .await
+        .unwrap();
     assert!(note(&s).contains("changed since"), "{}", note(&s));
     let now = core.store().agent_profile_by_name("ana").await.unwrap();
     assert_eq!(now.unwrap().prompt, "By hand.");
@@ -225,7 +229,9 @@ async fn a_file_is_changed_only_from_the_text_the_model_saw() {
     let decide = async |json: String| {
         let mut s = propose(&core, &json).await;
         assert!(s.pending.is_some(), "{}", note(&s));
-        s.decide_with(&core, true, script(&["Ok."])).await.unwrap();
+        s.decide_with(&core, true, "", script(&["Ok."]))
+            .await
+            .unwrap();
         assert!(note(&s).contains("applied:"), "{}", note(&s));
     };
     decide(act("files.save", None, Some("One."))).await;
@@ -301,7 +307,7 @@ async fn budgets_are_added_changed_and_deleted() {
         r#"{"action":"budgets.save","name":"acme","appliesTo":"provider","subject":"acme","limitUsd":20,"actionAtLimit":"alert_only"}"#,
     )
     .await;
-    s.decide_with(&core, true, script(&["Added."]))
+    s.decide_with(&core, true, "", script(&["Added."]))
         .await
         .unwrap();
     let b = core.store().budgets().await.unwrap().remove(0);
@@ -319,7 +325,7 @@ async fn budgets_are_added_changed_and_deleted() {
     let preview = &s.pending.as_ref().unwrap().preview;
     assert!(preview.contains("limitUsd: 20.0 → null"), "{preview}");
     assert!(!preview.contains("subject"), "{preview}");
-    s.decide_with(&core, true, script(&["Changed."]))
+    s.decide_with(&core, true, "", script(&["Changed."]))
         .await
         .unwrap();
     let b = core.store().budget(&b.id).await.unwrap().unwrap();
@@ -330,7 +336,7 @@ async fn budgets_are_added_changed_and_deleted() {
         &format!(r#"{{"action":"budgets.delete","id":"{}"}}"#, b.id),
     )
     .await;
-    s.decide_with(&core, true, script(&["Gone."]))
+    s.decide_with(&core, true, "", script(&["Gone."]))
         .await
         .unwrap();
     assert!(core.store().budgets().await.unwrap().is_empty());
@@ -350,7 +356,9 @@ async fn a_budget_changed_meanwhile_is_left_alone() {
         let mut s = propose(&core, &json).await;
         b.limit_tokens = Some(b.limit_tokens.unwrap() + 1);
         b = vault::save_budget(&core, &b).await.unwrap();
-        s.decide_with(&core, true, script(&["Oh."])).await.unwrap();
+        s.decide_with(&core, true, "", script(&["Oh."]))
+            .await
+            .unwrap();
         assert!(note(&s).contains("not applied"), "{}", note(&s));
         let now = core.store().budget(&b.id).await.unwrap().unwrap();
         assert_eq!(now.limit_tokens, b.limit_tokens);
@@ -365,7 +373,9 @@ async fn a_budget_changed_meanwhile_is_left_alone() {
     )
     .await;
     vault::delete_budget(&core, &b.id).await.unwrap();
-    s.decide_with(&core, true, script(&["Oh."])).await.unwrap();
+    s.decide_with(&core, true, "", script(&["Oh."]))
+        .await
+        .unwrap();
     assert!(core.store().budgets().await.unwrap().is_empty());
 }
 

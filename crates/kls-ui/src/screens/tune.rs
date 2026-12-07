@@ -36,12 +36,15 @@ pub struct Screen {
     /// costs tokens.
     provider: Option<(String, bool)>,
     input: String,
+    /// The host name typed to confirm the pending change.
+    typed: String,
 }
 
 #[derive(Clone)]
 enum Turn {
     Send(String),
-    Decide(bool),
+    /// Apply or reject, with the host name typed for it.
+    Decide(bool, String),
 }
 
 impl Screen {
@@ -53,6 +56,7 @@ impl Screen {
             slot: Arc::default(),
             provider: None,
             input: String::new(),
+            typed: String::new(),
         }
     }
 
@@ -75,7 +79,7 @@ impl Screen {
         model.act(move |m| async move {
             let r = match turn {
                 Turn::Send(t) => session.send(m.core(), &t).await,
-                Turn::Decide(apply) => session.decide(m.core(), apply).await,
+                Turn::Decide(apply, typed) => session.decide(m.core(), apply, &typed).await,
             };
             let mut s = slot.lock().unwrap();
             if s.generation == generation {
@@ -176,8 +180,8 @@ impl Screen {
                 .and_then(|(id, local)| choices.iter().find(|c| c.id == *id && c.local == *local))
         };
         ui.label(
-            "Change settings, budgets, workflows, agents, skills and recommendations by \
-             asking. Nothing is written until you apply it.",
+            "Change settings, budgets, workflows, agents, skills, recommendations and the \
+             Vulnesis products on your hosts by asking. Nothing is written until you apply it.",
         );
         ui.add_space(8.0);
         let mut chosen: Option<Target> = None;
@@ -223,7 +227,7 @@ impl Screen {
         {
             ui.label(
                 RichText::new(format!(
-                    "What the session reads (settings, budgets, workflows, agents, skills) is sent to {}.",
+                    "What the session reads (settings, budgets, workflows, agents, skills, host names and their settings) is sent to {}.",
                     c.name
                 ))
                 .size(12.0)
@@ -297,6 +301,7 @@ impl Screen {
             };
             self.provider = None;
             self.input.clear();
+            self.typed.clear();
             return;
         }
         let Some(session) = session else {
@@ -327,12 +332,23 @@ impl Screen {
                         ui.set_width(ui.available_width());
                         ui.label(RichText::new(format!("Proposed: {}", pending.action)).strong());
                         ui.label(kit::mono(&pending.preview, 12.0, p.muted));
+                        let name = pending.confirm();
+                        if let Some(name) = name {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.typed)
+                                    .hint_text(format!("type {name}"))
+                                    .desired_width(240.0),
+                            );
+                        }
+                        let ok = name.is_none_or(|n| self.typed.trim() == n);
                         ui.horizontal(|ui| {
-                            if ui.button("Apply").clicked() {
-                                self.turn(model, Turn::Decide(true));
-                            }
-                            if kit::ghost_button(ui, "Reject").clicked() {
-                                self.turn(model, Turn::Decide(false));
+                            let apply = ui
+                                .add_enabled(ok, egui::Button::new("Apply"))
+                                .on_disabled_hover_text("Type the host name")
+                                .clicked();
+                            if apply || kit::ghost_button(ui, "Reject").clicked() {
+                                let typed = std::mem::take(&mut self.typed);
+                                self.turn(model, Turn::Decide(apply, typed));
                             }
                         });
                     });
