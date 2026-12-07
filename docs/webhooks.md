@@ -20,14 +20,25 @@ Webhooks are off until you turn them on, because they open a port.
    keleustes config ingress.webhooks on
    ```
 
-3. **Get the repository's webhook settings** and enter them on the forge
-   page it names:
+3. **Add the webhooks.** `plan` shows what would change on the forge and
+   `apply` does it. Name repositories with `--repo`, or use `--all` for every
+   managed one:
 
    ```sh
-   keleustes webhooks show acme/api --secret
+   keleustes webhooks plan --repo acme/api
+   keleustes webhooks apply --repo acme/api
+   keleustes webhooks status --repo acme/api
    ```
 
-GitHub sends a ping when you save the hook. A 202 answer means it works.
+GitHub sends a ping when a hook is added. `status` shows when the last
+delivery arrived, and what GitHub or GitLab reports about the hook.
+
+Only a repository administrator can manage webhooks. If you are not one, send
+an administrator the settings and the page to enter them on:
+
+```sh
+keleustes webhooks show acme/api --secret
+```
 
 If your provider puts you behind carrier-grade NAT, your router has no public
 address to forward from. Use a tunnel, or stay with polling.
@@ -56,6 +67,30 @@ file is read at the next start, or when a setting changes.
 
 GitLab needs an `https` public address. It sends the secret itself in a
 header instead of signing the body, so plain HTTP would give the secret away.
+
+## Changing and removing
+
+Run `apply` again after you change the public address, `ingress.tls` or
+`ingress.generation`. It edits the webhook it added before and never adds a
+second one. It also puts back what someone changed on the forge.
+
+| `plan` says | Meaning |
+|---|---|
+| add | The repository has no webhook of ours. |
+| update | Ours differs; the reason follows. A webhook at exactly our address that `apply` did not write counts as ours, and is updated once because its secret cannot be read. |
+| in step | Nothing to do. |
+| left alone | A webhook has our path at another address. It may be a colleague's Keleustes, or yours before a reinstall. `apply --adopt` takes it over. |
+| not possible | The reason follows, such as a missing permission. |
+
+All other webhooks are left alone. `keleustes webhooks remove` deletes ours;
+run it before you stop managing a repository or clear the public address.
+
+- The secret goes to the forge through the CLI signed in on this machine,
+  never through a node.
+- Gitea and Forgejo ignore a new secret when a webhook is edited, so there an
+  update deletes the webhook and adds it again. They have no setting per
+  webhook to skip the certificate check, so `insecure_ssl` is refused.
+- Every change is in the audit ledger, without the secret.
 
 ## Address and secret
 
