@@ -147,9 +147,14 @@ impl Level {
     }
 }
 
+/// Deletes one session from its host for good (sessions::purge). The only
+/// config action that needs a confirmed preview.
+pub const SESSION_DELETE: &str = "session_delete";
+
 /// The closed list of host action kinds and their class.
-pub const KINDS: [(&str, Class); 32] = [
+pub const KINDS: [(&str, Class); 34] = [
     ("inventory_refresh", Class::Read),
+    ("native_rescan", Class::Read),
     ("product_probe", Class::Read),
     ("config_get", Class::Read),
     ("preflight", Class::Read),
@@ -160,6 +165,7 @@ pub const KINDS: [(&str, Class); 32] = [
     ("repo_untrust", Class::Config),
     ("worktree_drop", Class::Config),
     ("session_prune", Class::Config),
+    (SESSION_DELETE, Class::Config),
     ("agents_set", Class::Config),
     ("product_install", Class::Provision),
     ("product_upgrade", Class::Provision),
@@ -1237,6 +1243,9 @@ async fn policy(
             return Err(Refusal::SettingsChanged);
         }
     }
+    if req.kind == SESSION_DELETE && !req.dry_run && !preview_current(core, req).await {
+        return Err(Refusal::PreviewStale);
+    }
     if matches!(class, Class::Provision | Class::Shell) && !req.dry_run {
         let name = core
             .store()
@@ -1501,6 +1510,7 @@ pub async fn apply_update(core: &Core, node_id: &str, u: Update) -> Result<HostA
     emit_row(core, kind, &row, extra.clone()).await?;
     if changed {
         audit(core, &row, kind, "host", outcome, &row.error, extra).await?;
+        crate::sessions::purge::removed(core, &row).await?;
     }
     Ok(row)
 }

@@ -997,6 +997,10 @@ impl Store {
                 .await?
                 .rows_affected();
         }
+        for t in ["session_extras", "session_usage"] {
+            let q = format!("DELETE FROM {t} WHERE session_id = ?");
+            sqlx::query(self.sql(&q)).bind(id).execute(&mut *tx).await?;
+        }
         let entry = self
             .ledger_append_tx(&mut tx, tombstone)
             .await?
@@ -1010,6 +1014,33 @@ impl Store {
                 audit_lines: n[2],
             },
         )))
+    }
+
+    /// Marks a session as deleted from its host: what the host replays of it
+    /// is not stored again.
+    pub async fn mark_session_purged(&self, session_id: &str, node_id: &str) -> Result<()> {
+        sqlx::query(self.sql(
+            "INSERT INTO purged_sessions (session_id, node_id, purged_at) VALUES (?, ?, ?) \
+             ON CONFLICT (session_id) DO NOTHING",
+        ))
+        .bind(session_id)
+        .bind(node_id)
+        .bind(now_ms())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Whether `node_id`'s session was deleted from its host.
+    pub async fn session_purged(&self, session_id: &str, node_id: &str) -> Result<bool> {
+        Ok(sqlx::query(
+            self.sql("SELECT session_id FROM purged_sessions WHERE session_id = ? AND node_id = ?"),
+        )
+        .bind(session_id)
+        .bind(node_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .is_some())
     }
 
     // ---- settings document ---------------------------------------------------

@@ -601,6 +601,17 @@ impl Core {
     /// audit lines) and chains a `session_deleted` tombstone. The session's
     /// host audit lines are folded into the ledger first, so they survive.
     pub async fn delete_session(&self, id: &str, reason: &str) -> Result<LedgerEntry> {
+        self.delete_session_by(id, reason, "owner", "user").await
+    }
+
+    /// [`Self::delete_session`] for another actor than the owner at the app.
+    pub async fn delete_session_by(
+        &self,
+        id: &str,
+        reason: &str,
+        actor: &str,
+        actor_kind: &str,
+    ) -> Result<LedgerEntry> {
         self.audit_sync().await?;
         let Some(s) = self.store().session(id).await? else {
             bail!("unknown session {id}");
@@ -608,8 +619,8 @@ impl Core {
         let reason: String = reason.trim().chars().take(500).collect();
         let tomb = LedgerDraft {
             kind: "session_deleted".into(),
-            actor: "owner".into(),
-            actor_kind: "user".into(),
+            actor: actor.into(),
+            actor_kind: actor_kind.into(),
             msg: format!(
                 "Session {} deleted{}",
                 if s.title.is_empty() {

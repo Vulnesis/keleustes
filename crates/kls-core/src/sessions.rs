@@ -19,6 +19,8 @@ pub mod axes;
 pub mod context;
 /// How a session ended, and role-manager decisions in transcripts (WP5).
 pub mod outcome;
+/// Deleting a session from its host and from here, and scanning hosts now.
+pub mod purge;
 /// Resume or fork a belai session, run an approved plan (#46, #52).
 pub mod resume;
 /// Start fields of session, worker and crew dispatches and MCP bindings (P3).

@@ -223,6 +223,26 @@ impl Store {
         Ok(n)
     }
 
+    /// The native session a harness session on `node_id` wrote, by the
+    /// harness's own id; the most recent when two stores hold that id.
+    pub async fn native_session_by_id(
+        &self,
+        node_id: &str,
+        harness: &str,
+        native_id: &str,
+    ) -> Result<Option<NativeSession>> {
+        let r = sqlx::query(self.sql(&format!(
+            "SELECT {COLS} FROM native_sessions WHERE node_id = ? AND harness = ? \
+             AND native_id = ? ORDER BY modified_at DESC, key LIMIT 1"
+        )))
+        .bind(node_id)
+        .bind(harness)
+        .bind(native_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        r.as_ref().map(row_of).transpose()
+    }
+
     /// One native session of a node.
     pub async fn native_session(&self, node_id: &str, key: &str) -> Result<Option<NativeSession>> {
         let r = sqlx::query(self.sql(&format!(

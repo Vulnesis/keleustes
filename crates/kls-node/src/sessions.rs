@@ -197,11 +197,27 @@ pub fn inbox_pb(item: &InboxItem) -> anyhow::Result<pb::InboxItem> {
     })
 }
 
+impl Svc {
+    /// The session was deleted: what its host replays is acknowledged, so
+    /// the host stops sending it, and not stored.
+    async fn purged(&self, node: &str, session_id: &str) -> Result<bool, Status> {
+        self.hub
+            .core()
+            .store()
+            .session_purged(session_id, node)
+            .await
+            .map_err(internal)
+    }
+}
+
 #[tonic::async_trait]
 impl Sessions for Svc {
     async fn upsert(&self, req: Request<pb::SessionUpsert>) -> Result<Response<pb::Ok>, Status> {
         let node = authenticate(&self.hub, &req).await?;
         let u = req.into_inner();
+        if self.purged(&node, &u.session_id).await? {
+            return Ok(Response::new(pb::Ok {}));
+        }
         let mut upd = extras_of(&u);
         let plan = crate::status::plan_limits_of(&u.plan_limits);
         let mut s = session_of(u);
@@ -265,6 +281,12 @@ impl Sessions for Svc {
                 })
             })
             .collect::<Result<Vec<_>, Status>>()?;
+        if self.purged(&node, &r.session_id).await? {
+            let next = entries.iter().map(|e| e.idx + 1).max().unwrap_or(0);
+            return Ok(Response::new(pb::AppendResult {
+                next_index: next.max(0) as u64,
+            }));
+        }
         let out = self
             .hub
             .core()
@@ -279,6 +301,9 @@ impl Sessions for Svc {
     async fn end(&self, req: Request<pb::SessionEnd>) -> Result<Response<pb::Ok>, Status> {
         let node = authenticate(&self.hub, &req).await?;
         let r = req.into_inner();
+        if self.purged(&node, &r.session_id).await? {
+            return Ok(Response::new(pb::Ok {}));
+        }
         let reason: String = r.reason.chars().take(500).collect();
         self.hub
             .core()
