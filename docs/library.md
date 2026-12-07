@@ -28,9 +28,14 @@ Library, Files shows the folder as a tree, with each file's state:
 | Refused | The checks refused this text. The reason is shown; the file is left as written. |
 | Read-only | A builtin copy under `builtin/`. |
 
-- Save writes the file and runs a pass at once, so a refusal shows
-  straight away. A pass can rewrite the file in its usual form (an
+- Save checks the text, then writes the file and puts it in use. A text
+  the checks refuse changes nothing: the reason is shown and your edit
+  stays in the editor. A save can rewrite the file in its usual form (an
   agent's front matter in a fixed order); the editor shows the result.
+- Save is refused when the file changed since you opened it. Open it
+  again first.
+- Restore previous goes back one version (see
+  [The last working version](#the-last-working-version)).
 - New file takes a path from the layout below (`agents/ana.md`,
   `workflows/nightly.yaml`) and opens the shape of that kind.
 - Delete removes the file and the item it holds, the same as deleting
@@ -42,6 +47,29 @@ Library, Files shows the folder as a tree, with each file's state:
 
 The tab writes only library files and `models.yaml`; a path with `..`, a
 hidden part or outside the layout is refused.
+
+With `library.files` off, the tab shows and changes the items in the
+database, without files. Change the model tiers in Settings then.
+
+## The last working version
+
+A change takes effect only when it passes its checks. Until then the last
+version that passed stays in use, also after a restart. Changes take
+effect without a restart.
+
+Keleustes keeps two texts of every file in the database: the version in
+use and the one before it. Restore previous in the Files tab uses them:
+
+- When the file holds an edit that was refused, it puts back the version
+  in use.
+- Otherwise it puts back the version before, which is checked again
+  first. Pressing it again undoes the restore.
+
+Older versions are in the folder's git history.
+
+Recommendation rules are used from the accepted text, never straight from
+the folder. Rule files that were in use before Keleustes kept accepted
+texts are taken in once, at the first start.
 
 ## The Map tab
 
@@ -220,8 +248,8 @@ Each pass reads the folder first, then writes what the database holds.
 
 - **Edited on disk**: the file is saved through the same checks as a save
   in the app, as a new version with the note "edited on disk".
-- **Refused**: a file the checks refuse is left on disk as you wrote it.
-  The refusal is in the audit ledger, and the file is not tried again until
+- **Refused**: a file the checks refuse is left on disk as you wrote it,
+  and the last working version stays in use. The refusal is in the audit ledger, and the file is not tried again until
   it changes.
 - **New file**: a new item.
 - **Name changed in the file**: the item is renamed and its file moves.

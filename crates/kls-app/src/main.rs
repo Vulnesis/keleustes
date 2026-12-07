@@ -627,7 +627,7 @@ fn main() -> Result<()> {
     };
     // Recommendations are readiness rules too: register them before
     // anything ingests a report, or reconcile would close their actions.
-    kls_recommend::register(&data);
+    kls_recommend::register();
     // Single instance (M6): a window for this data directory takes the link.
     let open_url = match &cli.cmd {
         Some(Cmd::Open { url }) => Some(url.clone().unwrap_or_default()),

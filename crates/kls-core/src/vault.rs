@@ -2124,7 +2124,9 @@ pub async fn draft_agent(
 
 // ---- crews --------------------------------------------------------------------
 
-pub async fn save_crew(core: &Core, c: &Crew) -> Result<Crew> {
+/// The crew as [`save_crew`] would store it, or why it would not. Changes
+/// nothing.
+pub async fn checked_crew(core: &Core, c: &Crew) -> Result<Crew> {
     let mut c = c.clone();
     c.name = c.name.trim().to_string();
     if !valid_name(&c.name) {
@@ -2150,9 +2152,6 @@ pub async fn save_crew(core: &Core, c: &Crew) -> Result<Crew> {
             problems.join("; "),
         )));
     }
-    if c.id.is_empty() {
-        c.id = new_id();
-    }
     if core
         .store()
         .crews()
@@ -2161,6 +2160,14 @@ pub async fn save_crew(core: &Core, c: &Crew) -> Result<Crew> {
         .any(|o| o.name == c.name && o.id != c.id)
     {
         bail!("a crew named {} already exists", c.name);
+    }
+    Ok(c)
+}
+
+pub async fn save_crew(core: &Core, c: &Crew) -> Result<Crew> {
+    let mut c = checked_crew(core, c).await?;
+    if c.id.is_empty() {
+        c.id = new_id();
     }
     c.version = core.store().save_crew(&c).await?;
     core.emit(
@@ -2260,6 +2267,46 @@ pub async fn workers_summary(core: &Core) -> Result<Vec<NodeWorkers>> {
 
 // ---- library ------------------------------------------------------------------
 
+/// The bundle files an item's latest version carries: the hook validator
+/// checks them, and a new version keeps them.
+async fn carried_files(core: &Core, kind: &str, id: &str) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut out = Vec::new();
+    if kind == "hook"
+        && !id.is_empty()
+        && let Some(prev) = core.store().library_latest(id).await?
+    {
+        for e in core.store().bundle_files(id, prev.version).await? {
+            if let Some(data) = core.store().library_blob(&e.sha256).await? {
+                out.push((e.path, data));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The body [`save_library`] would store, or why it would not. Changes and
+/// records nothing.
+pub async fn checked_library(
+    core: &Core,
+    id: &str,
+    kind: &str,
+    name: &str,
+    body: &str,
+) -> Result<String> {
+    let name = name.trim();
+    if !valid_name(name) {
+        bail!("names are lower-case letters, digits and - _ : . (got {name:?})");
+    }
+    let named = core.store().library_item_by_name(kind, name).await?;
+    let id = match named {
+        Some(o) if !id.is_empty() && o.id != id => bail!("a {kind} named {name} already exists"),
+        Some(o) => o.id,
+        None => id.to_string(),
+    };
+    let carried = carried_files(core, kind, &id).await?;
+    validate_library_body(kind, name, body, &carried)
+}
+
 /// Saves a new version of a library item (`id` empty creates one). Returns
 /// the item id and the version number.
 pub async fn save_library(
@@ -2287,23 +2334,7 @@ pub async fn save_library(
     {
         id = o.id;
     }
-    // The bundle files the item's latest version carries: the hook validator
-    // checks them, and a new version keeps them.
-    let carried = match kind {
-        "hook" if !id.is_empty() => match core.store().library_latest(&id).await? {
-            Some(prev) => {
-                let mut out = Vec::new();
-                for e in core.store().bundle_files(&id, prev.version).await? {
-                    if let Some(data) = core.store().library_blob(&e.sha256).await? {
-                        out.push((e.path, data));
-                    }
-                }
-                out
-            }
-            None => Vec::new(),
-        },
-        _ => Vec::new(),
-    };
+    let carried = carried_files(core, kind, &id).await?;
     // belai's validators (WP0): a hand-made item is held to what a host
     // accepts. JSON kinds are stored in canonical form.
     let body = match validate_library_body(kind, name, body, &carried) {

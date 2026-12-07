@@ -160,3 +160,35 @@ async fn builtins_are_copies_and_a_copy_in_agents_is_yours() {
         crate::catalogue::profile("belai:builder").unwrap().kanban
     );
 }
+
+#[tokio::test]
+async fn a_refused_save_changes_nothing_and_the_version_before_comes_back() {
+    use kls_core::library_fs::{apply_text, restore, sha, working};
+    let (core, _d) = core().await;
+    let w = published(&core, "hello").await;
+    let path = "workflows/hello.yaml";
+    reconcile(&core).await.unwrap();
+    let a = working(&core, path).await.unwrap().unwrap();
+
+    // A new name with a graph that cannot be published: neither is taken.
+    let broken = a
+        .replace("name: Say hello", "name: Other")
+        .replace("to: c", "to: nowhere");
+    assert!(
+        apply_text(&core, path, &broken, Some(&sha(&a)))
+            .await
+            .is_err()
+    );
+    assert_eq!(core.store().workflow(&w.id).await.unwrap().unwrap(), w);
+    std::fs::write(root(&core).await.join(path), &broken).unwrap();
+    assert_eq!(reconcile(&core).await.unwrap().refused.len(), 1);
+    assert_eq!(core.store().workflow(&w.id).await.unwrap().unwrap(), w);
+
+    let c = a.replace("title: Go", "title: Start here");
+    apply_text(&core, path, &c, Some(&sha(&broken)))
+        .await
+        .unwrap();
+    assert_eq!(working(&core, path).await.unwrap(), Some(c));
+    restore(&core, path, None).await.unwrap();
+    assert_eq!(working(&core, path).await.unwrap(), Some(a));
+}

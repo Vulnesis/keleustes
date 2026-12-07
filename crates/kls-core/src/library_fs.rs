@@ -140,20 +140,53 @@ pub trait FileKind: Send + Sync {
     fn dir(&self) -> &'static str;
     /// The file extension without the dot (`yaml`).
     fn ext(&self) -> &'static str;
-    /// Every item as `(id, name, file text)`.
-    async fn held(&self, core: &Core) -> Result<Vec<(String, String, String)>>;
-    /// Saves a file edited on disk; returns the item id.
-    async fn apply(
+    /// Whether the file can be put in force; changes nothing. `known_id` is
+    /// the item it replaces.
+    async fn check(
         &self,
         core: &Core,
         name: &str,
         text: &str,
         known_id: Option<&str>,
-    ) -> Result<String>;
+    ) -> Result<()>;
+
+    /// Whether the accepted text is all there is of an item (its id is its
+    /// name). Such a kind gives `activate` and none of `held`, `apply`,
+    /// `remove` and `touches`.
+    fn file_only(&self) -> bool {
+        false
+    }
+    /// File-only: puts the accepted files (`(name, text)`, in name order) in
+    /// force, all at once. An error leaves what was in force.
+    fn activate(&self, _files: &[(String, String)]) -> Result<()> {
+        Ok(())
+    }
+    /// File-only: before files from an older Keleustes are first taken in
+    /// from `dir`.
+    fn prepare(&self, _dir: &Path) {}
+
+    /// Every item as `(id, name, file text)`.
+    async fn held(&self, _core: &Core) -> Result<Vec<(String, String, String)>> {
+        Ok(Vec::new())
+    }
+    /// Saves a file edited on disk; returns the item id.
+    async fn apply(
+        &self,
+        _core: &Core,
+        _name: &str,
+        _text: &str,
+        _known_id: Option<&str>,
+    ) -> Result<String> {
+        bail!("{} files are not stored items", self.kind())
+    }
     /// Deletes the item whose file was deleted.
-    async fn remove(&self, core: &Core, id: &str) -> Result<bool>;
+    async fn remove(&self, _core: &Core, _id: &str) -> Result<bool> {
+        Ok(false)
+    }
     /// Whether an event means the files may be behind.
-    fn touches(&self, event_kind: &str) -> bool;
+    fn touches(&self, _event_kind: &str) -> bool {
+        false
+    }
 }
 
 type Fixed = Arc<dyn Fn() -> Vec<(String, String)> + Send + Sync>;
@@ -481,7 +514,13 @@ async fn held(core: &Core) -> Result<Vec<Held>> {
         });
     }
     for x in extras() {
-        for (id, name, text) in x.held(core).await? {
+        let items = if x.file_only() {
+            let files = accepted_files(core, x.kind()).await?;
+            files.into_iter().map(|(n, t)| (n.clone(), n, t)).collect()
+        } else {
+            x.held(core).await?
+        };
+        for (id, name, text) in items {
             out.push(Held {
                 kind: x.kind().into(),
                 path: path_for(x.kind(), &name),
@@ -495,6 +534,44 @@ async fn held(core: &Core) -> Result<Vec<Held>> {
 
 // ---- applying a file --------------------------------------------------------------
 
+/// The profile an agent file holds, over the saved one.
+async fn agent_from(
+    core: &Core,
+    name: &str,
+    text: &str,
+    known_id: Option<&str>,
+) -> Result<AgentProfile> {
+    let s = core.store();
+    let base = match known_id {
+        Some(id) => s.agent_profile(id).await?,
+        None => None,
+    };
+    let base = match base {
+        Some(b) => b,
+        None => s.agent_profile_by_name(name).await?.unwrap_or_default(),
+    };
+    parse_agent(text, name, &base)
+}
+
+/// The crew a crew file holds, over the saved one.
+async fn crew_from(core: &Core, name: &str, text: &str, known_id: Option<&str>) -> Result<Crew> {
+    let crews = core.store().crews().await?;
+    let base = known_id
+        .and_then(|id| crews.iter().find(|c| c.id == id))
+        .or_else(|| crews.iter().find(|c| c.name == name))
+        .cloned()
+        .unwrap_or_default();
+    parse_crew(text, name, &base)
+}
+
+/// The library item a file replaces; empty when it is gone.
+async fn item_id(core: &Core, known_id: Option<&str>) -> Result<String> {
+    Ok(match known_id {
+        Some(id) if core.store().library_item(id).await?.is_some() => id.to_string(),
+        _ => String::new(),
+    })
+}
+
 /// Saves the file at `path` through the app's own save (and validators).
 /// Returns the item id.
 async fn apply(
@@ -504,53 +581,30 @@ async fn apply(
     known: Option<&LibraryFsEntry>,
 ) -> Result<String> {
     let (kind, path_name) = kind_of_path(path).ok_or_else(|| anyhow!("not a library file"))?;
-    let s = core.store();
     let known_id = known
         .map(|e| e.item_id.as_str())
         .filter(|id| !id.is_empty());
     match kind.as_str() {
         AGENT_KIND => {
-            let base = match known_id {
-                Some(id) => s.agent_profile(id).await?,
-                None => None,
-            };
-            let base = match base {
-                Some(b) => b,
-                None => s
-                    .agent_profile_by_name(&path_name)
-                    .await?
-                    .unwrap_or_default(),
-            };
-            let a = parse_agent(text, &path_name, &base)?;
+            let a = agent_from(core, &path_name, text, known_id).await?;
             Ok(vault::save_agent(core, &a).await?.id)
         }
         CREW_KIND => {
-            let base = match known_id {
-                Some(id) => s.crew(id).await?,
-                None => None,
-            };
-            let base = match base {
-                Some(b) => b,
-                None => s
-                    .crews()
-                    .await?
-                    .into_iter()
-                    .find(|c| c.name == path_name)
-                    .unwrap_or_default(),
-            };
-            let c = parse_crew(text, &path_name, &base)?;
+            let c = crew_from(core, &path_name, text, known_id).await?;
             Ok(vault::save_crew(core, &c).await?.id)
         }
         k if extra(k).is_some() => {
             let x = extra(k).expect("checked");
+            x.check(core, &path_name, text, known_id).await?;
+            if x.file_only() {
+                core.store().accept(k, path, text, &sha(text)).await?;
+                return Ok(path_name);
+            }
             x.apply(core, &path_name, text, known_id).await
         }
         k => {
             let (name, desc, body) = parse_item(k, &path_name, text);
-            let id = match known_id {
-                Some(id) if s.library_item(id).await?.is_some() => id.to_string(),
-                _ => String::new(),
-            };
+            let id = item_id(core, known_id).await?;
             let (id, _) =
                 vault::save_library(core, &id, k, &name, &desc, &body, "edited on disk").await?;
             Ok(id)
@@ -571,6 +625,7 @@ fn known_kind(kind: &str) -> bool {
 
 async fn remove_item(core: &Core, kind: &str, id: &str) -> Result<bool> {
     match kind {
+        k if accepted::file_only(k) => core.store().remove_accepted(&path_for(k, id)).await,
         k if extra(k).is_some() => extra(k).expect("checked").remove(core, id).await,
         AGENT_KIND => vault::delete_agent(core, id).await,
         CREW_KIND => vault::delete_crew(core, id).await,
@@ -628,6 +683,9 @@ fn all_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
     }
 }
 
+/// Larger files are not read in.
+const MAX_FILE: u64 = 1 << 20;
+
 /// The library files on disk with their text (files over 1 MiB are skipped).
 fn files_on_disk(root: &Path) -> BTreeMap<String, String> {
     let mut paths = Vec::new();
@@ -635,7 +693,7 @@ fn files_on_disk(root: &Path) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for p in paths {
         let full = root.join(&p);
-        if std::fs::metadata(&full).is_ok_and(|m| m.len() <= 1 << 20)
+        if std::fs::metadata(&full).is_ok_and(|m| m.len() <= MAX_FILE)
             && let Ok(t) = std::fs::read_to_string(&full)
         {
             out.insert(p, t);
@@ -649,7 +707,14 @@ fn write_file(root: &Path, rel: &str, text: &str) -> Result<()> {
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d)?;
     }
-    std::fs::write(&p, text).with_context(|| format!("writing {rel}"))
+    // Whole or not at all. A linked file is replaced where it really is.
+    let p = std::fs::canonicalize(&p).unwrap_or(p);
+    let tmp = p.with_file_name(format!(".{}.tmp", uuid::Uuid::new_v4()));
+    let done = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &p));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done.with_context(|| format!("writing {rel}"))
 }
 
 fn remove_file(root: &Path, rel: &str) {
@@ -753,14 +818,19 @@ pub async fn reconcile(core: &Core) -> Result<Report> {
     pass(core, true).await
 }
 
-/// [`reconcile`]; with `db` false only the folder is read (the poll), and
-/// the database side runs only when the folder changed.
 /// One pass at a time: a save from the Library screen runs its own pass
 /// while the background loop may be running one.
 static PASS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// [`reconcile`]; with `db` false only the folder is read (the poll), and
+/// the database side runs only when the folder changed.
 async fn pass(core: &Core, db: bool) -> Result<Report> {
     let _one = PASS.lock().await;
+    pass_locked(core, db).await
+}
+
+/// [`pass`], by a caller holding [`PASS`].
+async fn pass_locked(core: &Core, db: bool) -> Result<Report> {
     let mut rep = Report::default();
     if !enabled(core).await {
         return Ok(rep);
@@ -859,12 +929,24 @@ async fn pass(core: &Core, db: bool) -> Result<Report> {
         }
     }
 
+    let in_force: Vec<String> = rep
+        .read
+        .iter()
+        .chain(&rep.deleted)
+        .filter(|p| accepted::only_files(p))
+        .cloned()
+        .collect();
+    if !in_force.is_empty() {
+        accepted::announce(core, &in_force).await?;
+    }
+
     // 2. Database to disk.
     if !(db || first || !rep.read.is_empty() || !rep.deleted.is_empty() || !rep.refused.is_empty())
     {
         return Ok(rep);
     }
     let items = held(core).await?;
+    accepted::note(core, &items).await?;
     let live: BTreeSet<(String, String)> = items
         .iter()
         .map(|h| (h.kind.clone(), h.id.clone()))
@@ -920,7 +1002,18 @@ async fn pass(core: &Core, db: bool) -> Result<Report> {
         })
         .cloned()
         .collect();
-    for e in orphans {
+    for mut e in orphans {
+        // A broken edit of a file with no version in force is all there is
+        // of it: left for the person to fix.
+        if accepted::file_only(&e.kind)
+            && disk
+                .get(&e.path)
+                .is_some_and(|t| sha(t) == e.refused_sha256)
+        {
+            e.item_id.clear();
+            s.put_library_fs(&folder, &e).await?;
+            continue;
+        }
         remove_file(&root, &e.path);
         s.delete_library_fs(&folder, &e.path).await?;
         rep.removed.push(e.path);
@@ -963,6 +1056,18 @@ async fn pass(core: &Core, db: bool) -> Result<Report> {
             if !rep.read.iter().any(|p| p == models::PATH) {
                 rep.written.push(models::PATH.into());
             }
+        }
+        // Noted when it changed here: its notes for people differ between
+        // the folders on one database.
+        if rep
+            .read
+            .iter()
+            .chain(&rep.written)
+            .any(|p| p == models::PATH)
+            || s.accepted(models::PATH).await?.is_none()
+        {
+            s.accept(models::KIND, models::PATH, &want, &sha(&want))
+                .await?;
         }
         if index
             .get(models::PATH)
@@ -1024,6 +1129,8 @@ pub struct FileState {
     /// `builtin`.
     pub kind: String,
     pub status: FileStatus,
+    /// Whether [`restore`] has a version to go back to.
+    pub restorable: bool,
 }
 
 /// The folder and every file in it the library reads, in path order.
@@ -1036,6 +1143,30 @@ pub async fn files(core: &Core) -> Result<(PathBuf, Vec<FileState>)> {
         .into_iter()
         .map(|e| (e.path.clone(), e))
         .collect();
+    let marks: HashMap<String, (String, bool)> = core
+        .store()
+        .accepted_marks()
+        .await?
+        .into_iter()
+        .map(|m| (m.path, (m.sha256, m.has_prev)))
+        .collect();
+    if !enabled(core).await {
+        // The database alone: every item is as it is in force.
+        let mut out: Vec<FileState> = held(core)
+            .await?
+            .into_iter()
+            .map(|h| FileState {
+                restorable: marks
+                    .get(&h.path)
+                    .is_some_and(|(now, prev)| *prev || *now != sha(&h.text)),
+                path: h.path,
+                kind: h.kind,
+                status: FileStatus::Synced,
+            })
+            .collect();
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        return Ok((root, out));
+    }
     let mut disk = files_on_disk(&root);
     if let Ok(t) = std::fs::read_to_string(root.join(models::PATH)) {
         disk.insert(models::PATH.into(), t);
@@ -1058,6 +1189,9 @@ pub async fn files(core: &Core) -> Result<(PathBuf, Vec<FileState>)> {
                 path: path.clone(),
                 kind,
                 status,
+                restorable: marks
+                    .get(path)
+                    .is_some_and(|(now, prev)| *prev || *now != h),
             }
         })
         .collect();
@@ -1067,6 +1201,7 @@ pub async fn files(core: &Core) -> Result<(PathBuf, Vec<FileState>)> {
         path,
         kind: BUILTIN_DIR.into(),
         status: FileStatus::ReadOnly,
+        restorable: false,
     }));
     out.sort_by(|a, b| a.path.cmp(&b.path));
     Ok((root, out))
@@ -1099,34 +1234,17 @@ pub fn writable(path: &str) -> Result<()> {
     Ok(())
 }
 
-/// The text of a file in the folder.
+/// The text of a file in the folder; with `library.files` off, of the item
+/// it would hold.
 pub async fn read(core: &Core, path: &str) -> Result<String> {
     inside(path)?;
+    if !enabled(core).await {
+        return working(core, path)
+            .await?
+            .ok_or_else(|| anyhow!("the library has no {path}"));
+    }
     let p = root(core).await.join(path);
     std::fs::read_to_string(&p).with_context(|| format!("reading {path}"))
-}
-
-/// Writes a file and runs a pass, so the screen sees at once whether it was
-/// read in or refused. The same as saving it in an editor.
-pub async fn save(core: &Core, path: &str, text: &str) -> Result<Report> {
-    writable(path)?;
-    if !enabled(core).await {
-        bail!("library.files is off: the library is kept in the database only");
-    }
-    let root = root(core).await;
-    write_file(&root, path, text)?;
-    reconcile(core).await
-}
-
-/// Deletes a file and runs a pass (the item it held is deleted, as when the
-/// file is deleted in a file manager).
-pub async fn delete(core: &Core, path: &str) -> Result<Report> {
-    writable(path)?;
-    if !enabled(core).await {
-        bail!("library.files is off: the library is kept in the database only");
-    }
-    remove_file(&root(core).await, path);
-    reconcile(core).await
 }
 
 fn models_entry(sha256: String) -> LibraryFsEntry {
@@ -1178,6 +1296,7 @@ fn touches_library(kind: &str) -> bool {
             | vault::kinds::CREW_SAVED
             | vault::kinds::CREW_DELETED
             | crate::audit::kinds::SETTINGS_SAVED
+            | ACCEPTED
     ) || extras().iter().any(|x| x.touches(kind))
 }
 
@@ -1194,6 +1313,11 @@ pub fn start(core: &Core) -> tokio::task::JoinHandle<()> {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut full = true;
         loop {
+            // Another process may have changed what is in force; with
+            // library.files off the pass does nothing.
+            if full && let Err(e) = activate(&core).await {
+                tracing::warn!("library files: {e:#}");
+            }
             if let Err(e) = pass(&core, full).await {
                 tracing::warn!("library files: {e:#}");
             }
@@ -1212,7 +1336,12 @@ pub fn start(core: &Core) -> tokio::task::JoinHandle<()> {
     })
 }
 
+mod accepted;
 pub mod models;
+
+pub use accepted::{
+    ACCEPTED, accepted_files, activate, apply_text, check, delete, load, restore, working,
+};
 
 #[cfg(test)]
 mod tests;

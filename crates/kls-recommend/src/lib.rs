@@ -1,8 +1,8 @@
 //! `kls-recommend`: contextual git hooks (and the webhook workflows that
 //! pair with them) for each repository, from what it is built with.
 //!
-//! Rules are YAML ([`rules`]): the built-in catalogue plus the files in
-//! `<data>/library/recommendations/`. Each applies to a repository by its
+//! Rules are YAML ([`rules`]): the built-in catalogue plus the library's
+//! `recommendations/` files ([`library`]). Each applies to a repository by its
 //! context (package ecosystems, IaC, languages, test suites), checks the
 //! hooks the repository already runs for the rule's event, and when none
 //! covers it raises a readiness finding `recommend.<id>`:
@@ -24,31 +24,16 @@ pub mod library;
 pub mod rules;
 pub mod script;
 
-use std::path::{Path, PathBuf};
-
 /// Rule family prefix: findings are `recommend.<id>`.
 pub const FAMILY: &str = "recommend";
 
-/// Where user rules live under a data directory, unless `library.dir`
-/// names another library folder ([`library::use_library`]).
-pub fn rules_dir(data: &Path) -> PathBuf {
-    data.join("library").join("recommendations")
-}
-
-/// Registers the recommender with the readiness rules. Rules are read
-/// again on every evaluation, so an edited file applies at the next scan.
-/// Every process that ingests reports calls this before its first ingest.
-pub fn register(data: &Path) {
-    let fallback = rules_dir(data);
+/// Registers the recommender with the readiness rules. Each evaluation uses
+/// the rules in use then, so a changed file applies at the next scan. Every
+/// process that ingests reports calls this, and [`library::use_library`]
+/// for the user's rules, before its first ingest.
+pub fn register() {
     kls_readiness::rules::register(
         FAMILY,
-        Box::new(move |f, _l, _o| {
-            let dir = library::dir().unwrap_or_else(|| fallback.clone());
-            let (rules, problems) = rules::load(Some(&dir));
-            for p in problems {
-                tracing::warn!("recommendation rules: {p}");
-            }
-            eval::evaluate(f, &rules)
-        }),
+        Box::new(|f, _l, _o| eval::evaluate(f, &library::in_use())),
     );
 }

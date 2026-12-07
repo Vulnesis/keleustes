@@ -1,9 +1,8 @@
 //! Recommendation rules as YAML: the built-in catalogue, replaced or
-//! extended by the files in `<data>/library/recommendations/`.
+//! extended by the library's `recommendations/` files.
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
 
 /// The built-in catalogue.
 pub const BUILTIN: &str = include_str!("builtin.yaml");
@@ -143,30 +142,15 @@ pub fn parse(text: &str) -> Result<Vec<Rule>> {
     Ok(f.rules)
 }
 
-/// The built-in rules with `dir`'s files applied in name order: a rule
+/// The built-in rules with `files` (`(name, text)`) applied in order: a rule
 /// with a built-in's id replaces it, `disabled: true` removes it, a new id
 /// adds one. A file that does not parse is skipped and named in the
 /// returned problems.
-pub fn load(dir: Option<&Path>) -> (Vec<Rule>, Vec<String>) {
+pub fn merge(files: &[(String, String)]) -> (Vec<Rule>, Vec<String>) {
     let mut rules = parse(BUILTIN).expect("the built-in recommendations parse");
     let mut problems = Vec::new();
-    let Some(dir) = dir else {
-        return (rules, problems);
-    };
-    let mut files: Vec<_> = std::fs::read_dir(dir)
-        .map(|rd| {
-            rd.flatten()
-                .map(|e| e.path())
-                .filter(|p| matches!(p.extension().and_then(|e| e.to_str()), Some("yaml" | "yml")))
-                .collect()
-        })
-        .unwrap_or_default();
-    files.sort();
-    for p in files {
-        let got = std::fs::read_to_string(&p)
-            .with_context(|| format!("reading {}", p.display()))
-            .and_then(|t| parse(&t).with_context(|| format!("{}", p.display())));
-        match got {
+    for (name, text) in files {
+        match parse(text).with_context(|| name.clone()) {
             Ok(user) => {
                 for r in user {
                     rules.retain(|b| b.id != r.id);
@@ -186,22 +170,21 @@ mod tests {
 
     #[test]
     fn builtins_parse_and_user_files_override() {
-        let (b, p) = load(None);
+        let (b, p) = merge(&[]);
         assert!(p.is_empty());
         assert!(b.iter().any(|r| r.id == "sca-on-manifest"));
-        let d = tempfile::tempdir().unwrap();
-        std::fs::write(
-            d.path().join("10-mine.yaml"),
-            "rules:\n  - id: secrets-pre-commit\n    disabled: true\n  - id: lint\n    title: Lint\n    event: pre-commit\n    choose:\n      - run: make lint\n",
-        )
-        .unwrap();
-        std::fs::write(d.path().join("20-bad.yaml"), "rules:\n  - id: Bad Id\n").unwrap();
-        std::fs::write(d.path().join("notes.txt"), "ignored").unwrap();
-        let (r, p) = load(Some(d.path()));
+        let file = |n: &str, t: &str| (n.to_string(), t.to_string());
+        let (r, p) = merge(&[
+            file(
+                "10-mine",
+                "rules:\n  - id: secrets-pre-commit\n    disabled: true\n  - id: lint\n    title: Lint\n    event: pre-commit\n    choose:\n      - run: make lint\n",
+            ),
+            file("20-bad", "rules:\n  - id: Bad Id\n"),
+        ]);
         assert!(!r.iter().any(|r| r.id == "secrets-pre-commit"));
         assert!(r.iter().any(|r| r.id == "lint"));
         assert_eq!(p.len(), 1, "{p:?}");
-        assert!(p[0].contains("20-bad.yaml"));
+        assert!(p[0].contains("20-bad"));
     }
 
     #[test]

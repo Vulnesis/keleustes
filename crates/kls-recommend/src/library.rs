@@ -1,36 +1,33 @@
 //! Recommendation rules in the library folder (docs/library.md):
-//! `recommendations/<name>.yaml`, read as they are at every scan. The
-//! library sync checks each file when it changes (a file that does not
-//! parse is refused, with the reason on the Library screen), commits it
-//! with the rest of the folder, and keeps `builtin/recommendations.yaml`,
-//! a read-only copy of the built-in rules to copy from.
+//! `recommendations/<name>.yaml`. Scans use an in-memory copy of the
+//! built-in rules with the accepted files merged in, swapped whole when a
+//! file that passes its checks changes. A broken file is refused with the
+//! reason on the Library screen, and its last working version stays in use.
+//! `builtin/recommendations.yaml` is a read-only copy of the built-in rules
+//! to copy from.
 
-use crate::rules;
+use crate::rules::{self, Rule};
 use anyhow::Result;
 use kls_core::Core;
 use kls_core::library_fs::{self, FileKind};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::path::Path;
+use std::sync::{Arc, LazyLock, RwLock};
 
 pub const KIND: &str = "recommendation";
 pub const DIR: &str = "recommendations";
 
-/// The folder the rules are read from: `<data>/library/recommendations`
-/// until [`use_library`] names the library folder in use.
-static RULES_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
+/// The rules in use: the built-in ones until [`use_library`].
+static IN_USE: LazyLock<RwLock<Arc<Vec<Rule>>>> =
+    LazyLock::new(|| RwLock::new(Arc::new(rules::merge(&[]).0)));
 
-pub(crate) fn set_dir(dir: PathBuf) {
-    *RULES_DIR.write().unwrap_or_else(|e| e.into_inner()) = Some(dir);
+/// The rules in use now.
+pub fn in_use() -> Arc<Vec<Rule>> {
+    IN_USE.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-pub(crate) fn dir() -> Option<PathBuf> {
-    RULES_DIR.read().ok().and_then(|d| d.clone())
-}
-
-/// Reads rules from the library folder in use (`library.dir`) and adds
-/// them to the library sync. Called once the data directory is open.
+/// Adds the rules to the library sync and puts the accepted files in use.
+/// Called once the data directory is open, before the first scan.
 pub async fn use_library(core: &Core) {
-    set_dir(library_fs::root(core).await.join(DIR));
     library_fs::register(Arc::new(Rules));
     library_fs::register_builtins(
         "recommend",
@@ -41,29 +38,11 @@ pub async fn use_library(core: &Core) {
             )]
         }),
     );
+    if let Err(e) = library_fs::load(core).await {
+        tracing::warn!("loading the library files in force: {e:#}");
+    }
 }
 
-/// The rule files on disk: `(name, text)`.
-fn on_disk(dir: &Path) -> Vec<(String, String)> {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut out: Vec<(String, String)> = rd
-        .flatten()
-        .filter_map(|e| {
-            let p = e.path();
-            let name = p.file_name()?.to_str()?.strip_suffix(".yaml")?.to_string();
-            if name.is_empty() || name.starts_with('.') {
-                return None;
-            }
-            Some((name.replace('+', ":"), std::fs::read_to_string(&p).ok()?))
-        })
-        .collect();
-    out.sort();
-    out
-}
-
-/// The folder is the store: an item is a file, its id its name.
 struct Rules;
 
 #[async_trait::async_trait]
@@ -77,32 +56,42 @@ impl FileKind for Rules {
     fn ext(&self) -> &'static str {
         "yaml"
     }
-
-    async fn held(&self, core: &Core) -> Result<Vec<(String, String, String)>> {
-        let dir = library_fs::root(core).await.join(DIR);
-        Ok(on_disk(&dir)
-            .into_iter()
-            .map(|(n, t)| (n.clone(), n, t))
-            .collect())
+    fn file_only(&self) -> bool {
+        true
     }
 
-    async fn apply(
+    async fn check(
         &self,
         _core: &Core,
-        name: &str,
+        _name: &str,
         text: &str,
         _known_id: Option<&str>,
-    ) -> Result<String> {
-        rules::parse(text)?;
-        Ok(name.to_string())
+    ) -> Result<()> {
+        rules::parse(text).map(|_| ())
     }
 
-    async fn remove(&self, _core: &Core, _id: &str) -> Result<bool> {
-        Ok(true)
+    fn activate(&self, files: &[(String, String)]) -> Result<()> {
+        let (rules, problems) = rules::merge(files);
+        // Accepted by an older Keleustes, refused by this one.
+        for p in problems {
+            tracing::warn!("recommendation rules: {p}");
+        }
+        *IN_USE.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(rules);
+        Ok(())
     }
 
-    fn touches(&self, _event_kind: &str) -> bool {
-        false
+    /// Scans used to read `.yml` files too; the library keeps `.yaml`.
+    fn prepare(&self, dir: &Path) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let from = e.path();
+            let to = from.with_extension("yaml");
+            if from.extension().is_some_and(|x| x == "yml")
+                && !to.exists()
+                && let Err(e) = std::fs::rename(&from, &to)
+            {
+                tracing::warn!("renaming {} to .yaml: {e}", from.display());
+            }
+        }
     }
 }
 

@@ -1,6 +1,6 @@
 //! The Files tab of the Library screen: the library folder
-//! (docs/library.md) as a tree, and an editor for one file. Saving writes
-//! the file and runs a pass at once, so a refusal shows next to the file.
+//! (docs/library.md) as a tree, and an editor for one file. Saving checks
+//! the text first: a refusal shows next to the file and changes nothing.
 //! `builtin/` is read-only; "Make my own" opens a copy at the top of the
 //! folder.
 
@@ -29,6 +29,13 @@ struct Open {
     read_only: bool,
     /// Not on disk yet (a new file or a copy of a builtin).
     new: bool,
+}
+
+enum Change {
+    Save(String),
+    /// Back to the last working version, or the one before it.
+    Restore,
+    Delete,
 }
 
 pub struct Files {
@@ -96,20 +103,23 @@ impl Files {
         self.load(model, &f.path);
     }
 
-    /// Runs a save (`Some(text)`) or a delete (`None`), then reads the
-    /// file back: a pass may rewrite it in its usual form.
-    fn write(&mut self, model: &Model, path: String, text: Option<String>) {
+    /// Runs a change to the file whose text was `expected` (a hash, empty
+    /// for a new file), then reads it back: a pass may rewrite it in its
+    /// usual form.
+    fn write(&mut self, model: &Model, path: String, expected: String, change: Change) {
         let slot: Slot<(Report, Option<String>)> = Arc::default();
         let (s2, core, ctx) = (slot.clone(), model.core().clone(), model.egui_ctx());
         model.rt.spawn(async move {
             let r = async {
-                let rep = match &text {
-                    Some(t) => lf::save(&core, &path, t).await?,
-                    None => lf::delete(&core, &path).await?,
+                let want = Some(expected.as_str());
+                let rep = match &change {
+                    Change::Save(t) => lf::apply_text(&core, &path, t, want).await?,
+                    Change::Restore => lf::restore(&core, &path, want).await?,
+                    Change::Delete => lf::delete(&core, &path, want).await?,
                 };
-                let back = match text {
-                    Some(_) => lf::read(&core, &path).await.ok(),
-                    None => None,
+                let back = match change {
+                    Change::Delete => None,
+                    _ => lf::read(&core, &path).await.ok(),
                 };
                 anyhow::Ok((rep, back))
             }
@@ -321,7 +331,7 @@ impl Files {
     fn editor_ui(&mut self, ui: &mut Ui, model: &Model, files: &[FileState]) {
         let pal = theme::palette(ui.ctx());
         let busy = self.saving.is_some();
-        let mut act: Option<(String, Option<String>)> = None;
+        let mut act: Option<(String, String, Change)> = None;
         let mut copy: Option<(String, String)> = None;
         let mut close = false;
         kit::glow(ui).inner_margin(Margin::same(16)).show(ui, |ui| {
@@ -352,7 +362,8 @@ impl Files {
             }
             match &self.last {
                 Some(Err(e)) => {
-                    ui.colored_label(pal.red, icons::label(icons::WARNING_CIRCLE, e));
+                    let msg = format!("Nothing was changed: {e}");
+                    ui.colored_label(pal.red, icons::label(icons::WARNING_CIRCLE, &msg));
                 }
                 Some(Ok(rep)) => {
                     if let Some((_, why)) = rep.refused.iter().find(|(p, _)| *p == o.path) {
@@ -392,16 +403,25 @@ impl Files {
                     }
                     return;
                 }
+                let expected = if o.new {
+                    String::new()
+                } else {
+                    lf::sha(&o.saved)
+                };
                 let dirty = o.new || o.text != o.saved;
                 if ui
                     .add_enabled(
                         dirty && !busy,
                         egui::Button::new(icons::label(icons::FLOPPY_DISK, "Save")),
                     )
-                    .on_hover_text("Write the file and read it in now")
+                    .on_hover_text("Check it and put it in use; a refused text changes nothing")
                     .clicked()
                 {
-                    act = Some((o.path.clone(), Some(o.text.clone())));
+                    act = Some((
+                        o.path.clone(),
+                        expected.clone(),
+                        Change::Save(o.text.clone()),
+                    ));
                 }
                 if ui
                     .add_enabled(
@@ -411,6 +431,23 @@ impl Files {
                     .clicked()
                 {
                     o.text = o.saved.clone();
+                }
+                // Not over unsaved edits: Revert or Save them first.
+                if state.is_some_and(|f| f.restorable)
+                    && ui
+                        .add_enabled(
+                            !dirty && !busy,
+                            egui::Button::new(icons::label(
+                                icons::ARROW_COUNTER_CLOCKWISE,
+                                "Restore previous",
+                            )),
+                        )
+                        .on_hover_text(
+                            "Back to the last working version, or the one before it when this one works",
+                        )
+                        .clicked()
+                {
+                    act = Some((o.path.clone(), expected.clone(), Change::Restore));
                 }
                 if o.new {
                     if kit::ghost_button(ui, "Discard").clicked() {
@@ -423,7 +460,7 @@ impl Files {
                     )
                     .clicked()
                     {
-                        act = Some((o.path.clone(), None));
+                        act = Some((o.path.clone(), expected, Change::Delete));
                     }
                     if kit::ghost_button(ui, "Cancel").clicked() {
                         self.confirm_delete = false;
@@ -471,8 +508,8 @@ impl Files {
             });
             self.last = None;
         }
-        if let Some((path, text)) = act {
-            self.write(model, path, text);
+        if let Some((path, expected, change)) = act {
+            self.write(model, path, expected, change);
         }
     }
 }
@@ -509,7 +546,9 @@ fn status_icon(ui: &mut Ui, s: &FileStatus) {
 fn status_line(ui: &mut Ui, s: &FileStatus) {
     let (icon, text) = status_parts(s);
     let text = match s {
-        FileStatus::Refused(why) => format!("Refused: {why}. Fix the file and save again."),
+        FileStatus::Refused(why) => format!(
+            "Refused: {why}. Any earlier working version stays in use. Fix the file and save again."
+        ),
         _ => text.to_string(),
     };
     ui.label(RichText::new(icons::label(icon, &text)).color(status_color(ui, s)));

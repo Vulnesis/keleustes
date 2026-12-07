@@ -12,6 +12,7 @@
 
 use crate::graph::Graph;
 use crate::ops;
+use crate::validate::{self, Invalid, Mode};
 use anyhow::{Context, Result, anyhow, bail};
 use kls_core::Core;
 use kls_core::engine::kinds;
@@ -72,6 +73,22 @@ fn kept(w: &kls_store::engine::Workflow) -> bool {
     w.status != "archived" && w.published_version > 0 && (w.origin != "system" || w.customised)
 }
 
+/// The workflow a file replaces: the one it was synced with, else the one
+/// its file name names.
+async fn find(
+    core: &Core,
+    slug: &str,
+    known_id: Option<&str>,
+) -> Result<Option<kls_store::engine::Workflow>> {
+    let s = core.store();
+    if let Some(id) = known_id
+        && let Some(w) = s.workflow(id).await?
+    {
+        return Ok(Some(w));
+    }
+    s.workflow(slug).await
+}
+
 struct Workflows;
 
 #[async_trait::async_trait]
@@ -98,6 +115,35 @@ impl FileKind for Workflows {
         Ok(out)
     }
 
+    async fn check(
+        &self,
+        core: &Core,
+        name: &str,
+        text: &str,
+        known_id: Option<&str>,
+    ) -> Result<()> {
+        let (f, g) = parse(text)?;
+        if f.name.trim().is_empty() {
+            bail!("give the workflow a name");
+        }
+        match find(core, name, known_id).await? {
+            Some(w) if w.status == "archived" => {
+                bail!("the workflow {name} is archived; restore it in the app first")
+            }
+            None if name.starts_with(ops::SYSTEM_SLUG_PREFIX) => bail!(
+                "\"{}\" is kept for the factory's default workflows; pick another name",
+                ops::SYSTEM_SLUG_PREFIX
+            ),
+            _ => {}
+        }
+        let issues = validate::validate(&g, Mode::Publish);
+        if validate::has_errors(&issues) {
+            return Err(Invalid(issues).into());
+        }
+        Ok(())
+    }
+
+    /// Runs after [`FileKind::check`].
     async fn apply(
         &self,
         core: &Core,
@@ -107,18 +153,7 @@ impl FileKind for Workflows {
     ) -> Result<String> {
         let (f, g) = parse(text)?;
         let s = core.store();
-        let found = match known_id {
-            Some(id) => s.workflow(id).await?,
-            None => None,
-        };
-        let found = match found {
-            Some(w) => Some(w),
-            None => s.workflow(name).await?,
-        };
-        let w = match found {
-            Some(w) if w.status == "archived" => {
-                bail!("the workflow {name} is archived; restore it in the app first")
-            }
+        let w = match find(core, name, known_id).await? {
             Some(w) => w,
             None => {
                 let w = ops::create_workflow(

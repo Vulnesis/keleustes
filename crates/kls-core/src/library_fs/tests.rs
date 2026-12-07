@@ -380,7 +380,9 @@ async fn the_screen_saves_files_and_shows_why_one_was_refused() {
     reconcile(&core).await.unwrap();
 
     let agent = "---\nname: ana\ndescription: Helps\n---\nYou help.\n";
-    let rep = save(&core, "agents/ana.md", agent).await.unwrap();
+    let rep = apply_text(&core, "agents/ana.md", agent, Some(""))
+        .await
+        .unwrap();
     assert_eq!(rep.read, vec!["agents/ana.md".to_string()]);
     assert!(
         core.store()
@@ -391,7 +393,17 @@ async fn the_screen_saves_files_and_shows_why_one_was_refused() {
     );
     assert_eq!(super::read(&core, "agents/ana.md").await.unwrap(), agent);
 
-    let rep = save(&core, "crews/bad.yaml", "name: [\n").await.unwrap();
+    // Refused from the app: not written. Written in an editor: shown.
+    let root = root(&core).await;
+    assert!(
+        apply_text(&core, "crews/bad.yaml", "name: [\n", None)
+            .await
+            .is_err()
+    );
+    assert!(!root.join("crews/bad.yaml").exists());
+    std::fs::create_dir_all(root.join("crews")).unwrap();
+    std::fs::write(root.join("crews/bad.yaml"), "name: [\n").unwrap();
+    let rep = reconcile(&core).await.unwrap();
     assert_eq!(rep.refused.len(), 1, "{rep:?}");
     let (_, list) = files(&core).await.unwrap();
     let state = |p: &str| list.iter().find(|f| f.path == p).map(|f| f.status.clone());
@@ -402,10 +414,11 @@ async fn the_screen_saves_files_and_shows_why_one_was_refused() {
         other => panic!("{other:?}"),
     }
     // A fixed file is accepted and the refusal goes.
-    let rep = save(
+    let rep = apply_text(
         &core,
         "crews/bad.yaml",
         "name: bad\nprocess: parallel\nmembers:\n- agent: ana\n  role: help\n  count: 1\n",
+        Some(&sha("name: [\n")),
     )
     .await
     .unwrap();
@@ -424,11 +437,13 @@ async fn the_screen_saves_files_and_shows_why_one_was_refused() {
         "notes.md",
         "builtin/agents/x.md",
     ] {
-        assert!(save(&core, bad, "x").await.is_err(), "{bad}");
+        assert!(apply_text(&core, bad, "x", None).await.is_err(), "{bad}");
     }
     assert!(super::read(&core, "../x").await.is_err());
 
-    let rep = delete(&core, "agents/ana.md").await.unwrap();
+    let rep = delete(&core, "agents/ana.md", Some(&sha(agent)))
+        .await
+        .unwrap();
     assert_eq!(rep.deleted, vec!["agents/ana.md".to_string()]);
     assert!(
         core.store()
@@ -437,6 +452,76 @@ async fn the_screen_saves_files_and_shows_why_one_was_refused() {
             .unwrap()
             .is_none()
     );
+}
+
+/// Good A, broken B, good C, Restore, for a file whose item is in the
+/// database.
+async fn falls_back(core: &Core, path: &str, a: &str, broken: &str, c: &str) {
+    apply_text(core, path, a, Some("")).await.unwrap();
+    let a = working(core, path).await.unwrap().unwrap();
+    assert!(
+        apply_text(core, path, broken, None).await.is_err(),
+        "{path}"
+    );
+    assert_eq!(working(core, path).await.unwrap().as_ref(), Some(&a));
+    assert_eq!(super::read(core, path).await.unwrap(), a);
+    apply_text(core, path, c, Some(&sha(&a))).await.unwrap();
+    let c = working(core, path).await.unwrap().unwrap();
+    assert_ne!(a, c);
+    assert!(apply_text(core, path, &a, Some(&sha(&a))).await.is_err());
+    restore(core, path, Some(&sha(&c))).await.unwrap();
+    assert_eq!(working(core, path).await.unwrap(), Some(a), "{path}");
+}
+
+#[tokio::test]
+async fn the_version_before_can_be_restored() {
+    for on in ["true", "false"] {
+        let (core, _d) = core().await;
+        core.store().set_setting(FILES, on).await.unwrap();
+        falls_back(
+            &core,
+            "agents/ana.md",
+            "---\nname: ana\n---\nA.\n",
+            "---\nname: ana\nmeta: [1]\n---\nB.\n",
+            "---\nname: ana\n---\nC.\n",
+        )
+        .await;
+        falls_back(
+            &core,
+            "crews/pair.yaml",
+            "name: pair\nmembers:\n- agent: ana\n  role: a\n  count: 1\n",
+            "name: [\n",
+            "name: pair\nmembers:\n- agent: ana\n  role: c\n  count: 1\n",
+        )
+        .await;
+        falls_back(
+            &core,
+            "mcp/files.md",
+            "---\nkind: mcp\nname: files\n---\n{\"name\":\"files\",\"command\":\"a\"}",
+            "---\nkind: mcp\nname: files\n---\nnot json",
+            "---\nkind: mcp\nname: files\n---\n{\"name\":\"files\",\"command\":\"c\"}",
+        )
+        .await;
+        let root = root(&core).await;
+        assert_eq!(root.join("agents/ana.md").exists(), on == "true");
+    }
+}
+
+#[tokio::test]
+async fn models_yaml_can_be_restored() {
+    let (core, _d) = core().await;
+    reconcile(&core).await.unwrap();
+    let a = super::read(&core, models::PATH).await.unwrap();
+    let c = a.replacen("model: ''", "model: anthropic/claude-opus-5-5", 1);
+    assert_ne!(a, c);
+    let huge = "tiers:\n  huge:\n    model: a/b\n";
+    assert!(apply_text(&core, models::PATH, huge, None).await.is_err());
+    assert_eq!(super::read(&core, models::PATH).await.unwrap(), a);
+    apply_text(&core, models::PATH, &c, Some(&sha(&a)))
+        .await
+        .unwrap();
+    restore(&core, models::PATH, None).await.unwrap();
+    assert_eq!(super::read(&core, models::PATH).await.unwrap(), a);
 }
 
 #[tokio::test]

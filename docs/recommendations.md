@@ -121,12 +121,12 @@ in name order:
 - `disabled: true` turns a rule off.
 - A new `id` adds a rule.
 
-Files are read again at every scan. A file that does not parse is skipped
-at the scan. The library sync also checks each file when it changes: a
-broken one is shown as refused, with the reason, in Library, Files (and
-by `keleustes library sync`), and every change is a commit in the
-library folder. Name files `.yaml`: a `.yml` file is read at scans but
-not checked or listed.
+A changed file is checked within a few seconds and applies from the next
+scan. A broken one is shown as refused, with the reason, in Library, Files
+(and by `keleustes library sync`), and its last working version stays in
+use (docs/library.md, The last working version). Every change is a commit
+in the library folder. Name files `.yaml`; a `.yml` file is ignored. The
+first start after an upgrade renames `.yml` files that were in use.
 
 ```yaml
 rules:

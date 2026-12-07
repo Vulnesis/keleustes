@@ -285,7 +285,7 @@ mod tests {
     }
 
     fn rule(id: &str) -> Rule {
-        crate::rules::load(None)
+        crate::rules::merge(&[])
             .0
             .into_iter()
             .find(|r| r.id == id)
