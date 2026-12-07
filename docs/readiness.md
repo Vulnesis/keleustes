@@ -92,6 +92,9 @@ named markers are kept:
 | `signing.off` / `signing.no_key` / `signing.not_on_forge` / `signing.allowed_signers` | Commit signing is off, has no key, the key is not registered on the forge as a signing key, or local verification has no allowed signers file. |
 | `history.signatures` | Recent commits carry bad signatures, or your latest commit is unsigned. |
 | `slsa.level` | A project you can push to is below the SLSA build level set in **Settings → Readiness** (L2 by default), has an unprotected default branch, or has few signed commits. One action per project, however many clones you have. |
+| `ingress.address` | [Webhooks](webhooks.md) are on and the public address is a private, local or carrier-grade NAT one, while a managed repository is on a public forge. |
+| `ingress.drift` | A webhook Keleustes added was deleted, edited or pointed elsewhere on the forge, or your settings changed since. |
+| `ingress.unreachable` | GitHub or GitLab reports that deliveries of a webhook Keleustes added fail. Gitea and Forgejo do not report this. |
 
 Recommendations are rules too: `recommend.*` actions suggest git hooks
 (dependency, IaC, secrets and static analysis checks, and the test suite)

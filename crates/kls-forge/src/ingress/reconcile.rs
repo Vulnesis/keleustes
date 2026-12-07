@@ -42,6 +42,8 @@ struct Remote {
     shape: Shape,
     /// What the forge says about its last delivery ("" when it does not).
     last: String,
+    /// Whether that says deliveries do not arrive.
+    failing: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -78,9 +80,12 @@ pub enum Action {
 pub struct Step {
     pub repo: String,
     pub url: String,
+    /// The forge page that lists the webhooks ("" when blocked).
+    pub settings_url: String,
     pub action: Action,
     /// The forge's word on its last delivery.
     pub forge_says: String,
+    pub failing: bool,
 }
 
 fn text<'a>(v: &'a Value, k: &str) -> &'a str {
@@ -98,15 +103,20 @@ fn parse(d: Dialect, v: &Value) -> Option<Remote> {
             })
             .unwrap_or_default()
     };
-    let (mut shape, last) = match d {
+    let (mut shape, last, failing) = match d {
         Dialect::GitHub => {
             let c = &v["config"];
             // "0" or "1", and a number from older servers.
             let insecure = c["insecure_ssl"].as_str() == Some("1") || c["insecure_ssl"] == json!(1);
             let r = &v["last_response"];
-            let last = match r["code"].as_i64() {
-                Some(code) => format!("{code} {}", text(r, "message")).trim().to_string(),
-                None => String::new(),
+            let (last, failing) = match (r["code"].as_i64(), text(r, "status")) {
+                (None, "" | "unused" | "active" | "pending") => (String::new(), false),
+                (None, status) => (status.replace('_', " "), true),
+                (Some(code), _) => (
+                    format!("{code} {}", text(r, "message")).trim().to_string(),
+                    // 503 is this listener while the factory is stopped.
+                    !(200..300).contains(&code) && code != 503,
+                ),
             };
             (
                 Shape {
@@ -117,13 +127,15 @@ fn parse(d: Dialect, v: &Value) -> Option<Remote> {
                     events: names(&v["events"]),
                 },
                 last,
+                failing,
             )
         }
         Dialect::GitLab => (
             Shape {
                 url: text(v, "url").into(),
-                // GitLab stops calling a hook that keeps failing.
-                active: !matches!(text(v, "alert_status"), "disabled"),
+                // A hook GitLab stopped calling ("disabled") is failing, not
+                // switched off: an edit does not start it again.
+                active: true,
                 json: true,
                 verify_tls: v["enable_ssl_verification"].as_bool().unwrap_or(true),
                 events: v
@@ -137,6 +149,7 @@ fn parse(d: Dialect, v: &Value) -> Option<Remote> {
                 "" | "executable" => String::new(),
                 s => s.replace('_', " "),
             },
+            !matches!(text(v, "alert_status"), "" | "executable"),
         ),
         Dialect::Gitea => (
             Shape {
@@ -147,10 +160,16 @@ fn parse(d: Dialect, v: &Value) -> Option<Remote> {
                 events: names(&v["events"]),
             },
             String::new(),
+            false,
         ),
     };
     shape.events.sort();
-    Some(Remote { id, shape, last })
+    Some(Remote {
+        id,
+        shape,
+        last,
+        failing,
+    })
 }
 
 /// What to send to create or replace the hook.
@@ -223,7 +242,7 @@ fn decide(
     body: &Value,
     applied: Option<&Applied>,
     have: &[Remote],
-) -> (Action, String) {
+) -> (Action, String, bool) {
     let same_path = || {
         have.iter()
             .filter(|r| path_of(&r.shape.url).as_deref() == Some(h.path.as_str()))
@@ -239,14 +258,15 @@ fn decide(
                     url: r.shape.url.clone(),
                 },
                 r.last.clone(),
+                r.failing,
             ),
-            None => (Action::Add, String::new()),
+            None => (Action::Add, String::new(), false),
         };
     };
     let last = r.last.clone();
     let mine = applied.filter(|a| a.id == r.id);
     if mine.is_some_and(|a| a.sent == hash(body) && a.got == r.shape) {
-        return (Action::Nothing { id: r.id }, last);
+        return (Action::Nothing { id: r.id }, last, r.failing);
     }
     let mut why = Vec::new();
     if r.shape.url != h.url {
@@ -277,7 +297,7 @@ fn decide(
             None => "may have another secret".into(),
         });
     }
-    (Action::Update { id: r.id, why }, last)
+    (Action::Update { id: r.id, why }, last, r.failing)
 }
 
 /// One repository: its hook, a client and what the forge has.
@@ -347,7 +367,7 @@ async fn look(svc: &Service, key: &str, caller: &str) -> Result<Look> {
 
 async fn step_of(svc: &Service, l: &Look) -> Result<Step> {
     let all = records(svc.core()).await?;
-    let (action, forge_says) = decide(
+    let (action, forge_says, failing) = decide(
         l.hook.conn.dialect(),
         &l.hook,
         &l.body,
@@ -357,8 +377,10 @@ async fn step_of(svc: &Service, l: &Look) -> Result<Step> {
     Ok(Step {
         repo: l.hook.repo.clone(),
         url: l.hook.url.clone(),
+        settings_url: l.hook.settings_url.trim_end_matches("/new").into(),
         action,
         forge_says,
+        failing,
     })
 }
 
@@ -366,11 +388,24 @@ fn blocked(key: &str, e: anyhow::Error) -> Step {
     Step {
         repo: key.into(),
         url: String::new(),
+        settings_url: String::new(),
         action: Action::Blocked {
             why: format!("{e:#}"),
         },
         forge_says: String::new(),
+        failing: false,
     }
+}
+
+/// The managed repositories whose webhook [`apply`] wrote.
+pub async fn applied(core: &Core) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for path in records(core).await?.into_keys() {
+        if let Some((_, key)) = super::repo_at(core, &path).await? {
+            out.push(key);
+        }
+    }
+    Ok(out)
 }
 
 /// What [`apply`] would do for `key`. Changes nothing.
