@@ -4,6 +4,8 @@
 //! `kls_core::vault::workforce::worker_control` (kill switch, A2A blackout,
 //! audit with the `fleet/workforce` origin).
 
+use crate::kit::dialog::{Act, Dialog, Foot};
+use crate::kit::field::{Field, Limit, Num, Sep, bar, help_line, in_bar, row};
 use crate::loader::Loader;
 use crate::model::{Model, Notice};
 use crate::screens::harness_a2a::CrewThread;
@@ -15,6 +17,7 @@ use kls_core::hosts::Origin;
 use kls_core::sessions::Entry;
 use kls_core::vault::workforce::{Control, worker_control};
 use kls_store::Node;
+use std::sync::{Arc, Mutex};
 
 /// Lines a log tail shows.
 const TAIL: i64 = 40;
@@ -63,14 +66,14 @@ pub struct ControlsState {
 
 /// The scope and replicas editor of one crew run (#10). The node reports
 /// scope paths and member replicas, not weights, so a weight starts at the
-/// minimum until it is set here.
+/// minimum until it is set here. Numbers are kept as typed.
 #[derive(Default)]
 struct ScopeEdit {
     run: String,
-    weights: std::collections::BTreeMap<String, i32>,
-    replicas: std::collections::BTreeMap<String, u32>,
+    weights: std::collections::BTreeMap<String, String>,
+    replicas: std::collections::BTreeMap<String, String>,
     add_dir: String,
-    add_weight: i32,
+    add_weight: String,
 }
 
 /// (profile, replicas) from a crew run's `members_json`.
@@ -249,8 +252,11 @@ pub fn ui(
                     if kit::toggle_chip(ui, &icons::label(icons::SLIDERS, "Scope"), on).clicked() {
                         st.scope = (!on).then(|| ScopeEdit {
                             run: r.id.clone(),
-                            replicas: crew_members(&r.members_json).into_iter().collect(),
-                            add_weight: 1,
+                            replicas: crew_members(&r.members_json)
+                                .into_iter()
+                                .map(|(p, n)| (p, n.to_string()))
+                                .collect(),
+                            add_weight: "1".into(),
                             ..Default::default()
                         });
                     }
@@ -298,124 +304,130 @@ fn scope_ui(
         crew: r.crew.clone(),
         edit: e,
     };
+    let least = CREW_WEIGHT.start().to_string();
+    let weights = Num::whole((*CREW_WEIGHT.start()).into(), (*CREW_WEIGHT.end()).into());
+    ui.spacing_mut().item_spacing.y = 10.0;
     ui.label(kit::caps(&icons::label(icons::FOLDER, "Scope"), p.muted));
-    egui::Grid::new(("crew_scope", &r.id))
-        .num_columns(2)
-        .spacing([8.0, 4.0])
-        .show(ui, |ui| {
-            for d in &r.scope_dirs {
-                ui.label(kit::mono(d, 12.0, p.text));
-                ui.horizontal(|ui| {
-                    let w = se.weights.entry(d.clone()).or_insert(*CREW_WEIGHT.start());
-                    ui.add(egui::Slider::new(w, CREW_WEIGHT).text("weight"));
-                    if kit::ghost_button(ui, &icons::label(icons::FLOPPY_DISK, "Set")).clicked() {
-                        send(
-                            model,
-                            node_id,
-                            edit(CrewEdit::Weight {
-                                dir: d.clone(),
-                                weight: *w,
-                            }),
-                        );
-                    }
-                    for (paused, icon, word) in [
-                        (true, icons::PAUSE, "Pause"),
-                        (false, icons::PLAY, "Resume"),
-                    ] {
-                        if kit::ghost_button(ui, &icons::label(icon, word)).clicked() {
-                            send(
-                                model,
-                                node_id,
-                                edit(CrewEdit::PauseDir {
-                                    dir: d.clone(),
-                                    paused,
-                                }),
-                            );
-                        }
-                    }
-                    if r.scope_dirs.len() > 1
-                        && kit::danger_button(ui, &icons::label(icons::TRASH, "Remove")).clicked()
-                    {
-                        send(model, node_id, edit(CrewEdit::RemoveDir { dir: d.clone() }));
-                    }
-                });
-                ui.end_row();
+    help_line(
+        ui,
+        "The node does not report weights, so each shows the lowest until you set it.",
+        p.muted,
+    );
+    for d in &r.scope_dirs {
+        bar(ui, |ui| {
+            ui.label(kit::mono(d, 13.0, p.text));
+            let text = se.weights.entry(d.clone()).or_insert_with(|| least.clone());
+            if let Some(weight) = set_number(ui, ("weight", d), text, weights.unit("weight")) {
+                let dir = d.clone();
+                send(
+                    model,
+                    node_id,
+                    edit(CrewEdit::Weight {
+                        dir,
+                        weight: weight as i32,
+                    }),
+                );
             }
-            let offer: Vec<&String> = n
-                .host
-                .trusted_dirs
-                .iter()
-                .filter(|d| !r.scope_dirs.contains(d))
-                .collect();
-            if !offer.is_empty() {
-                egui::ComboBox::from_id_salt(("crew_scope_add", &r.id))
-                    .selected_text(icons::label(
-                        icons::FOLDER_PLUS,
-                        if se.add_dir.is_empty() {
-                            "directory"
-                        } else {
-                            &se.add_dir
-                        },
-                    ))
-                    .show_ui(ui, |ui| {
-                        for d in &offer {
-                            ui.selectable_value(&mut se.add_dir, (*d).clone(), d.as_str());
-                        }
-                    });
-                ui.horizontal(|ui| {
-                    ui.add(egui::Slider::new(&mut se.add_weight, CREW_WEIGHT).text("weight"));
-                    let can = offer.iter().any(|d| **d == se.add_dir);
-                    if ui
-                        .add_enabled_ui(can, |ui| {
-                            kit::ghost_button(ui, &icons::label(icons::PLUS, "Add"))
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        send(
-                            model,
-                            node_id,
-                            edit(CrewEdit::AddDir {
-                                dir: se.add_dir.clone(),
-                                weight: se.add_weight,
-                            }),
-                        );
-                        se.add_dir.clear();
-                    }
-                });
-                ui.end_row();
+            for (paused, icon, word) in [
+                (true, icons::PAUSE, "Pause"),
+                (false, icons::PLAY, "Resume"),
+            ] {
+                if kit::ghost_button(ui, &icons::label(icon, word)).clicked() {
+                    let dir = d.clone();
+                    send(model, node_id, edit(CrewEdit::PauseDir { dir, paused }));
+                }
+            }
+            if r.scope_dirs.len() > 1
+                && kit::danger_button(ui, &icons::label(icons::TRASH, "Remove")).clicked()
+            {
+                send(model, node_id, edit(CrewEdit::RemoveDir { dir: d.clone() }));
             }
         });
+    }
+    let offer: Vec<(&str, &str)> = n
+        .host
+        .trusted_dirs
+        .iter()
+        .filter(|d| !r.scope_dirs.contains(d))
+        .map(|d| (d.as_str(), d.as_str()))
+        .collect();
+    if !offer.is_empty() {
+        bar(ui, |ui| {
+            in_bar(ui, 280.0, |ui| {
+                Field::bare("Choose a directory")
+                    .icon(icons::FOLDER_PLUS)
+                    .select(ui, &mut se.add_dir, &offer);
+            });
+            in_bar(ui, 190.0, |ui| {
+                Field::bare("Weight to add it with").number(
+                    ui,
+                    &mut se.add_weight,
+                    weights.unit("weight"),
+                );
+            });
+            let weight = weights.read(&se.add_weight).ok().flatten();
+            let can = weight.is_some() && offer.iter().any(|(d, _)| *d == se.add_dir);
+            if ui
+                .add_enabled_ui(can, |ui| {
+                    kit::ghost_button(ui, &icons::label(icons::PLUS, "Add"))
+                })
+                .inner
+                .clicked()
+            {
+                send(
+                    model,
+                    node_id,
+                    edit(CrewEdit::AddDir {
+                        dir: std::mem::take(&mut se.add_dir),
+                        weight: weight.unwrap_or(1.0) as i32,
+                    }),
+                );
+            }
+        });
+    }
     if se.replicas.is_empty() {
         return;
     }
-    ui.add_space(4.0);
     ui.label(kit::caps(
-        &icons::label(icons::USERS_THREE, "Replicas"),
+        &icons::label(icons::USERS_THREE, "Copies"),
         p.muted,
     ));
-    egui::Grid::new(("crew_replicas", &r.id))
-        .num_columns(2)
-        .spacing([8.0, 4.0])
-        .show(ui, |ui| {
-            for (profile, count) in se.replicas.iter_mut() {
-                ui.label(icons::label(icons::ROBOT, profile));
-                ui.horizontal(|ui| {
-                    ui.add(egui::Slider::new(count, 0..=MAX_REPLICAS as u32));
-                    if kit::ghost_button(ui, &icons::label(icons::FLOPPY_DISK, "Set")).clicked() {
-                        send(
-                            model,
-                            node_id,
-                            edit(CrewEdit::Replicas {
-                                profile: profile.clone(),
-                                replicas: *count,
-                            }),
-                        );
-                    }
-                });
-                ui.end_row();
+    for (profile, text) in se.replicas.iter_mut() {
+        bar(ui, |ui| {
+            ui.label(icons::label(icons::ROBOT, profile));
+            let num = Num::whole(0, MAX_REPLICAS).unit("copies");
+            if let Some(n) = set_number(ui, ("copies", &*profile), text, num) {
+                send(
+                    model,
+                    node_id,
+                    edit(CrewEdit::Replicas {
+                        profile: profile.clone(),
+                        replicas: n as u32,
+                    }),
+                );
             }
         });
+    }
+}
+
+/// A number with its own Set button; the number when it is pressed.
+fn set_number(
+    ui: &mut egui::Ui,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+    text: &mut String,
+    num: Num<'_>,
+) -> Option<f64> {
+    in_bar(ui, 190.0, |ui| {
+        Field::bare("").salt(salt).number(ui, text, num);
+    });
+    let n = num.read(text).ok().flatten();
+    ui.add_enabled_ui(n.is_some(), |ui| {
+        kit::ghost_button(ui, &icons::label(icons::FLOPPY_DISK, "Set"))
+    })
+    .inner
+    .clicked()
+    .then_some(n)
+    .flatten()
 }
 
 fn log_ui(ui: &mut egui::Ui, l: &LogTail) {
@@ -476,53 +488,29 @@ fn start_ui(
     if takers.is_empty() {
         return;
     }
+    let names: Vec<(&str, &str)> = takers
+        .iter()
+        .map(|n| (n.id.as_str(), n.name.as_str()))
+        .collect();
+    let agents: Vec<(&str, &str)> = profiles.iter().map(|a| (a.as_str(), a.as_str())).collect();
+    let dirs = dirs_of(&takers, &st.start_node);
+    row(ui, 200.0, 3, |ui, i| match i {
+        0 => {
+            Field::new("Node")
+                .icon(icons::HARD_DRIVES)
+                .hint("Choose a node")
+                .select(ui, &mut st.start_node, &names);
+        }
+        1 => {
+            Field::new("Agent")
+                .icon(icons::ROBOT)
+                .hint("Choose an agent")
+                .select(ui, &mut st.start_profile, &agents);
+        }
+        _ => dir_ui(ui, &mut st.start_dir, &dirs),
+    });
+    ui.add_space(10.0);
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(icons::label(icons::PLAY, "Start")).strong());
-        let node_name = takers
-            .iter()
-            .find(|n| n.id == st.start_node)
-            .map(|n| n.name.clone())
-            .unwrap_or_else(|| "node".into());
-        egui::ComboBox::from_id_salt("start_node")
-            .selected_text(icons::label(icons::HARD_DRIVES, &node_name))
-            .show_ui(ui, |ui| {
-                for n in &takers {
-                    ui.selectable_value(&mut st.start_node, n.id.clone(), &n.name);
-                }
-            });
-        egui::ComboBox::from_id_salt("start_profile")
-            .selected_text(icons::label(
-                icons::ROBOT,
-                if st.start_profile.is_empty() {
-                    "agent"
-                } else {
-                    &st.start_profile
-                },
-            ))
-            .show_ui(ui, |ui| {
-                for a in profiles {
-                    ui.selectable_value(&mut st.start_profile, a.clone(), a);
-                }
-            });
-        let dirs: Vec<String> = takers
-            .iter()
-            .find(|n| n.id == st.start_node)
-            .map(|n| n.host.trusted_dirs.clone())
-            .unwrap_or_default();
-        egui::ComboBox::from_id_salt("start_dir")
-            .selected_text(icons::label(
-                icons::FOLDER,
-                if st.start_dir.is_empty() {
-                    "directory"
-                } else {
-                    &st.start_dir
-                },
-            ))
-            .show_ui(ui, |ui| {
-                for d in &dirs {
-                    ui.selectable_value(&mut st.start_dir, d.clone(), d);
-                }
-            });
         let can = !st.start_node.is_empty()
             && !st.start_profile.is_empty()
             && dirs.contains(&st.start_dir);
@@ -542,136 +530,215 @@ fn start_ui(
                 },
             );
         }
-        let open = st.adhoc.is_some();
-        let adhoc_ok = takers
-            .iter()
-            .find(|n| n.id == st.start_node)
-            .is_some_and(|n| n.host.capabilities.takes_feature("adhoc"));
-        if adhoc_ok
-            && kit::toggle_chip(ui, &icons::label(icons::SPARKLE, "One-off worker"), open).clicked()
+        if takers.iter().any(|n| takes_adhoc(n))
+            && kit::ghost_button(ui, &icons::label(icons::SPARKLE, "One-off worker")).clicked()
         {
-            st.adhoc = if open {
-                None
-            } else {
-                Some(AdhocForm::default())
-            };
+            st.adhoc = Some(AdhocForm::new(&takers, &st.start_node, &st.start_dir));
         }
     });
-    if let Some(f) = st.adhoc.as_mut() {
-        adhoc_ui(ui, model, f, &st.start_node, &st.start_dir);
+    if let Some(f) = st.adhoc.as_mut()
+        && adhoc_ui(ui.ctx(), model, f, &takers)
+    {
+        st.adhoc = None;
     }
 }
+
+fn takes_adhoc(n: &Node) -> bool {
+    n.host.capabilities.takes_feature("adhoc")
+}
+
+fn dirs_of(nodes: &[&Node], id: &str) -> Vec<String> {
+    nodes
+        .iter()
+        .find(|n| n.id == id)
+        .map(|n| n.host.trusted_dirs.clone())
+        .unwrap_or_default()
+}
+
+fn dir_ui(ui: &mut egui::Ui, dir: &mut String, dirs: &[String]) {
+    let opts: Vec<(&str, &str)> = dirs.iter().map(|d| (d.as_str(), d.as_str())).collect();
+    Field::new("Directory")
+        .icon(icons::FOLDER)
+        .hint("Choose a directory")
+        .help("Trusted directories on this node")
+        .select(ui, dir, &opts);
+}
+
+/// The claim choice that opens a box for another list's name.
+const OTHER: &str = "other:";
 
 /// A one-off worker: a prompt in place of a stored profile (#55).
 #[derive(Default)]
 struct AdhocForm {
     prompt: String,
-    tools: String,
-    /// LIST[:LABEL,LABEL].
+    node: String,
+    cwd: String,
+    /// A list, blank for none, or [`OTHER`].
     claim: String,
+    other: String,
+    labels: Vec<String>,
     to: String,
+    tools: Vec<String>,
     publish: String,
     read_only: bool,
+    busy: bool,
+    error: String,
+    sent: Arc<Mutex<Option<Result<String, String>>>>,
 }
 
 impl AdhocForm {
-    fn spec(&self) -> kls_core::gateway::AdhocWorker {
-        let split = |s: &str| -> Vec<String> {
-            s.split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-                .collect()
+    /// Starts from the node and directory picked on the screen, when they
+    /// take a one-off worker.
+    fn new(nodes: &[&Node], node: &str, cwd: &str) -> Self {
+        let able = || nodes.iter().filter(|n| takes_adhoc(n));
+        let node = able()
+            .find(|n| n.id == node)
+            .or_else(|| able().next())
+            .map(|n| n.id.clone())
+            .unwrap_or_default();
+        let mut f = Self {
+            node,
+            cwd: cwd.into(),
+            ..Default::default()
         };
-        let (list, labels) = self.claim.split_once(':').unwrap_or((&self.claim, ""));
+        f.fit_dir(&dirs_of(nodes, &f.node));
+        f
+    }
+
+    /// Keeps the directory only if the node trusts it.
+    fn fit_dir(&mut self, dirs: &[String]) {
+        if !dirs.contains(&self.cwd) {
+            self.cwd = match dirs {
+                [only] => only.clone(),
+                _ => String::new(),
+            };
+        }
+    }
+
+    fn list(&self) -> &str {
+        match self.claim.as_str() {
+            OTHER => self.other.trim(),
+            l => l,
+        }
+    }
+
+    fn spec(&self) -> kls_core::gateway::AdhocWorker {
+        let list = self.list();
+        let claims = !list.is_empty();
         kls_core::gateway::AdhocWorker {
             prompt: self.prompt.trim().into(),
-            tools: split(&self.tools),
-            claim_lists: split(list),
-            claim_labels: split(labels),
-            to: self.to.trim().into(),
+            tools: self.tools.clone(),
+            claim_lists: claims.then(|| list.to_string()).into_iter().collect(),
+            claim_labels: if claims {
+                self.labels.clone()
+            } else {
+                Vec::new()
+            },
+            to: if claims {
+                self.to.trim().into()
+            } else {
+                String::new()
+            },
             publish: self.publish.clone(),
             read_only: self.read_only,
         }
     }
+
+    /// The footer: what is missing, or what starting does.
+    fn say(&self, node: &str) -> (String, bool) {
+        let missing = if self.prompt.trim().is_empty() {
+            "Write a prompt to start"
+        } else if self.node.is_empty() {
+            "Choose a node to start"
+        } else if self.cwd.is_empty() {
+            "Choose a directory to start"
+        } else if self.claim == OTHER && self.list().is_empty() {
+            "Name the list it claims from"
+        } else {
+            let more = if self.read_only { ", read-only" } else { "" };
+            return (format!("Runs on {node}{more}"), true);
+        };
+        (missing.into(), false)
+    }
+
+    /// The whole dispatch: node, start and fields.
+    fn request(
+        &self,
+    ) -> (
+        String,
+        kls_core::DispatchSpec,
+        kls_core::sessions::start::StartFields,
+    ) {
+        (
+            self.node.clone(),
+            kls_core::DispatchSpec {
+                kind: "worker".into(),
+                cwd: self.cwd.clone(),
+                ..Default::default()
+            },
+            kls_core::sessions::start::StartFields {
+                adhoc: Some(self.spec()),
+                ..Default::default()
+            },
+        )
+    }
 }
 
-fn adhoc_ui(ui: &mut egui::Ui, model: &Model, f: &mut AdhocForm, node: &str, cwd: &str) {
-    egui::Grid::new("adhoc_worker")
-        .num_columns(2)
-        .spacing([8.0, 6.0])
-        .show(ui, |ui| {
-            ui.label(icons::label(icons::NOTE, "Prompt"));
-            ui.add(
-                egui::TextEdit::multiline(&mut f.prompt)
-                    .desired_rows(3)
-                    .desired_width(360.0),
-            );
-            ui.end_row();
-            ui.label(icons::label(icons::WRENCH, "Tools"));
-            ui.add(
-                egui::TextEdit::singleline(&mut f.tools)
-                    .hint_text("all")
-                    .desired_width(240.0),
-            );
-            ui.end_row();
-            ui.label(icons::label(icons::KANBAN, "Claim"));
-            ui.add(
-                egui::TextEdit::singleline(&mut f.claim)
-                    .hint_text("backlog:label")
-                    .desired_width(240.0),
-            );
-            ui.end_row();
-            ui.label(icons::label(icons::ARROW_RIGHT, "To"));
-            ui.add(
-                egui::TextEdit::singleline(&mut f.to)
-                    .hint_text("review")
-                    .desired_width(160.0),
-            );
-            ui.end_row();
-            ui.label(icons::label(icons::GIT_PULL_REQUEST, "Publish"));
-            egui::ComboBox::from_id_salt("adhoc_publish")
-                .selected_text(if f.publish.is_empty() {
-                    "agent"
-                } else {
-                    f.publish.as_str()
-                })
-                .show_ui(ui, |ui| {
-                    for m in ["none", "draft_pr", "agent"] {
-                        ui.selectable_value(&mut f.publish, m.to_string(), m);
-                    }
-                });
-            ui.end_row();
-            ui.label(icons::label(icons::EYE, "Read-only"));
-            ui.checkbox(&mut f.read_only, "Change nothing");
-            ui.end_row();
-        });
-    let spec = f.spec();
-    let check = kls_core::sessions::start::check_adhoc(&spec);
-    let can = check.is_ok() && !node.is_empty() && !cwd.is_empty();
-    let r = ui.add_enabled_ui(can, |ui| {
-        theme::primary_button(ui, &icons::label(icons::PLAY, "Start one-off"))
-    });
-    if let Err(why) = &check
-        && !f.prompt.trim().is_empty()
-    {
-        ui.colored_label(palette(ui.ctx()).red, why);
+/// The one-off worker dialog. True when it is done.
+fn adhoc_ui(ctx: &egui::Context, model: &Model, f: &mut AdhocForm, nodes: &[&Node]) -> bool {
+    let sent = f.sent.lock().unwrap().take();
+    match sent {
+        Some(Ok(id)) => {
+            model.notify(Notice::Info(format!("Sent one-off worker {id}")));
+            return true;
+        }
+        // Kept open, so the prompt is not lost.
+        Some(Err(e)) => {
+            f.busy = false;
+            f.error = e;
+        }
+        None => {}
     }
-    if r.inner.clicked() {
-        let (node, cwd) = (node.to_string(), cwd.to_string());
+    let able: Vec<(&str, &str)> = nodes
+        .iter()
+        .filter(|n| takes_adhoc(n))
+        .map(|n| (n.id.as_str(), n.name.as_str()))
+        .collect();
+    let act = Dialog::new("one_off_worker", icons::SPARKLE, "Start a one-off worker")
+        .width(640.0)
+        .locked(f.busy)
+        .show(ctx, |d| {
+            let opened = d.opened;
+            d.body(|ui| adhoc_fields(ui, f, nodes, &able, opened));
+            let name = able.iter().find(|(id, _)| *id == f.node);
+            let (say, ready) = f.say(name.map_or("", |(_, n)| n));
+            let mut error = f.error.clone();
+            if ready
+                && error.is_empty()
+                && let Err(why) = kls_core::sessions::start::check_adhoc(&f.spec())
+            {
+                error = super::spec::sentence(&why);
+            }
+            // A refusal from the last try does not stop the next one.
+            let ready = ready && (error.is_empty() || !f.error.is_empty());
+            d.foot(
+                Foot::new("Start worker")
+                    .icon(icons::PLAY)
+                    .say(say)
+                    .error(error)
+                    .ready(ready)
+                    .busy(f.busy),
+            )
+        });
+    if act == Act::Go {
+        f.busy = true;
+        f.error.clear();
+        let ((node, spec, fields), slot) = (f.request(), f.sent.clone());
         model.act(move |m| async move {
-            let fields = kls_core::sessions::start::StartFields {
-                adhoc: Some(spec),
-                ..Default::default()
-            };
-            let id = kls_core::sessions::start::dispatch(
+            let r = kls_core::sessions::start::dispatch(
                 m.core(),
                 &node,
-                kls_core::DispatchSpec {
-                    kind: "worker".into(),
-                    cwd,
-                    ..Default::default()
-                },
+                spec,
                 &fields,
                 &Origin {
                     actor: "owner".into(),
@@ -679,8 +746,194 @@ fn adhoc_ui(ui: &mut egui::Ui, model: &Model, f: &mut AdhocForm, node: &str, cwd
                     ..Default::default()
                 },
             )
-            .await?;
-            Ok(Some(Notice::Info(format!("Sent one-off worker {id}"))))
+            .await
+            .map_err(|e| format!("{e:#}"));
+            *slot.lock().unwrap() = Some(r);
+            m.egui_ctx().request_repaint();
+            Ok(None)
         });
+    }
+    act == Act::Close
+}
+
+fn adhoc_fields(
+    ui: &mut egui::Ui,
+    f: &mut AdhocForm,
+    nodes: &[&Node],
+    able: &[(&str, &str)],
+    opened: bool,
+) {
+    let before = (f.spec(), f.node.clone(), f.cwd.clone());
+    Field::new("Prompt")
+        .hint("What should this worker do?")
+        .limit(Limit::Bytes(kls_core::sessions::start::MAX_ADHOC_PROMPT))
+        .focus(opened)
+        .area(ui, &mut f.prompt, 4);
+    row(ui, 240.0, 2, |ui, i| {
+        if i == 0 {
+            if Field::new("Node")
+                .icon(icons::HARD_DRIVES)
+                .select(ui, &mut f.node, able)
+                .changed()
+            {
+                f.fit_dir(&dirs_of(nodes, &f.node));
+            }
+        } else {
+            dir_ui(ui, &mut f.cwd, &dirs_of(nodes, &f.node));
+        }
+    });
+    Field::new("Claims cards from").segments(
+        ui,
+        &mut f.claim,
+        &[
+            ("", "None"),
+            ("backlog", "Backlog"),
+            ("in_progress", "In progress"),
+            ("review", "Review"),
+            ("done", "Done"),
+            (OTHER, "Other"),
+        ],
+    );
+    if f.claim == OTHER {
+        Field::new("List name").text(ui, &mut f.other);
+    }
+    if !f.claim.is_empty() {
+        row(ui, 240.0, 2, |ui, i| {
+            if i == 0 {
+                Field::new("With labels")
+                    .optional()
+                    .tags(ui, &mut f.labels, Sep::Comma);
+            } else {
+                Field::new("Then moves them to")
+                    .hint("Default")
+                    .help("Default: review, or done for a worker that only decides.")
+                    .suggest(ui, &mut f.to, &kls_engine::catalogue::CLAIM_LISTS);
+            }
+        });
+    }
+    Field::new("Tools")
+        .hint("All tools")
+        .help("Leave empty for every tool.")
+        .tags(ui, &mut f.tools, Sep::Comma);
+    Field::new("Publish").segments(
+        ui,
+        &mut f.publish,
+        &[
+            ("", "The agent publishes"),
+            ("draft_pr", "Draft PR"),
+            ("none", "Nothing"),
+        ],
+    );
+    Field::new("Change nothing")
+        .help("Read-only: the worker can look, not edit.")
+        .switch(ui, &mut f.read_only);
+    if before != (f.spec(), f.node.clone(), f.cwd.clone()) {
+        f.error.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn form() -> AdhocForm {
+        AdhocForm {
+            prompt: "  Tidy the docs \n".into(),
+            node: "n1".into(),
+            cwd: "/src/app".into(),
+            ..Default::default()
+        }
+    }
+
+    fn node(id: &str, adhoc: bool, dirs: &[&str]) -> Node {
+        let mut host = kls_store::HostInfo {
+            trusted_dirs: dirs.iter().map(|d| d.to_string()).collect(),
+            ..Default::default()
+        };
+        if adhoc {
+            host.capabilities.dispatch_features.push("adhoc".into());
+        }
+        Node {
+            id: id.into(),
+            name: id.to_uppercase(),
+            host,
+            cert_serial: String::new(),
+            created_at: 0,
+            last_seen_at: None,
+            revoked_at: None,
+            revoked_reason: None,
+            node_seq: 0,
+            server_acked: 0,
+            kind: "node".into(),
+        }
+    }
+
+    #[test]
+    fn a_plain_one_off_sends_only_the_prompt() {
+        let (node, spec, fields) = form().request();
+        assert_eq!(node, "n1");
+        assert_eq!(
+            (spec.kind.as_str(), spec.cwd.as_str()),
+            ("worker", "/src/app")
+        );
+        assert_eq!(
+            fields.adhoc.unwrap(),
+            kls_core::gateway::AdhocWorker {
+                prompt: "Tidy the docs".into(),
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn claims_are_sent_as_a_list_and_labels() {
+        let mut f = form();
+        f.claim = "backlog".into();
+        f.labels = vec!["docs".into(), "good first".into()];
+        f.to = " review ".into();
+        f.tools = vec!["Read".into()];
+        f.publish = "draft_pr".into();
+        f.read_only = true;
+        let s = f.spec();
+        assert_eq!(s.claim_lists, ["backlog"]);
+        assert_eq!(s.claim_labels, ["docs", "good first"]);
+        assert_eq!((s.to.as_str(), s.publish.as_str()), ("review", "draft_pr"));
+        assert!(s.read_only && kls_core::sessions::start::check_adhoc(&s).is_ok());
+
+        f.claim = OTHER.into();
+        assert_eq!(f.say("N1"), ("Name the list it claims from".into(), false));
+        f.other = " spikes ".into();
+        assert_eq!(f.spec().claim_lists, ["spikes"]);
+
+        // Fields that are out of sight are not sent.
+        f.claim.clear();
+        let s = f.spec();
+        assert!(s.claim_lists.is_empty() && s.claim_labels.is_empty() && s.to.is_empty());
+    }
+
+    #[test]
+    fn it_opens_on_a_node_that_takes_one() {
+        let (a, b, c) = (
+            node("a", false, &["/x"]),
+            node("b", true, &["/y"]),
+            node("c", true, &["/x", "/z"]),
+        );
+        let all = [&a, &b, &c];
+        let f = AdhocForm::new(&all, "a", "/x");
+        assert_eq!((f.node.as_str(), f.cwd.as_str()), ("b", "/y"));
+        let f = AdhocForm::new(&all, "c", "/z");
+        assert_eq!((f.node.as_str(), f.cwd.as_str()), ("c", "/z"));
+        let f = AdhocForm::new(&all, "c", "/gone");
+        assert_eq!(f.cwd, "", "two to choose from: the person chooses");
+    }
+
+    #[test]
+    fn the_footer_says_what_is_missing() {
+        assert_eq!(AdhocForm::default().say("").0, "Write a prompt to start");
+        let mut f = form();
+        f.read_only = true;
+        assert_eq!(f.say("N1"), ("Runs on N1, read-only".into(), true));
+        f.cwd.clear();
+        assert!(!f.say("N1").1);
     }
 }

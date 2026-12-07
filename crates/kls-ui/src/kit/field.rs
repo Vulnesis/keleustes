@@ -588,6 +588,39 @@ impl<'a> Field<'a> {
         })
     }
 
+    /// [`Field::number`] over a stored number, where blank is `None`. What
+    /// is typed is kept while it is not a number yet, and the stored value
+    /// only follows an edit. A number outside the range is stored too, so a
+    /// check behind the form sees what the person sees.
+    pub fn opt_number<T>(self, ui: &mut Ui, value: &mut Option<T>, num: Num<'_>) -> Out
+    where
+        T: std::str::FromStr + ToString + PartialEq + Copy,
+    {
+        let key = self.id(ui).with("typed");
+        // `None` while the text is not a value this can hold.
+        let read = |t: &str| -> Option<Option<T>> {
+            match t.trim() {
+                "" => num.blank.then_some(None),
+                // "nan" and "inf" are numbers to Rust only.
+                t if t.parse::<f64>().is_ok_and(f64::is_finite) => t.parse().ok().map(Some),
+                _ => None,
+            }
+        };
+        let mut text = ui
+            .data(|d| d.get_temp::<String>(key))
+            .filter(|t| read(t).is_none_or(|v| v == *value))
+            .unwrap_or_else(|| value.map(|v| v.to_string()).unwrap_or_default());
+        let mut out = self.number(ui, &mut text, num);
+        if out.changed() {
+            match read(&text) {
+                Some(v) if v != *value => *value = v,
+                _ => out.response.flags.remove(egui::response::Flags::CHANGED),
+            }
+        }
+        ui.data_mut(|d| d.insert_temp(key, text));
+        out
+    }
+
     /// One of many, or of names that change.
     pub fn select<T, V, L>(self, ui: &mut Ui, value: &mut T, options: &[(V, L)]) -> Out
     where
@@ -1175,14 +1208,6 @@ pub fn row(ui: &mut Ui, min_w: f32, n: usize, mut cell: impl FnMut(&mut Ui, usiz
     });
 }
 
-/// A wrapping line of fields without labels above them, such as filters.
-pub fn bar<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
-    // From the top: a field in a centred line moves with the line's height.
-    let size = vec2(ui.available_width(), HEIGHT);
-    let layout = Layout::left_to_right(Align::Min).with_main_wrap(true);
-    ui.allocate_ui_with_layout(size, layout, add).inner
-}
-
 /// Something `size` large in a [`bar`], level with the fields beside it.
 pub fn level<R>(ui: &mut Ui, size: Vec2, add: impl FnOnce(&mut Ui) -> R) -> R {
     let cell = vec2(size.x, HEIGHT);
@@ -1192,6 +1217,53 @@ pub fn level<R>(ui: &mut Ui, size: Vec2, add: impl FnOnce(&mut Ui) -> R) -> R {
         add(ui)
     })
     .inner
+}
+
+/// A line of buttons with fields among them, all on one centre line. Put
+/// each field in [`in_bar`].
+pub fn bar<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    // A row keeps the height it starts with, so it starts as high as a field.
+    let high = std::mem::replace(&mut ui.spacing_mut().interact_size.y, HEIGHT);
+    let r = ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().interact_size.y = high;
+        add(ui)
+    });
+    ui.spacing_mut().interact_size.y = high;
+    r.inner
+}
+
+/// A field without a label or help, `width` wide, inside a [`bar`].
+pub fn in_bar<R>(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.allocate_ui_with_layout(vec2(width, HEIGHT), Layout::top_down(Align::Min), add)
+        .inner
+}
+
+/// Options most people leave alone, behind a line that opens them. `open` is
+/// how it starts: open it when something inside is already set.
+pub fn disclosure(
+    ui: &mut Ui,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+    (more, fewer): (&str, &str),
+    open: bool,
+    add: impl FnOnce(&mut Ui),
+) {
+    let p = palette(ui.ctx());
+    let id = ui.make_persistent_id(("kit_disclosure", salt));
+    // Kept from the first frame, so clearing the last value inside does not
+    // close it under the cursor.
+    let mut on = ui.data_mut(|d| *d.get_temp_mut_or_insert_with(id, || open));
+    let (icon, word) = if on {
+        (icons::CARET_DOWN, fewer)
+    } else {
+        (icons::CARET_RIGHT, more)
+    };
+    if super::link(ui, &icons::label(icon, word), p.text).clicked() {
+        on = !on;
+        ui.data_mut(|d| d.insert_temp(id, on));
+    }
+    if on {
+        add(ui);
+    }
 }
 
 /// The small muted line under a field.
@@ -1904,5 +1976,46 @@ mod tests {
         let at = s.right_center() - vec2(8.0, 0.0);
         assert_eq!(click(&ctx, at, &mut show).0, "b");
         assert!(click(&ctx, w.center(), &mut show).1);
+    }
+
+    #[test]
+    fn a_stored_number_follows_edits_only() {
+        let ctx = egui::Context::default();
+        let mut v = Some(500i64);
+        let mut show = |ev: Vec<Event>, focus: bool| {
+            frame(&ctx, ev, |ui| {
+                let num = Num::whole(1, 60).blank();
+                let f = Field::new("Limit").focus(focus);
+                let changed = f.opt_number(ui, &mut v, num).changed();
+                (v, changed)
+            })
+        };
+        // Out of range already: shown, kept.
+        assert_eq!(show(vec![], true), (Some(500), false));
+        let back = || key(Key::Backspace);
+        assert_eq!(show(vec![back()], false), (Some(50), true));
+        show(vec![back()], false);
+        assert_eq!(show(vec![back()], false), (None, true));
+        // Text that is not a number changes nothing and is not lost.
+        assert_eq!(show(vec![Event::Text("-".into())], false), (None, false));
+        assert_eq!(show(vec![Event::Text("2".into())], false), (Some(-2), true));
+    }
+
+    #[test]
+    fn a_disclosure_starts_open_only_when_told_and_stays() {
+        let ctx = egui::Context::default();
+        let seen = |open: bool, salt: &str| {
+            let mut shown = false;
+            frame(&ctx, vec![], |ui| {
+                disclosure(ui, salt, ("More", "Fewer"), open, |_| shown = true);
+            });
+            shown
+        };
+        assert!(!seen(false, "a"));
+        assert!(seen(true, "b"));
+        assert!(
+            seen(false, "b"),
+            "clearing a value inside does not close it"
+        );
     }
 }
