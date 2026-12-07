@@ -257,6 +257,7 @@ async fn remove(core: &Core, a: &NativeAdoption, m: &TeleportNative, wait: Durat
         node_id: a.node_id.clone(),
         native_key: m.key.clone(),
         session_id: r.session_id.clone(),
+        unlisted: None,
     };
     let p = purge::preview(core, &t, m.confirm_uncertain, origin.clone(), wait).await?;
     let now = core.store().host_action(&p.action_id).await?;

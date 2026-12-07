@@ -23,6 +23,10 @@ use std::time::Duration;
 /// How long a host may take to answer.
 pub const WAIT: Duration = Duration::from_secs(90);
 
+/// How long after a scan its list may take to arrive; it comes apart from the
+/// scan's answer.
+const LISTED: Duration = Duration::from_secs(5);
+
 /// The session to delete: a harness's own session, the belai session
 /// recorded here, or both when belai ran the harness.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -30,6 +34,9 @@ pub struct Target {
     pub node_id: String,
     pub native_key: String,
     pub session_id: String,
+    /// The harness and native id of the record's own native session when the
+    /// host has not listed it: it ended since the last scan, or it is gone.
+    pub unlisted: Option<(String, String)>,
 }
 
 /// One thing the host would remove.
@@ -56,6 +63,9 @@ pub struct Preview {
     /// The finished dry run ([`purge`] takes it).
     #[serde(skip_deserializing)]
     pub action_id: String,
+    /// The native session it covers; empty when it is the record alone.
+    #[serde(skip_deserializing)]
+    pub native_key: String,
     pub files: Vec<File>,
     pub steps: Vec<Step>,
     pub notes: Vec<String>,
@@ -104,12 +114,15 @@ pub async fn target_of(core: &Core, session_id: &str) -> Result<Target> {
     let links = core.store().harness_links(&s.node_id).await?;
     if let Some(l) = links.iter().find(|l| l.session_id == s.id)
         && catalog::owner(&links, &l.harness, &l.native_id) == Some(&s.id)
-        && let Some(n) = core
+    {
+        match core
             .store()
             .native_session_by_id(&s.node_id, &l.harness, &l.native_id)
             .await?
-    {
-        t.native_key = n.key;
+        {
+            Some(n) => t.native_key = n.key,
+            None => t.unlisted = Some((l.harness.clone(), l.native_id.clone())),
+        }
     }
     Ok(t)
 }
@@ -173,8 +186,34 @@ async fn settled(core: &Core, id: &str, wait: Duration) -> Result<HostActionRow>
     }
 }
 
+/// Has the host list its sessions now and looks for one of them: its key, or
+/// `None` when the host does not have it.
+async fn find_unlisted(
+    core: &Core,
+    node_id: &str,
+    (harness, native_id): &(String, String),
+    origin: Origin,
+    wait: Duration,
+) -> Result<Option<String>> {
+    scan_one(core, node_id, origin, wait).await?;
+    let deadline = tokio::time::Instant::now() + LISTED;
+    loop {
+        let n = core
+            .store()
+            .native_session_by_id(node_id, harness, native_id)
+            .await?;
+        if n.is_some() || tokio::time::Instant::now() >= deadline {
+            return Ok(n.map(|n| n.key));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// Asks the host what deleting `t` would remove. `confirm_uncertain`: the
 /// owner says a session that may still be running has ended.
+///
+/// A session that ended since the host's last scan is not listed yet. The host
+/// scans first then, or the harness's own files would be left behind.
 pub async fn preview(
     core: &Core,
     t: &Target,
@@ -182,8 +221,19 @@ pub async fn preview(
     origin: Origin,
     wait: Duration,
 ) -> Result<Preview> {
+    let mut native_key = t.native_key.clone();
+    let mut note = None;
+    if let (true, Some(u)) = (native_key.is_empty(), &t.unlisted) {
+        match find_unlisted(core, &t.node_id, u, origin.clone(), wait).await? {
+            Some(k) => native_key = k,
+            None => {
+                let (harness, id) = u;
+                note = Some(format!("the host does not list {harness} session {id}"));
+            }
+        }
+    }
     let mut req = ActionRequest::new(&t.node_id, SESSION_DELETE, origin);
-    for (k, v) in [("native_key", &t.native_key), ("session_id", &t.session_id)] {
+    for (k, v) in [("native_key", &native_key), ("session_id", &t.session_id)] {
         if !v.is_empty() {
             req = req.param(k, v);
         }
@@ -195,6 +245,8 @@ pub async fn preview(
     let row = settled(core, &row.id, wait).await?;
     let mut p: Preview = serde_json::from_str(&row.preview_json)?;
     p.action_id = row.id;
+    p.native_key = native_key;
+    p.notes.extend(note);
     Ok(p)
 }
 
