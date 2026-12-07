@@ -31,10 +31,25 @@ pub fn parse_url(url: &str) -> Result<(String, String, i64)> {
         bail!("{url:?} is not an https link");
     };
     let rest = rest.split(['#', '?']).next().unwrap_or("");
-    let parts: Vec<&str> = rest.trim_end_matches('/').split('/').collect();
+    let parts: Vec<&str> = rest
+        .trim_end_matches('/')
+        .split('/')
+        .filter(|p| *p != "-")
+        .collect();
     match parts.as_slice() {
-        [host, owner, repo, "issues" | "pull", n]
-            if !host.is_empty() && !owner.is_empty() && !repo.is_empty() =>
+        // GitLab projects may be in subgroups; as in [`repo_key`], the last
+        // two parts name the repository.
+        [
+            host,
+            group @ ..,
+            owner,
+            repo,
+            "issues" | "pull" | "pulls" | "merge_requests",
+            n,
+        ] if [host, owner, repo]
+            .into_iter()
+            .chain(group)
+            .all(|p| !p.is_empty()) =>
         {
             let number: i64 =
                 n.parse().ok().filter(|n| *n > 0).ok_or_else(|| {
@@ -102,7 +117,7 @@ async fn audit(core: &Core, msg: String, subject: Value, payload: Value) -> Resu
 }
 
 /// Links the question `ask_id` of `session_id` to `url`. `source` is who
-/// asked: `host`, `cli` or `owner`.
+/// asked: `host`, `cli`, `mcp`, `owner` or `keleustes`.
 pub async fn link(
     core: &Core,
     session_id: &str,
@@ -179,8 +194,8 @@ pub async fn link(
         .unwrap_or(l))
 }
 
-/// Links the question `ask_id`, whichever open session waits on it.
-pub async fn link_ask(core: &Core, ask_id: &str, url: &str, source: &str) -> Result<AskLink> {
+/// The open session that waits on question `ask_id`.
+pub async fn session_of(core: &Core, ask_id: &str) -> Result<Option<String>> {
     let q = kls_store::sessions::SessionQuery {
         open_only: true,
         limit: 500,
@@ -188,10 +203,18 @@ pub async fn link_ask(core: &Core, ask_id: &str, url: &str, source: &str) -> Res
     };
     for s in core.store().sessions(&q).await? {
         if pending(core, &s.id).await?.is_some_and(|a| a.id == ask_id) {
-            return link(core, &s.id, ask_id, url, source).await;
+            return Ok(Some(s.id));
         }
     }
-    bail!("no open session is waiting on question {ask_id}")
+    Ok(None)
+}
+
+/// Links the question `ask_id`, whichever open session waits on it.
+pub async fn link_ask(core: &Core, ask_id: &str, url: &str, source: &str) -> Result<AskLink> {
+    match session_of(core, ask_id).await? {
+        Some(s) => link(core, &s, ask_id, url, source).await,
+        None => bail!("no open session is waiting on question {ask_id}"),
+    }
 }
 
 /// The link of a session's current question, if it has one.
