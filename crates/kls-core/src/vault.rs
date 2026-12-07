@@ -1232,31 +1232,35 @@ async fn workflow_of_origin(core: &Core, origin: &str) -> String {
 /// Every budget with its spend this period (usage synced first).
 pub async fn budget_statuses(core: &Core) -> Result<Vec<BudgetStatus>> {
     sync_usage(core).await?;
-    let now = kls_store::now_ms();
     let mut out = Vec::new();
     for b in core.store().budgets().await? {
-        let since = period_start(&b.period, now);
-        let (t, u) = match b.applies_to.as_str() {
-            "workflow" => workflow_spend(core, b.subject.trim(), since).await?,
-            "node" => {
-                let rows = core.store().usage_rows(since, i64::MAX).await?;
-                rows.iter()
-                    .filter(|r| r.node_id == b.subject.trim())
-                    .fold((0, 0.0), |(t, u), r| {
-                        (t + r.input_tokens + r.output_tokens, u + r.cost_usd)
-                    })
-            }
-            _ => core.store().usage_sum(&usage_filter(&b, since)).await?,
-        };
-        out.push(BudgetStatus {
-            pct: pct_of(t, u, &b),
-            budget: b,
-            period_start: since,
-            spent_tokens: t,
-            spent_usd: u,
-        });
+        out.push(budget_status(core, b).await?);
     }
     Ok(out)
+}
+
+/// What `b` (saved or not) has spent this period, from the usage recorded.
+pub async fn budget_status(core: &Core, b: Budget) -> Result<BudgetStatus> {
+    let since = period_start(&b.period, kls_store::now_ms());
+    let (t, u) = match b.applies_to.as_str() {
+        "workflow" => workflow_spend(core, b.subject.trim(), since).await?,
+        "node" => {
+            let rows = core.store().usage_rows(since, i64::MAX).await?;
+            rows.iter()
+                .filter(|r| r.node_id == b.subject.trim())
+                .fold((0, 0.0), |(t, u), r| {
+                    (t + r.input_tokens + r.output_tokens, u + r.cost_usd)
+                })
+        }
+        _ => core.store().usage_sum(&usage_filter(&b, since)).await?,
+    };
+    Ok(BudgetStatus {
+        pct: pct_of(t, u, &b),
+        budget: b,
+        period_start: since,
+        spent_tokens: t,
+        spent_usd: u,
+    })
 }
 
 /// [`check_budget`] against the stored budgets; a block emits `budget.limit`.
@@ -1473,7 +1477,9 @@ pub async fn budget_gate_scoped(
     Ok(gate)
 }
 
-pub async fn save_budget(core: &Core, b: &Budget) -> Result<Budget> {
+/// The budget as [`save_budget`] would store it, or why it would not.
+/// Changes nothing.
+pub async fn checked_budget(core: &Core, b: &Budget) -> Result<Budget> {
     let mut b = b.clone();
     if b.name.trim().is_empty() {
         bail!("a budget has a name");
@@ -1502,6 +1508,11 @@ pub async fn save_budget(core: &Core, b: &Budget) -> Result<Budget> {
     if b.provider.trim().is_empty() {
         b.provider = "all".into();
     }
+    Ok(b)
+}
+
+pub async fn save_budget(core: &Core, b: &Budget) -> Result<Budget> {
+    let mut b = checked_budget(core, b).await?;
     if b.id.is_empty() {
         b.id = new_id();
     }
@@ -1521,6 +1532,16 @@ pub async fn save_budget(core: &Core, b: &Budget) -> Result<Budget> {
 
 pub async fn delete_budget(core: &Core, id: &str) -> Result<bool> {
     let gone = core.store().delete_budget(id).await?;
+    budget_gone(core, id, gone).await
+}
+
+/// [`delete_budget`], only while it is still at `revision`.
+pub async fn delete_budget_at(core: &Core, id: &str, revision: i64) -> Result<bool> {
+    let gone = core.store().delete_budget_at(id, revision).await?;
+    budget_gone(core, id, gone).await
+}
+
+async fn budget_gone(core: &Core, id: &str, gone: bool) -> Result<bool> {
     if gone {
         core.emit(kinds::BUDGET_DELETED, id, &json!({"id": id}))
             .await?;
@@ -1867,7 +1888,9 @@ pub fn sanitize_svg(svg: &str) -> String {
     if ok { s.to_string() } else { String::new() }
 }
 
-pub async fn save_agent(core: &Core, a: &AgentProfile) -> Result<AgentProfile> {
+/// The profile as [`save_agent`] would store it, or why it would not.
+/// Changes nothing.
+pub async fn checked_agent(core: &Core, a: &AgentProfile) -> Result<AgentProfile> {
     let mut a = a.clone();
     a.name = a.name.trim().to_string();
     if !valid_name(&a.name) {
@@ -1892,6 +1915,11 @@ pub async fn save_agent(core: &Core, a: &AgentProfile) -> Result<AgentProfile> {
         serde_json::from_str::<Value>(&a.meta_json).context("routing extras are not JSON")?;
     }
     a.tools.retain(|t| !t.trim().is_empty());
+    Ok(a)
+}
+
+pub async fn save_agent(core: &Core, a: &AgentProfile) -> Result<AgentProfile> {
+    let mut a = checked_agent(core, a).await?;
     if a.id.is_empty() {
         a.id = new_id();
     }

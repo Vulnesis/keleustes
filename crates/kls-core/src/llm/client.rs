@@ -25,6 +25,32 @@ pub struct Chat {
 
 /// The reply text of one chat completion on provider `id`.
 pub async fn chat(core: &Core, id: &str, c: &Chat) -> Result<String> {
+    let messages = vec![
+        json!({"role": "system", "content": c.system}),
+        json!({"role": "user", "content": c.user}),
+    ];
+    complete(
+        core,
+        id,
+        messages,
+        c.max_tokens,
+        c.temperature,
+        c.timeout,
+        c.purpose,
+    )
+    .await
+}
+
+/// [`chat`] over a whole conversation (OpenAI message objects).
+pub async fn complete(
+    core: &Core,
+    id: &str,
+    messages: Vec<Value>,
+    max_tokens: u32,
+    temperature: f32,
+    timeout: Duration,
+    purpose: &'static str,
+) -> Result<String> {
     let p = core
         .store()
         .llm_provider(id)
@@ -33,16 +59,13 @@ pub async fn chat(core: &Core, id: &str, c: &Chat) -> Result<String> {
     if !p.enabled {
         bail!("provider {id} is off");
     }
-    crate::control::check(core, "llm", id, c.purpose).await?;
-    let key = super::providers::client_key(core, id, c.purpose).await?;
+    crate::control::check(core, "llm", id, purpose).await?;
+    let key = super::providers::client_key(core, id, purpose).await?;
     let body = json!({
         "model": p.served_model_name,
-        "messages": [
-            {"role": "system", "content": c.system},
-            {"role": "user", "content": c.user},
-        ],
-        "max_tokens": c.max_tokens,
-        "temperature": c.temperature,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
         "stream": false,
     });
     let started = kls_store::now_ms();
@@ -63,7 +86,7 @@ pub async fn chat(core: &Core, id: &str, c: &Chat) -> Result<String> {
         let _ = rest;
         let gw = core.gateway()?;
         let r = tokio::time::timeout(
-            c.timeout,
+            timeout,
             gw.llm_relay(
                 &p.node_id,
                 RelayRequest {
@@ -87,7 +110,7 @@ pub async fn chat(core: &Core, id: &str, c: &Chat) -> Result<String> {
     } else {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(c.timeout)
+            .timeout(timeout)
             .build()?;
         let r = client
             .post(format!("{}/chat/completions", url.trim_end_matches('/')))
@@ -114,7 +137,7 @@ pub async fn chat(core: &Core, id: &str, c: &Chat) -> Result<String> {
         "llm.call",
         id,
         &json!({
-            "purpose": c.purpose,
+            "purpose": purpose,
             "via": if url.starts_with("keleustes-relay://") { "relay" } else { "direct" },
             "ms": kls_store::now_ms() - started,
             "promptTokens": v["usage"]["prompt_tokens"],

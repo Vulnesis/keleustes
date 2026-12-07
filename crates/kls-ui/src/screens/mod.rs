@@ -31,6 +31,7 @@ pub mod sessions;
 pub mod settings;
 pub mod templates;
 pub mod trust;
+pub mod tune;
 pub mod vault;
 pub mod workflows;
 pub mod workforce;

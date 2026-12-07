@@ -36,6 +36,7 @@ pub mod llm;
 pub mod native;
 pub mod needs;
 pub mod repo_profile;
+pub mod selfops;
 pub mod sessions;
 pub mod sweeps;
 pub mod vault;
