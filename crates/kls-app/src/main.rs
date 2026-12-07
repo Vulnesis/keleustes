@@ -19,6 +19,7 @@ mod hook_cmd;
 mod host_cmd;
 mod library_cmd;
 mod llm_cmd;
+mod mcp_cmd;
 mod menu_entry;
 mod readiness_cmd;
 mod route_cmd;
@@ -126,6 +127,8 @@ enum Cmd {
         #[command(subcommand)]
         cmd: checkpoint_cmd::CheckpointCmd,
     },
+    /// An MCP server on stdin and stdout, with `checkpoint link` as a tool.
+    Mcp,
     /// Webhooks, so a forge tells Keleustes about changes at once: plan and
     /// apply them, see their status, or show what to enter by hand.
     Webhooks {
@@ -378,6 +381,7 @@ fn kind_of(cmd: &Cmd) -> (String, bool) {
         Cmd::Hook { cmd } => (cmd.kind().into(), true),
         Cmd::Library { cmd } => (cmd.kind().into(), cmd.mutating()),
         Cmd::Checkpoint { cmd } => (cmd.kind().into(), cmd.mutating()),
+        Cmd::Mcp => ("mcp".into(), true),
         Cmd::Webhooks { cmd } => (cmd.kind().into(), cmd.mutating()),
         Cmd::Route { cmd } => (sub("route"), cmd.mutating()),
         Cmd::Credit { cmd } => (sub("credit"), cmd.mutating()),
@@ -545,6 +549,7 @@ async fn run_verb(cmd: &Cmd, core: &Core, hub: &kls_node::Hub, ctx: &ax::Ctx) ->
         | Cmd::Host { .. }
         | Cmd::Llm { .. }
         | Cmd::Vault { .. }
+        | Cmd::Mcp
         | Cmd::Open { .. }
         | Cmd::Contract { .. }
         | Cmd::InstallDesktop { .. } => Err(anyhow::anyhow!("handled in main")),
@@ -673,6 +678,7 @@ fn main() -> Result<()> {
             Cmd::Host { cmd } => Some(rt.block_on(host_cmd::run(&core, cmd))),
             Cmd::Llm { cmd } => Some(rt.block_on(llm_cmd::run(&core, cmd))),
             Cmd::Vault { cmd } => Some(rt.block_on(vault_cmd::run(&core, cmd))),
+            Cmd::Mcp => Some(rt.block_on(mcp_cmd::run(&core))),
             _ => None,
         };
         let code = match foreign {

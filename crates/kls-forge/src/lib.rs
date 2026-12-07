@@ -42,6 +42,7 @@ pub mod node;
 pub mod parse;
 pub mod poller;
 pub mod profile;
+pub mod questions;
 pub mod select;
 pub mod service;
 pub mod sync;

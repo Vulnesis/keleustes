@@ -15,7 +15,8 @@ pub struct AskLink {
     pub repo: String,
     pub number: i64,
     pub url: String,
-    /// Who linked it: `host` (the session reported it), `cli`, `owner`.
+    /// Who linked it: `host` (the session reported it), `cli`, `mcp`,
+    /// `owner`, or `keleustes` (it opened the issue; `keleustes_closed` after).
     pub source: String,
     pub created_at: i64,
     /// When a comment there answered the question; 0 while open.
@@ -76,6 +77,17 @@ impl Store {
         .fetch_optional(&self.pool)
         .await?;
         r.as_ref().map(row).transpose()
+    }
+
+    /// Links made by `source`.
+    pub async fn ask_links_from(&self, source: &str) -> Result<Vec<AskLink>> {
+        let rows = sqlx::query(self.sql(&format!(
+            "SELECT {COLS} FROM ask_links WHERE source = ? ORDER BY created_at"
+        )))
+        .bind(source)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(row).collect()
     }
 
     /// Unanswered links to `repo#number`.

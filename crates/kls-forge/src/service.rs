@@ -95,6 +95,9 @@ pub fn start(core: &Core) -> Arc<Service> {
     crate::ingress::start(&s);
     // Questions in chat, when Settings turns them on (docs/chat.md).
     crate::chat::start(&s);
+    // Issues for questions that wait, when Settings turns them on
+    // (docs/checkpoints.md).
+    crate::questions::start(&s);
     // The external kanban binding: forge providers and its tick.
     crate::kanban::start(&s);
     // The roll-up re-captures missed merged pulls through this plane.
