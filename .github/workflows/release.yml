@@ -322,7 +322,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   # SLSA v1 build provenance for every binary in the release, signed and
-  # verified by the reusable workflow in Vulnetix/cli, at the commit belai's
+  # verified by the reusable workflow in Vulnesis/cli, at the commit belai's
   # release pins. install.sh verifies it when cosign is on PATH.
   provenance:
     needs: release
@@ -353,7 +353,7 @@ jobs:
       VULNETIX_API_KEY: ${{ secrets.VULNETIX_API_KEY }}
       # Pinned, as in belai's release: a CLI regression must not stop
       # releases publishing with no way to roll back short of a CLI release.
-      CLI_VERSION: v0.0.1
+      CLI_VERSION: v0.1.0
     steps:
       - name: Require the Vulnetix credentials
         run: |
