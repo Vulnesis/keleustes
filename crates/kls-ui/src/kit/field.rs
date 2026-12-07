@@ -459,19 +459,51 @@ impl<'a> Field<'a> {
         })
     }
 
-    /// A value that is hidden until Show is clicked.
+    /// One line of text with a button inside its frame, usable while
+    /// `ready`. The second value is true when the button was clicked.
+    pub fn text_with(
+        self,
+        ui: &mut Ui,
+        value: &mut String,
+        button: &str,
+        ready: bool,
+    ) -> (Out, bool) {
+        let mut clicked = false;
+        let out = self.shell(ui, |ui, f, id| {
+            let (rect, _) = open_box(ui);
+            let (left, right) = cut_right(rect, 64.0);
+            let r = line_edit(ui, f, id, left, value, false);
+            ui.add_enabled_ui(ready, |ui| {
+                clicked = inner_button(ui, id.with("button"), right, button, &f.name()).clicked();
+            });
+            close_box(ui, rect, &r, !f.error.is_empty());
+            r
+        });
+        (out, clicked)
+    }
+
+    /// A value that is hidden until Show is clicked. egui keeps no undo
+    /// history of it, and it is hidden again the next time it is opened.
     pub fn secret(mut self, ui: &mut Ui, value: &mut String) -> Out {
         self.mono = true;
         self.shell(ui, |ui, f, id| {
             let (rect, _) = open_box(ui);
             let key = id.with("shown");
-            let shown: bool = ui.data(|d| d.get_temp(key)).unwrap_or(false);
+            let pass = ui.ctx().cumulative_pass_nr();
+            let mut shown = ui
+                .data(|d| d.get_temp::<(bool, u64)>(key))
+                .is_some_and(|(on, last)| on && pass <= last + 1);
             let (left, right) = cut_right(rect, 56.0);
             let r = line_edit(ui, f, id, left, value, !shown);
+            if let Some(mut s) = egui::text_edit::TextEditState::load(ui.ctx(), id) {
+                s.clear_undoer();
+                s.store(ui.ctx(), id);
+            }
             let word = if shown { "Hide" } else { "Show" };
             if inner_button(ui, id.with("show"), right, word, &f.name()).clicked() {
-                ui.data_mut(|d| d.insert_temp(key, !shown));
+                shown = !shown;
             }
+            ui.data_mut(|d| d.insert_temp(key, (shown, pass)));
             close_box(ui, rect, &r, !f.error.is_empty());
             r
         })
@@ -1157,6 +1189,7 @@ pub fn forget(ctx: &egui::Context, id: Id) {
     ctx.data_mut(|d| {
         d.remove::<egui::text_edit::TextEditState>(id);
         d.remove::<bool>(id.with("shown"));
+        d.remove::<(bool, u64)>(id.with("shown"));
     });
 }
 
@@ -1773,6 +1806,38 @@ mod tests {
         assert_eq!(show(&ctx, vec![Event::Text("7".into())], false), "7");
         assert_eq!(show(&ctx, vec![key(Key::ArrowUp)], false), "8");
         assert_eq!(show(&ctx, vec![key(Key::ArrowDown)], false), "7");
+    }
+
+    #[test]
+    fn a_secret_leaves_no_undo_history() {
+        let ctx = egui::Context::default();
+        let mut v = String::new();
+        let mut id = Id::NULL;
+        for (i, text) in ["", "ghp_one", "two"].iter().enumerate() {
+            let ev = (!text.is_empty()).then(|| Event::Paste(text.to_string()));
+            frame(&ctx, ev.into_iter().collect(), |ui| {
+                id = Field::new("Token").focus(i == 0).secret(ui, &mut v).id;
+            });
+        }
+        assert_eq!(v, "ghp_onetwo");
+        let state = egui::text_edit::TextEditState::load(&ctx, id).unwrap();
+        let now = (Default::default(), v);
+        assert!(!state.undoer().has_undo(&now));
+    }
+
+    #[test]
+    fn the_button_inside_a_text_box_works_only_when_ready() {
+        for ready in [true, false] {
+            let ctx = egui::Context::default();
+            let mut v = "git.example.com".to_string();
+            let mut show = |ui: &mut Ui| {
+                let (o, hit) = Field::new("Host").text_with(ui, &mut v, "Check", ready);
+                (o.rect, hit)
+            };
+            let (r, _) = frame(&ctx, vec![], &mut show);
+            let at = r.right_center() + vec2(30.0, 0.0);
+            assert_eq!(click(&ctx, at, &mut show).1, ready);
+        }
     }
 
     #[test]
