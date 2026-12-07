@@ -139,8 +139,9 @@ What this cannot do:
 Apply opens the pull request, as the account Keleustes is signed in with.
 Nothing takes effect until someone merges it on the forge.
 
-- **Policy files**: `.vulnetix/config.yaml` and `.vulnetix/ai-firewall.yaml` in
-  a repository Keleustes manages and you can push to. The proposal shows the
+- **Policy files**: `.vulnesis/config.yaml` and `.vulnesis/ai-firewall.yaml` in
+  a repository Keleustes manages and you can push to. One that is still in
+  `.vulnetix/` is changed there. The proposal shows the
   diff and the whole file. Tune checks that the file is YAML with named
   settings and holds no secret; whether the settings are right is checked by
   the repository's own workflows.

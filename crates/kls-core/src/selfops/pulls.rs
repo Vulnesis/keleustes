@@ -15,10 +15,15 @@ use crate::Core;
 use crate::contribute::{self, Draft, PullRequest};
 use crate::library_fs::sha;
 
-/// The policy files, by the name the model uses.
-const POLICIES: [(&str, &str); 2] = [
-    ("cli", ".vulnetix/config.yaml"),
-    ("ai-firewall", ".vulnetix/ai-firewall.yaml"),
+/// The policy files, by the name the model uses: where one is made, and the
+/// older folder a repository may still have it in (the CLI and belai move
+/// that folder to the new name).
+const POLICIES: [(&str, [&str; 2]); 2] = [
+    ("cli", [".vulnesis/config.yaml", ".vulnetix/config.yaml"]),
+    (
+        "ai-firewall",
+        [".vulnesis/ai-firewall.yaml", ".vulnetix/ai-firewall.yaml"],
+    ),
 ];
 /// Longest commit subject.
 const MAX_TITLE: usize = 72;
@@ -71,16 +76,23 @@ fn version(text: &str) -> String {
 
 /// The policy file's path and its text on the default branch.
 async fn current(core: &Core, p: &Policy) -> Result<(&'static str, Option<String>)> {
-    let path = POLICIES
+    let [mut path, older] = POLICIES
         .iter()
         .find(|(n, _)| *n == p.file)
-        .map(|(_, path)| *path)
+        .map(|(_, paths)| *paths)
         .ok_or_else(|| anyhow!("file is cli or ai-firewall"))?;
     let managed = core.store().gh_repo(&p.repo).await?;
     if !managed.is_some_and(|r| r.managed && !r.archived) {
         bail!("{:?} is not a repository Keleustes manages", p.repo);
     }
-    let text = core.pull_requests()?.file(&p.repo, path).await?;
+    let forge = core.pull_requests()?;
+    let mut text = forge.file(&p.repo, path).await?;
+    if text.is_none() {
+        text = forge.file(&p.repo, older).await?;
+        if text.is_some() {
+            path = older;
+        }
+    }
     if let Some(t) = &text {
         if holds_secret(t) {
             bail!("{path} holds something that looks like a secret; change it in the repository");

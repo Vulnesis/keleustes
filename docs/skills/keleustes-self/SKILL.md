@@ -53,8 +53,8 @@ Read:
   stand for values you are not shown.
 - `policy.read` `{repo, file}`: a Vulnetix policy file on the default branch of
   a repository Keleustes manages, and its `version`. `repo` is `owner/name`;
-  `file` is `cli` (`.vulnetix/config.yaml`) or `ai-firewall`
-  (`.vulnetix/ai-firewall.yaml`).
+  `file` is `cli` (`config.yaml`) or `ai-firewall` (`ai-firewall.yaml`), in
+  `.vulnesis/`, or in `.vulnetix/` where the repository still has it there.
 
 Write:
 

@@ -310,7 +310,8 @@ async fn a_policy_change_is_a_pull_request_to_a_managed_repository() {
             .await
             .unwrap();
     }
-    *forge.file.lock().unwrap() = Some("mode: audit\n".into());
+    let old = ".vulnetix/ai-firewall.yaml";
+    *forge.file.lock().unwrap() = Some((old, "mode: audit\n"));
     let at = &crate::library_fs::sha("mode: audit\n")[..12];
     let json = format!(
         r#"{{"action":"policy.propose","repo":"acme/app","file":"ai-firewall","version":"{at}","text":"mode: block","summary":"block by default","why":"Audit is over."}}"#
@@ -327,16 +328,21 @@ async fn a_policy_change_is_a_pull_request_to_a_managed_repository() {
     let sent = forge.opened.lock().unwrap().clone();
     assert_eq!(sent.len(), 1);
     assert!(!sent[0].fork);
-    let file = (
-        ".vulnetix/ai-firewall.yaml".to_string(),
-        "mode: block\n".to_string(),
-    );
-    assert_eq!(sent[0].files, [file]);
+    // Changed where the repository has it.
+    let file = |path: &str| (path.to_string(), "mode: block\n".to_string());
+    assert_eq!(sent[0].files, [file(old)]);
+
+    // A new one goes in the folder in use now.
+    *forge.file.lock().unwrap() = None;
+    apply(&core, &json.replace(&format!(r#""version":"{at}","#), "")).await;
+    let sent = forge.opened.lock().unwrap().clone();
+    assert_eq!(sent[1].files, [file(".vulnesis/ai-firewall.yaml")]);
 }
 
 #[derive(Default)]
 struct Pulls {
-    file: Mutex<Option<String>>,
+    /// The one file the repository has: path and text.
+    file: Mutex<Option<(&'static str, &'static str)>>,
     opened: Mutex<Vec<crate::contribute::PullRequest>>,
 }
 
@@ -349,8 +355,9 @@ impl crate::contribute::PullRequests for Pulls {
             public: false,
         })
     }
-    async fn file(&self, _repo: &str, _path: &str) -> Result<Option<String>> {
-        Ok(self.file.lock().unwrap().clone())
+    async fn file(&self, _repo: &str, path: &str) -> Result<Option<String>> {
+        let has = self.file.lock().unwrap().filter(|(p, _)| *p == path);
+        Ok(has.map(|(_, t)| t.to_string()))
     }
     async fn open(&self, pr: &crate::contribute::PullRequest) -> Result<String> {
         self.opened.lock().unwrap().push(pr.clone());
