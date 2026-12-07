@@ -113,8 +113,9 @@ Write:
   unless the file is new. `summary` is a few words for the title, `why` the
   description.
 - `contribute.propose` `{paths, summary, why}`: a **public** pull request that
-  offers library files to everyone who uses Keleustes. Only when the person asks
-  for it. Hooks are at `hook/<name>.md` and MCP servers at `mcp/<name>.md`. Keep
+  offers library files to everyone who uses Keleustes. For someone who cannot
+  push to its repository it is a public issue that links to a branch in their
+  fork. Only when the person asks for it. Hooks are at `hook/<name>.md` and MCP servers at `mcp/<name>.md`. Keep
   the names of people, companies, hosts and repositories out of `summary` and
   `why`.
 

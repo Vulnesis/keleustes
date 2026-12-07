@@ -469,7 +469,7 @@ impl Files {
                                 "Propose to Keleustes",
                             )),
                         )
-                        .on_hover_text("Offer it to everyone, as a public pull request")
+                        .on_hover_text("Offer it to everyone, in public on GitHub")
                         .clicked()
                 {
                     propose = Some(Propose::new(&o.path));

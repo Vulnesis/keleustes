@@ -143,7 +143,8 @@ Nothing takes effect until someone merges it on the forge.
   the repository's own workflows.
 - **Your library files, to Keleustes**: see
   [Proposing a file to Keleustes](library.md#proposing-a-file-to-keleustes).
-  This pull request is public.
+  This is public. Without push access it is an issue that links to your fork,
+  not a pull request.
 
 ## What holds it in
 

@@ -26,8 +26,9 @@ pub struct Proposal {
     pub message: String,
     /// More files committed on the same branch (path, content).
     pub extra: Vec<(String, String)>,
-    /// Without push access, go through a fork of the signed-in account
-    /// (GitHub; created when there is none).
+    /// For someone who cannot push: the branch goes to the signed-in
+    /// account's fork, and an issue that links to it is opened instead of a
+    /// pull request (GitHub; the fork is created when there is none).
     pub fork: bool,
 }
 
@@ -79,7 +80,8 @@ async fn own_fork(c: &Client, upstream: &str, base: &str, caller: &str) -> Resul
     Ok(fork)
 }
 
-/// Opens the pull request; returns `{number, html_url}`.
+/// Opens the pull request, or the issue when it goes through a fork; returns
+/// `{number, html_url}`.
 pub async fn propose_file(c: &Client, key: &str, p: &Proposal, caller: &str) -> Result<Value> {
     if !valid_branch(&p.branch) {
         bail!("not a proposal branch: {}", p.branch);
@@ -99,9 +101,8 @@ pub async fn propose_file(c: &Client, key: &str, p: &Proposal, caller: &str) -> 
         b => b.to_string(),
     };
     let upstream = c.forge_name(key).to_string();
-    let through_fork = p.fork && repo["permissions"]["push"] != true;
-    // The repository written to, and the branch as the pull request names it.
-    let (r, pull_head) = if through_fork {
+    // The repository written to, and the branch as upstream names it.
+    let (r, pull_head) = if p.fork {
         if api.dialect() != Dialect::GitHub {
             bail!("you cannot push to {upstream}, and forks are used on GitHub only");
         }
@@ -148,7 +149,7 @@ pub async fn propose_file(c: &Client, key: &str, p: &Proposal, caller: &str) -> 
                     p.branch
                 ),
                 // A fork that is behind may not have the commit yet.
-                Err(_) if through_fork => {
+                Err(_) if p.fork => {
                     c.request(
                         "POST",
                         &format!("/repos/{r}/merge-upstream"),
@@ -235,6 +236,27 @@ pub async fn propose_file(c: &Client, key: &str, p: &Proposal, caller: &str) -> 
                 .await?;
             }
         }
+    }
+    if p.fork {
+        let link = format!("{}/compare/{base}...{pull_head}", s(&repo, "html_url"));
+        let body = format!("{}\n\nThe change: {link}", p.body);
+        let issue = api
+            .create_issue(c, key, &p.title, &body, &[], caller)
+            .await
+            .map_err(|e| {
+                e.context(format!(
+                    "the branch is in your fork, but no issue was opened; open one that links to {link}"
+                ))
+            })?;
+        crate::sync::note_authored(
+            c,
+            key,
+            crate::sync::Authored::Issue,
+            issue.get("number").and_then(Value::as_i64).unwrap_or(0),
+            caller,
+        )
+        .await;
+        return Ok(issue);
     }
     let pr = api
         .create_pull(
@@ -499,7 +521,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn without_push_access_it_goes_through_the_persons_fork() {
+    async fn through_a_fork_it_is_an_issue_and_no_pull_request() {
         let dir = tempfile::tempdir().unwrap();
         let core = Core::open(dir.path(), None).await.unwrap();
         let gh = FakeGh::new();
@@ -512,6 +534,7 @@ mod tests {
         let (up, fork) = ("/repos/acme/app", "/repos/ana/app-1");
         let repo = |push: bool| {
             json!({ "full_name": "acme/app", "default_branch": "main",
+                    "html_url": "https://github.com/acme/app",
                     "permissions": { "push": push } })
         };
         gh.on("GET", up, 200, repo(false));
@@ -545,9 +568,9 @@ mod tests {
         gh.on("PUT", &format!("{fork}/contents/a.md"), 201, json!({}));
         gh.on(
             "POST",
-            &format!("{up}/pulls"),
+            &format!("{up}/issues"),
             201,
-            json!({ "number": 7, "html_url": "https://github.com/acme/app/pull/7" }),
+            json!({ "number": 7, "html_url": "https://github.com/acme/app/issues/7" }),
         );
         let c = Client::new(gh.clone(), core.clone());
         let p = Proposal {
@@ -559,9 +582,13 @@ mod tests {
         };
         propose_file(&c, "acme/app", &p, "user").await.unwrap();
         let calls = gh.calls();
-        let pull = calls.iter().find(|c| c.path.ends_with("/pulls")).unwrap();
-        let sent = format!("{:?} {:?}", pull.args, pull.stdin);
-        assert!(sent.contains("ana:keleustes/library-1"), "{sent}");
+        let issue = calls.iter().find(|c| c.path.ends_with("/issues")).unwrap();
+        let sent = format!("{:?} {:?}", issue.args, issue.stdin);
+        assert!(
+            sent.contains("acme/app/compare/main...ana:keleustes/library-1"),
+            "{sent}"
+        );
+        assert_eq!(gh.count("POST", "/repos/acme/app/pulls"), 0);
         assert_eq!(gh.count("POST", &format!("{up}/git/refs")), 0);
 
         // The same files again: the branch is there.

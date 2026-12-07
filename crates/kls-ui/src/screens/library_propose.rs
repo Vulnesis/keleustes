@@ -100,8 +100,9 @@ impl Propose {
             match &self.step {
                 Step::Write => {
                     let note = format!(
-                        "Opens a public pull request on {} from your GitHub account. Once it is \
-                         merged and released, everyone gets the files.",
+                        "Opens a public pull request on {} from your GitHub account, or an issue \
+                         that links to your fork if you cannot push there. Once it is merged and \
+                         released, everyone gets the files.",
                         contribute::REPO
                     );
                     ui.label(RichText::new(note).color(pal.muted));
@@ -168,7 +169,12 @@ impl Propose {
                         });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if theme::primary_button(ui, "Open public pull request").clicked() {
+                        let open = if d.pr.fork {
+                            "Push to your fork and open public issue"
+                        } else {
+                            "Open public pull request"
+                        };
+                        if theme::primary_button(ui, open).clicked() {
                             let (core, d) = (model.core().clone(), d.clone());
                             next = Some(Step::Opening(start(model, async move {
                                 d.open(&core, "owner").await

@@ -44,7 +44,8 @@ pub const KINDS: [&str; 13] = [
 pub struct PullRequest {
     /// The repository key (`owner/name` on github.com).
     pub repo: String,
-    /// Go through the person's fork when they cannot push to `repo`.
+    /// The person cannot push to `repo`: put the branch in their fork and
+    /// open an issue that links to it, not a pull request.
     pub fork: bool,
     pub branch: String,
     pub title: String,
@@ -120,16 +121,17 @@ pub async fn draft(core: &Core, paths: &[String], summary: &str, why: &str) -> R
         names.check(what, &text, &mut warnings)?;
     }
     let content: String = files.iter().map(|(p, t)| format!("{p}\0{t}\0")).collect();
+    let route = core.pull_requests()?.route(REPO).await?;
     Ok(Draft {
-        route: core.pull_requests()?.route(REPO).await?,
         pr: PullRequest {
             repo: REPO.into(),
-            fork: true,
+            fork: !route.can_push,
             branch: format!("keleustes/library-{}", &lf::sha(&content)[..12]),
             title,
             body,
             files,
         },
+        route,
         warnings,
     })
 }
@@ -269,6 +271,11 @@ fn email(text: &str) -> Option<&str> {
 }
 
 impl PullRequest {
+    /// What is opened on the repository.
+    fn what(&self) -> &'static str {
+        if self.fork { "issue" } else { "pull request" }
+    }
+
     /// Everything that is sent, for the person who opens it.
     pub fn text(&self) -> String {
         let mut out = format!("Title: {}\n\n{}\n", self.title, self.body);
@@ -285,7 +292,7 @@ impl PullRequest {
             kind: "library".into(),
             actor: actor.into(),
             actor_kind: "user".into(),
-            msg: format!("pull request opened on {}: {}", self.repo, self.title),
+            msg: format!("{} opened on {}: {}", self.what(), self.repo, self.title),
             subject: json!({ "repo": self.repo, "url": url }),
             payload: json!({
                 "branch": self.branch,
@@ -304,16 +311,17 @@ impl Draft {
     /// Where it goes and as whom, then everything that is sent.
     pub fn preview(&self) -> String {
         let mut out = format!(
-            "PUBLIC: anyone can read this pull request, also after it is closed.\n\
-             Repository: {}\nOpened as: {}{}\nBranch: {}\n",
+            "PUBLIC: anyone can read this, also after it is closed.\n\
+             Repository: {}\nOpens: {} as {}\nBranch: {}{}\n",
             self.pr.repo,
+            self.pr.what(),
             self.route.login,
-            if self.route.can_push {
-                ""
-            } else {
-                ", from your fork (created if you have none)"
-            },
             self.pr.branch,
+            if self.pr.fork {
+                ", in your fork (created if you have none); the issue links to it"
+            } else {
+                ""
+            },
         );
         for w in &self.warnings {
             out.push_str(&format!("Warning: {w}\n"));

@@ -216,13 +216,18 @@ without any file, and a test runs each one through its checks.
 ## Proposing a file to Keleustes
 
 **Propose to Keleustes** in the Files tab, or asking Tune, offers up to ten of
-your files to everyone. It opens a pull request on `Vulnesis/keleustes` that
-adds or replaces the same paths under `library/`.
+your files to everyone, at the same paths under `library/` in
+`Vulnesis/keleustes`. It uses the GitHub account Keleustes is signed in with:
 
-- The pull request is **public**. You see the repository, the account, the
-  branch, the title, the description and every file whole before it is opened.
-- It uses the GitHub account Keleustes is signed in with. Without push access
-  it goes through your fork, which is created if you have none.
+- **With push access**, it opens a pull request.
+- **Without it**, the branch goes to your fork, which is created if you have
+  none, and an issue that links to the change is opened. No pull request is
+  opened for you. A maintainer takes it from the issue.
+
+What to know:
+
+- All of it is **public**. You see the repository, the account, the branch, the
+  title, the description and every file whole before anything is sent.
 - Only a version that is in use can be proposed. If a file changes after you
   reviewed it, review it again.
 - These stop a file: something that looks like a secret, characters that do

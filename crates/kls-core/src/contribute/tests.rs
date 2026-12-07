@@ -64,7 +64,8 @@ async fn a_file_is_shown_whole_and_opened_as_reviewed() {
     for want in [
         "PUBLIC",
         "Vulnesis/keleustes",
-        "Opened as: ana, from your fork",
+        "Opens: issue as ana",
+        "in your fork",
         "feat(library): add a triage prompt",
         "library/prompt/triage.md",
         "Sort the issues.",
