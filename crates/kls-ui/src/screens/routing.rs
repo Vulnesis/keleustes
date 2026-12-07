@@ -7,6 +7,8 @@
 use crate::fmt;
 use crate::icons;
 use crate::kit;
+use crate::kit::dialog;
+use crate::kit::field::{self, Field, Num};
 use crate::loader::Loader;
 use crate::model::{Model, Notice};
 use crate::theme::{self, Palette};
@@ -352,51 +354,55 @@ impl Screen {
                 }
             });
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                let label = d
+            field::bar(ui, |ui| {
+                let hosts: Vec<(String, String)> = d
                     .snap
                     .hosts
                     .iter()
-                    .find(|h| h.node_id == self.pin_node)
-                    .map(|h| h.name.clone())
-                    .unwrap_or_else(|| "Choose a host".into());
-                egui::ComboBox::from_id_salt("routing_pin").selected_text(label).show_ui(ui, |ui| {
-                    for h in d.snap.hosts.iter().filter(|h| !h.revoked) {
-                        let state = if h.online { format!("{}/{} slots", h.slots_used, h.slots_max) } else { "offline".into() };
-                        ui.selectable_value(&mut self.pin_node, h.node_id.clone(), format!("{} · {state}", h.name));
-                    }
-                });
-                ui.checkbox(&mut self.pin_force, "Pass soft refusals")
-                    .on_hover_text("A nearly used window, a full host, low credit or a busy machine. Offline, missing harness and the kill switch still refuse.");
-                if ui.add_enabled(!self.pin_node.is_empty(), egui::Button::new(icons::label(icons::ARROW_RIGHT, "Route there"))).clicked() {
+                    .filter(|h| !h.revoked)
+                    .map(|h| {
+                        let state = if h.online {
+                            format!("{}/{} slots", h.slots_used, h.slots_max)
+                        } else {
+                            "offline".into()
+                        };
+                        (h.node_id.clone(), format!("{} · {state}", h.name))
+                    })
+                    .collect();
+                Field::bare("Choose a host")
+                    .width(280.0)
+                    .select(ui, &mut self.pin_node, &hosts);
+                if dialog::plain_button(
+                    ui,
+                    &icons::label(icons::ARROW_RIGHT, "Route there"),
+                    !self.pin_node.is_empty(),
+                )
+                .clicked()
+                {
                     let id = i.id.clone();
-                    let pin = kls_router::Pin { node_id: self.pin_node.clone(), override_soft: self.pin_force, ..Default::default() };
+                    let pin = kls_router::Pin {
+                        node_id: self.pin_node.clone(),
+                        override_soft: self.pin_force,
+                        ..Default::default()
+                    };
                     model.act(move |m| async move {
                         let o = queue::pin(m.core(), &id, pin, "owner").await?;
                         Ok(outcome_notice(&id, o))
                     });
                 }
             });
-            ui.horizontal(|ui| {
-                let label = if self.kind.is_empty() {
-                    "Change kind".to_string()
-                } else {
-                    self.kind.clone()
-                };
-                egui::ComboBox::from_id_salt("routing_kind")
-                    .selected_text(label)
-                    .show_ui(ui, |ui| {
-                        for k in kls_router::kinds::KINDS {
-                            ui.selectable_value(&mut self.kind, k.to_string(), *k);
-                        }
-                    });
-                if ui
-                    .add_enabled(
-                        !self.kind.is_empty() && self.kind != i.task_kind,
-                        egui::Button::new("Route as this kind"),
-                    )
-                    .clicked()
-                {
+            Field::new("Pass soft refusals")
+                .help("A nearly used window, a full host, low credit or a busy machine. Offline, missing harness and the kill switch still refuse.")
+                .check(ui, &mut self.pin_force);
+            ui.add_space(6.0);
+            field::bar(ui, |ui| {
+                let kinds: Vec<(&str, &str)> =
+                    kls_router::kinds::KINDS.iter().map(|k| (*k, *k)).collect();
+                Field::bare("Change the kind")
+                    .width(280.0)
+                    .select(ui, &mut self.kind, &kinds);
+                let ready = !self.kind.is_empty() && self.kind != i.task_kind;
+                if dialog::plain_button(ui, "Route as this kind", ready).clicked() {
                     let id = i.id.clone();
                     let kind = self.kind.clone();
                     model.act(move |m| async move {
@@ -538,12 +544,29 @@ impl Screen {
                 ui.colored_label(color, format!("{p}: ${:.2} left ({}){}", c.left_usd, c.source, if c.exhausted { ", refused for credit" } else { "" }));
             }
             ui.add_space(6.0);
+            let mut known: Vec<&String> = d.snap.credit.keys().collect();
+            known.sort();
+            // The range `credit::set` takes. Empty is not an error yet.
+            let usd = Num::decimal(0.0, 1e7).unit("USD").step(5.0).blank();
+            field::row(ui, 200.0, 2, |ui, i| match i {
+                0 => {
+                    Field::new("Provider")
+                        .hint("openai")
+                        .suggest(ui, &mut self.credit_provider, &known);
+                }
+                _ => {
+                    Field::new("Amount").number(ui, &mut self.credit_amount, usd);
+                }
+            });
+            ui.add_space(8.0);
+            Field::new("Add to the balance")
+                .help("Off replaces the balance with this amount.")
+                .check(ui, &mut self.credit_top_up);
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.credit_provider).hint_text("provider").desired_width(120.0));
-                ui.add(egui::TextEdit::singleline(&mut self.credit_amount).hint_text("dollars").desired_width(80.0));
-                ui.checkbox(&mut self.credit_top_up, "Top-up");
-                let amount = self.credit_amount.trim().parse::<f64>().ok();
-                if ui.add_enabled(amount.is_some() && !self.credit_provider.trim().is_empty(), egui::Button::new("Set balance")).clicked() {
+                let amount = usd.read(&self.credit_amount).ok().flatten();
+                let verb = if self.credit_top_up { "Add credit" } else { "Set balance" };
+                if dialog::plain_button(ui, verb, amount.is_some() && !self.credit_provider.trim().is_empty()).clicked() {
                     let p = self.credit_provider.trim().to_string();
                     let a = amount.unwrap_or(0.0);
                     let top = self.credit_top_up;

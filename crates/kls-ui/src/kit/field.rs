@@ -1223,8 +1223,8 @@ pub fn level<R>(ui: &mut Ui, size: Vec2, add: impl FnOnce(&mut Ui) -> R) -> R {
     .inner
 }
 
-/// A line of buttons with fields among them, all on one centre line. Put
-/// each field in [`in_bar`].
+/// A line of buttons and chips with fields among them, all on one centre
+/// line. A field with a label above it goes in [`in_bar`].
 pub fn bar<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     // A row keeps the height it starts with, so it starts as high as a field.
     let high = std::mem::replace(&mut ui.spacing_mut().interact_size.y, HEIGHT);

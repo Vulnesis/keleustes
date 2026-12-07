@@ -12,6 +12,8 @@
 use super::{Data, Screen, Slot, origin};
 use crate::icons;
 use crate::kit;
+use crate::kit::dialog;
+use crate::kit::field::{self, Field};
 use crate::model::{Model, Notice};
 use crate::theme::{Palette, palette, primary_button};
 use egui::RichText;
@@ -345,19 +347,14 @@ impl Screen {
                 ui.label(RichText::new("Hugging Face").size(12.0).color(p.muted));
             },
             |ui| {
-                ui.horizontal(|ui| {
-                    let r = ui.add(
-                        egui::TextEdit::singleline(&mut self.flow.query)
-                            .hint_text("coding, vision, gemma, or a Hugging Face repo id")
-                            .desired_width((ui.available_width() - 260.0).max(240.0))
-                            .min_size(egui::vec2(0.0, 30.0)),
-                    );
+                field::bar(ui, |ui| {
+                    let r = Field::search("coding, vision, gemma, or a Hugging Face repo id")
+                        .width((ui.available_width() - 280.0).max(240.0))
+                        .text(ui, &mut self.flow.query);
                     if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         run = true;
                     }
-                    if primary_button(ui, &icons::label(icons::MAGNIFYING_GLASS, "Search"))
-                        .clicked()
-                    {
+                    if dialog::go_button(ui, "Search", true).clicked() {
                         run = true;
                     }
                     if kit::toggle_chip(ui, "Fits this machine", self.flow.fits_only).clicked() {
@@ -976,20 +973,16 @@ impl Screen {
                     search::gb(bytes),
                     v["dest"].as_str().unwrap_or("")
                 ));
+                ui.add_space(8.0);
+                Field::new(&format!("Type {broker} to confirm"))
+                    .mono()
+                    .width(320.0)
+                    .text(ui, &mut self.library.typed);
+                ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    kit::field(ui, &format!("Type {broker} to confirm"), |ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.library.typed)
-                                .desired_width(160.0),
-                        )
-                    });
-                    if ui
-                        .add_enabled(
-                            !broker.is_empty() && self.library.typed == broker,
-                            egui::Button::new(icons::label(icons::DOWNLOAD_SIMPLE, "Download")),
-                        )
-                        .clicked()
-                    {
+                    let ok = !broker.is_empty() && self.library.typed == broker;
+                    let get = icons::label(icons::DOWNLOAD_SIMPLE, "Download");
+                    if dialog::go_button(ui, &get, ok).clicked() {
                         let typed = self.library.typed.clone();
                         model.act(move |m| async move {
                             models::confirm(m.core(), &id, &typed, origin()).await?;
@@ -1059,16 +1052,11 @@ impl Screen {
             false,
             |_| {},
             |ui| {
-                kit::field(ui, "Name clients call", |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.flow.served).desired_width(260.0))
-                });
-                ui.label(
-                RichText::new(
-                    "Stays the same when you switch variant or server, so Belai hosts keep working.",
-                )
-                .size(12.0)
-                .color(p.muted),
-            );
+                Field::new("Name clients call")
+                    .mono()
+                    .width(420.0)
+                    .help("Stays the same when you switch variant or server, so Belai hosts keep working.")
+                    .text(ui, &mut self.flow.served);
                 ui.add_space(6.0);
                 ui.label(kit::caps("How much text it remembers (context)", p.muted));
                 ui.horizontal_wrapped(|ui| {
@@ -1114,20 +1102,17 @@ impl Screen {
             false,
             |_| {},
             |ui| {
-                ui.add_enabled_ui(bwrap, |ui| {
-                    ui.checkbox(&mut self.flow.sandbox, "Run in the sandbox (bubblewrap)");
-                });
-                ui.label(
-                RichText::new(if bwrap {
-                    "Read-only system and model files, a private /tmp, no home directory, only the \
-                     GPU device passed through. If bubblewrap stops working the server will not \
-                     start unsandboxed."
-                } else {
-                    "This broker reported no working bubblewrap, so the sandbox is not offered."
-                })
-                .size(12.0)
-                .color(p.muted),
-            );
+                Field::new("Run in the sandbox (bubblewrap)")
+                    .help(
+                        "Read-only system and model files, a private /tmp, no home directory, \
+                         only the GPU device passed through. If bubblewrap stops working the \
+                         server will not start unsandboxed.",
+                    )
+                    .disabled_if(
+                        !bwrap,
+                        "This broker reported no working bubblewrap, so the sandbox is not offered.",
+                    )
+                    .switch(ui, &mut self.flow.sandbox);
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(kit::caps("Who can reach it", p.muted));

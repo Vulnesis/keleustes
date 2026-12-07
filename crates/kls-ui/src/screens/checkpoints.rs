@@ -7,6 +7,7 @@
 
 use crate::fmt;
 use crate::kit;
+use crate::kit::field::{self, Field};
 use crate::loader::Loader;
 use crate::model::{Model, Notice};
 use crate::{icons, theme};
@@ -354,30 +355,17 @@ fn ledger_ui(ui: &mut egui::Ui, model: &Model, card: &Card) {
 }
 
 /// A filter combo: "any" (empty) or one of `options`.
-fn pick(
-    ui: &mut egui::Ui,
-    id: &str,
-    icon: &str,
-    any: &str,
-    value: &mut String,
-    options: &[String],
-) {
+fn pick(ui: &mut egui::Ui, label: &str, value: &mut String, options: &[String]) {
     if options.is_empty() && value.is_empty() {
         return;
     }
-    let text = if value.is_empty() {
-        any
-    } else {
-        value.as_str()
-    };
-    egui::ComboBox::from_id_salt(id)
-        .selected_text(icons::label(icon, text))
-        .show_ui(ui, |ui| {
-            ui.selectable_value(value, String::new(), any);
-            for o in options {
-                ui.selectable_value(value, o.clone(), o);
-            }
-        });
+    let all = String::new();
+    let options: Vec<(String, &str)> = std::iter::once((all.clone(), "Any"))
+        .chain(options.iter().map(|o| (o.clone(), o.as_str())))
+        .collect();
+    Field::new(label)
+        .fallback(value.clone())
+        .filter(ui, value, &all, &options);
 }
 
 fn decide(model: &Model, key: &str, approve: bool, note: &str) {
@@ -565,11 +553,9 @@ impl Screen {
                             }))
                         });
                     }
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.reviewers)
-                            .hint_text("login, org/team")
-                            .desired_width(140.0),
-                    );
+                    Field::bare("Reviewers: login, org/team")
+                        .width(220.0)
+                        .text(ui, &mut self.reviewers);
                 }
                 let nd = decide_keys.len();
                 if nd > 0 {
@@ -648,12 +634,10 @@ impl Screen {
                     self.kind = Some(k);
                 }
             }
-            ui.add_space(8.0);
-            ui.add(
-                egui::TextEdit::singleline(&mut self.q)
-                    .hint_text(icons::label(icons::MAGNIFYING_GLASS, "Search"))
-                    .desired_width(200.0),
-            );
+        });
+        ui.add_space(4.0);
+        field::bar(ui, |ui| {
+            Field::search("Search").width(240.0).text(ui, &mut self.q);
             let mut repos: Vec<String> = items.iter().map(|c| c.repo.clone()).collect();
             let mut authors: Vec<String> = items.iter().map(|c| c.author.clone()).collect();
             for v in [&mut repos, &mut authors] {
@@ -661,22 +645,8 @@ impl Screen {
                 v.sort();
                 v.dedup();
             }
-            pick(
-                ui,
-                "cp-repo",
-                icons::GIT_BRANCH,
-                "Any repo",
-                &mut self.repo_f,
-                &repos,
-            );
-            pick(
-                ui,
-                "cp-author",
-                icons::USER,
-                "Anyone",
-                &mut self.author_f,
-                &authors,
-            );
+            pick(ui, "Repository", &mut self.repo_f, &repos);
+            pick(ui, "Author", &mut self.author_f, &authors);
         });
         ui.add_space(14.0);
 
@@ -754,7 +724,8 @@ impl Screen {
                                 ui.add_space(10.0);
                                 if c.decidable() || is_pull(c) {
                                     let mut t = self.ticked.contains(&c.key);
-                                    if ui.checkbox(&mut t, "").changed() {
+                                    let name = format!("Select {}", c.title);
+                                    if Field::bare(name).check(ui, &mut t).changed() {
                                         if t {
                                             self.ticked.insert(c.key.clone());
                                         } else {
@@ -1029,16 +1000,12 @@ impl Screen {
                         ledger_ui(ui, model, &card);
                     }
                     if c.decidable() {
-                        kit::field(ui, "Note", |ui| {
-                            ui.add(
-                                egui::TextEdit::multiline(&mut self.note)
-                                    .desired_rows(3)
-                                    .desired_width(f32::INFINITY),
-                            )
-                            .on_hover_text("Optional note recorded with the decision");
-                        });
+                        Field::new("Note")
+                            .optional()
+                            .help("Recorded with the decision.")
+                            .area(ui, &mut self.note, 3);
                     }
-                    ui.horizontal_wrapped(|ui| self.inspector_actions(ui, model, c));
+                    field::bar(ui, |ui| self.inspector_actions(ui, model, c));
                 });
         });
     }
@@ -1111,11 +1078,9 @@ impl Screen {
             {
                 pr("branch updated", PullAction::UpdateBranch);
             }
-            ui.add(
-                egui::TextEdit::singleline(&mut self.reviewers)
-                    .hint_text("login, org/team")
-                    .desired_width(150.0),
-            );
+            Field::bare("Reviewers: login, org/team")
+                .width(220.0)
+                .text(ui, &mut self.reviewers);
             let who: Vec<String> = self
                 .reviewers
                 .split([',', ' '])
@@ -1166,11 +1131,9 @@ impl Screen {
         };
         match c.kind {
             CheckpointKind::CardHeld => {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.note)
-                        .hint_text("Why (required to reject)")
-                        .desired_width(200.0),
-                );
+                Field::bare("Why (needed to reject)")
+                    .width(240.0)
+                    .text(ui, &mut self.note);
                 if theme::primary_button(ui, &icons::label(icons::CHECK, "Approve")).clicked() {
                     card_act("Approved", 0, std::mem::take(&mut self.note));
                 }

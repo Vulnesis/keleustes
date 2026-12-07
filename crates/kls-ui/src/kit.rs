@@ -16,7 +16,7 @@ use crate::icons;
 use crate::theme::{Palette, palette};
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, Response, RichText, Sense,
-    Shape, Stroke, Ui, UiBuilder, pos2, vec2,
+    Shape, Stroke, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 
 pub const PILL: CornerRadius = CornerRadius::same(255);
@@ -175,6 +175,11 @@ pub fn kpi(
     value_color: Option<Color32>,
 ) -> Response {
     let p = palette(ui.ctx());
+    // A frame cannot tell a wrapping row how wide it will be.
+    let room = ui.available_size_before_wrap().x;
+    if ui.layout().main_wrap() && room < 184.0 && ui.cursor().min.x > ui.max_rect().min.x + 1.0 {
+        ui.end_row();
+    }
     let inner = card(ui)
         .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {
@@ -201,32 +206,44 @@ pub fn kpi(
 
 /// A pill chip with an outline and text in `color`.
 pub fn chip(ui: &mut Ui, text: &str, color: Color32) -> Response {
-    wrap_for(ui, text, 12.0, 20.0);
-    Frame::new()
-        .stroke(Stroke::new(1.0, color))
-        .corner_radius(PILL)
-        .inner_margin(Margin::symmetric(9, 2))
-        .show(ui, |ui| {
-            // Never wrap inside a chip: a wrapping parent moves the whole
-            // chip to the next row instead of stacking its letters.
-            ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).extend());
-        })
-        .response
+    let text = RichText::new(text).size(12.0).color(color);
+    capsule(ui, text, vec2(10.0, 3.0), None, color)
 }
 
 /// A filled pill (selected filter, primary tag).
 pub fn chip_filled(ui: &mut Ui, text: &str) -> Response {
     let p = palette(ui.ctx());
-    Frame::new()
-        .fill(p.gold)
-        .corner_radius(PILL)
-        .inner_margin(Margin::symmetric(9, 2))
-        .show(ui, |ui| {
-            ui.add(
-                egui::Label::new(RichText::new(text).size(12.0).color(p.on_gold).strong()).extend(),
-            );
-        })
-        .response
+    let text = RichText::new(text).size(12.0).color(p.on_gold).strong();
+    capsule(ui, text, vec2(10.0, 3.0), Some(p.gold), p.gold)
+}
+
+/// A pill exactly as large as its text and `pad`. A `Frame` would grow to a
+/// taller row. The text never wraps; a wrapping row moves the whole pill to
+/// the next line.
+fn capsule(
+    ui: &mut Ui,
+    text: RichText,
+    pad: Vec2,
+    fill: Option<Color32>,
+    edge: Color32,
+) -> Response {
+    let galley = egui::WidgetText::from(text).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Body,
+    );
+    let (rect, r) = ui.allocate_exact_size(galley.size() + pad * 2.0, Sense::hover());
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, galley.text()));
+    if ui.is_rect_visible(rect) {
+        let edge = Stroke::new(1.0, edge);
+        let fill = fill.unwrap_or(Color32::TRANSPARENT);
+        ui.painter()
+            .rect(rect, PILL, fill, edge, egui::StrokeKind::Inside);
+        ui.painter()
+            .galley(rect.min + pad, galley, Color32::PLACEHOLDER);
+    }
+    r
 }
 
 /// A small status dot.
@@ -406,15 +423,8 @@ pub fn toggle_chip(ui: &mut Ui, text: &str, on: bool) -> Response {
 /// A small outlined pill in the line colour (labels, capabilities).
 pub fn tag(ui: &mut Ui, text: &str) {
     let p = palette(ui.ctx());
-    wrap_for(ui, text, 11.0, 18.0);
-    Frame::new()
-        .stroke(Stroke::new(1.0, p.line))
-        .corner_radius(PILL)
-        .inner_margin(Margin::symmetric(8, 1))
-        .show(ui, |ui| {
-            // A tag never breaks inside a word; the row wraps around it.
-            ui.add(egui::Label::new(RichText::new(text).size(11.0).color(p.muted)).extend());
-        });
+    let text = RichText::new(text).size(11.0).color(p.muted);
+    capsule(ui, text, vec2(9.0, 2.0), None, p.line);
 }
 
 /// A table cell of fixed width with its content left-aligned (`add_sized`
@@ -429,28 +439,6 @@ pub fn fixed(ui: &mut Ui, width: f32, widget: impl egui::Widget) -> Response {
         },
     )
     .inner
-}
-
-/// In a wrapping row, starts the next line when a pill of `text` (at
-/// `size`, plus `pad` of margin and stroke) would not fit on this one. A
-/// frame cannot wrap itself: it is measured only after it is placed.
-fn wrap_for(ui: &mut Ui, text: &str, size: f32, pad: f32) {
-    if !ui.layout().main_wrap() {
-        return;
-    }
-    let w = ui.fonts_mut(|f| {
-        f.layout_no_wrap(
-            text.to_string(),
-            egui::FontId::proportional(size),
-            Color32::WHITE,
-        )
-        .size()
-        .x
-    });
-    if w + pad > ui.available_size_before_wrap().x && ui.cursor().min.x > ui.max_rect().min.x + 1.0
-    {
-        ui.end_row();
-    }
 }
 
 /// A tab button: gold edge and second panel fill when `on`, line edge and

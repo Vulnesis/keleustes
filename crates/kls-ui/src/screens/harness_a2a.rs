@@ -9,6 +9,8 @@
 //! ([`kls_core::harness::clean_block`]). Thread rows carry announce and ack
 //! badges. The crew panel shows the same table for its members' announces.
 
+use crate::kit::dialog;
+use crate::kit::field::Field;
 use crate::loader::Loader;
 use crate::model::{Model, Notice};
 use crate::theme::{Palette, palette};
@@ -17,6 +19,18 @@ use egui::RichText;
 use kls_core::harness::announce::{PLAN_TEXT_MAX, status};
 use kls_core::harness::{A2aPeer, OWNER_AGENT, clean_block, clean_line};
 use kls_store::board::{A2aMessage, A2aRecipient};
+
+/// The message box; one over core's limit says so.
+fn compose(ui: &mut egui::Ui, hint: &str, draft: &mut String) {
+    let max = kls_core::board::A2A_TEXT_MAX;
+    Field::bare(hint)
+        .error(if draft.len() > max {
+            format!("Shorten it to {max} bytes.")
+        } else {
+            String::new()
+        })
+        .text(ui, draft);
+}
 
 /// Announces a panel shows, newest first.
 const ANNOUNCES_SHOWN: i64 = 10;
@@ -301,22 +315,13 @@ impl A2aPanel {
                     ui.add_space(4.0);
                 }
             });
+        compose(ui, "Message", &mut self.draft);
         ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.draft)
-                    .hint_text("Message")
-                    .desired_width(ui.available_width() - 210.0),
-            );
             announce_button(ui, model, &mut self.draft);
             let can =
                 !self.draft.trim().is_empty() && self.draft.len() <= kls_core::board::A2A_TEXT_MAX;
-            if ui
-                .add_enabled(
-                    can,
-                    egui::Button::new(icons::label(icons::PAPER_PLANE_TILT, "Send")),
-                )
-                .clicked()
-            {
+            let send = icons::label(icons::PAPER_PLANE_TILT, "Send");
+            if dialog::plain_button(ui, &send, can).clicked() {
                 let (to, text) = (self.agent_id.clone(), std::mem::take(&mut self.draft));
                 model.act(move |m| async move {
                     let s = m.core().send_owner_a2a(&to, &text, "").await?;
@@ -354,11 +359,8 @@ fn message_body(ui: &mut egui::Ui, p: &Palette, m: &A2aMessage) {
 /// it, audited, like any agent's.
 fn announce_button(ui: &mut egui::Ui, model: &Model, draft: &mut String) {
     let can = !draft.trim().is_empty() && draft.len() <= kls_core::board::A2A_TEXT_MAX;
-    if ui
-        .add_enabled(
-            can,
-            egui::Button::new(icons::label(icons::BROADCAST, "Announce to all")),
-        )
+    let all = icons::label(icons::BROADCAST, "Announce to all");
+    if dialog::plain_button(ui, &all, can)
         .on_hover_text("Every live session gets it and must ack: no action, or its plan")
         .clicked()
     {
@@ -546,23 +548,14 @@ impl CrewThread {
                     ui.add_space(4.0);
                 }
             });
+        compose(ui, "Message the crew", &mut self.draft);
         ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.draft)
-                    .hint_text("Message the crew")
-                    .desired_width(ui.available_width() - 210.0),
-            );
             announce_button(ui, model, &mut self.draft);
             let can = !data.agents.is_empty()
                 && !self.draft.trim().is_empty()
                 && self.draft.len() <= kls_core::board::A2A_TEXT_MAX;
-            if ui
-                .add_enabled(
-                    can,
-                    egui::Button::new(icons::label(icons::PAPER_PLANE_TILT, "Send")),
-                )
-                .clicked()
-            {
+            let send = icons::label(icons::PAPER_PLANE_TILT, "Send");
+            if dialog::plain_button(ui, &send, can).clicked() {
                 let (to, text) = (data.agents.clone(), std::mem::take(&mut self.draft));
                 let thread = format!("crew:{}", self.crew);
                 model.act(move |m| async move {

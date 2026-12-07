@@ -7,6 +7,8 @@
 use crate::fmt;
 use crate::icons;
 use crate::kit;
+use crate::kit::dialog;
+use crate::kit::field::{self, Field};
 use crate::loader::Loader;
 use crate::model::{Model, Notice};
 use crate::theme::{palette, primary_button};
@@ -524,7 +526,7 @@ impl Screen {
                         .find(|b| b.id == pr.node_id)
                         .map(|b| b.name.clone())
                         .unwrap_or_default();
-                    ui.horizontal_wrapped(|ui| {
+                    field::bar(ui, |ui| {
                         let state = server
                             .map(|s| s.state.clone())
                             .unwrap_or_else(|| "stopped".into());
@@ -536,7 +538,7 @@ impl Screen {
                         );
                         let id = pr.id.clone();
                         let mut on = pr.enabled;
-                        if ui.checkbox(&mut on, "on").changed() {
+                        if Field::new("On").salt(&pr.id).check(ui, &mut on).changed() {
                             model.act(move |m| async move {
                                 if on {
                                     providers::enable(m.core(), &id).await?;
@@ -548,8 +550,10 @@ impl Screen {
                         }
                         let id = pr.id.clone();
                         let mut dispatch = pr.dispatch_enabled;
-                        if ui
-                            .checkbox(&mut dispatch, "belai dispatch")
+                        if Field::new("Belai dispatch")
+                            .salt(&pr.id)
+                            .check(ui, &mut dispatch)
+                            .response
                             .on_hover_text("Offer to belai hosts; the key rides in their grants")
                             .changed()
                         {
@@ -558,32 +562,28 @@ impl Screen {
                                 Ok(None)
                             });
                         }
-                        let same: Vec<&LaunchProfile> = data
+                        let same: Vec<(String, String)> = data
                             .profiles
                             .iter()
                             .filter(|x| x.served_model_name == pr.served_model_name)
+                            .map(|x| {
+                                let mut label = x.name.clone();
+                                if x.preferred {
+                                    label.push_str(" · preferred");
+                                }
+                                for l in &x.labels {
+                                    label.push_str(&format!(" · {l}"));
+                                }
+                                (x.id.clone(), label)
+                            })
                             .collect();
                         let mut chosen = pr.profile_id.clone();
-                        egui::ComboBox::from_id_salt(("profile", &pr.id))
-                            .selected_text(
-                                data.profiles
-                                    .iter()
-                                    .find(|x| x.id == chosen)
-                                    .map(|x| x.name.clone())
-                                    .unwrap_or(chosen.clone()),
-                            )
-                            .show_ui(ui, |ui| {
-                                for x in &same {
-                                    let mut label = x.name.clone();
-                                    if x.preferred {
-                                        label.push_str(" · preferred");
-                                    }
-                                    for l in &x.labels {
-                                        label.push_str(&format!(" · {l}"));
-                                    }
-                                    ui.selectable_value(&mut chosen, x.id.clone(), label);
-                                }
-                            });
+                        let known = data.profiles.iter().find(|x| x.id == chosen);
+                        Field::bare("Launch profile")
+                            .salt(&pr.id)
+                            .width(280.0)
+                            .fallback(known.map_or(chosen.clone(), |x| x.name.clone()))
+                            .select(ui, &mut chosen, &same);
                         if chosen != pr.profile_id {
                             let id = pr.id.clone();
                             model.act(move |m| async move {
@@ -725,37 +725,32 @@ impl Screen {
                 }
                 ui.add_space(8.0);
                 ui.label(RichText::new("3 · Name").strong());
-                ui.horizontal_wrapped(|ui| {
-                    kit::field(ui, "Id", |ui| {
-                        ui.add(egui::TextEdit::singleline(&mut self.wizard.id).desired_width(180.0))
-                    });
-                    kit::field(ui, "Name", |ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.wizard.name)
-                                .hint_text("optional")
-                                .desired_width(200.0),
-                        )
-                    });
-                    kit::field(ui, "Reach", |ui| {
-                        egui::ComboBox::from_id_salt("reach")
-                            .selected_text(self.wizard.reach.clone())
-                            .show_ui(ui, |ui| {
-                                for r in ["auto", "direct", "relay"] {
-                                    ui.selectable_value(&mut self.wizard.reach, r.to_string(), r);
-                                }
-                            });
-                    });
+                let w = &mut self.wizard;
+                field::row(ui, 220.0, 3, |ui, i| match i {
+                    0 => {
+                        let bad = !w.id.is_empty() && !providers::valid_id(&w.id);
+                        Field::new("Id")
+                            .mono()
+                            .error(if bad { "This id can't be used." } else { "" })
+                            .text(ui, &mut w.id);
+                    }
+                    1 => {
+                        Field::new("Name").optional().text(ui, &mut w.name);
+                    }
+                    _ => {
+                        Field::new("Reach").segments(
+                            ui,
+                            &mut w.reach,
+                            &[("auto", "Auto"), ("direct", "Direct"), ("relay", "Relay")],
+                        );
+                    }
                 });
+                ui.add_space(8.0);
                 let ready = !self.wizard.profile.is_empty()
                     && !self.wizard.broker.is_empty()
                     && providers::valid_id(&self.wizard.id);
-                if ui
-                    .add_enabled(
-                        ready,
-                        egui::Button::new(icons::label(icons::PLAY, "Create and start")),
-                    )
-                    .clicked()
-                {
+                let go = icons::label(icons::PLAY, "Create and start");
+                if dialog::go_button(ui, &go, ready).clicked() {
                     let input = ProviderInput {
                         id: self.wizard.id.clone(),
                         name: self.wizard.name.clone(),
@@ -806,7 +801,7 @@ impl Screen {
             false,
             |_| {},
             |ui| {
-                ui.horizontal_wrapped(|ui| {
+                field::bar(ui, |ui| {
                     for s in ["", "broker", "server:", "download", "usage"] {
                         let label = if s.is_empty() {
                             "all"
@@ -818,11 +813,9 @@ impl Screen {
                             self.logs.reload();
                         }
                     }
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.log_filter)
-                            .hint_text("search")
-                            .desired_width(200.0),
-                    );
+                    Field::search("Search the log")
+                        .width(220.0)
+                        .text(ui, &mut self.log_filter);
                 });
                 let q = self.log_filter.to_lowercase();
                 if let Some(Ok(lines)) = self.logs.get() {
@@ -944,29 +937,25 @@ impl Screen {
                         }
                     }
                 });
+                field::row(ui, 240.0, 2, |ui, i| {
+                    if i == 0 {
+                        Field::new("Hugging Face repository")
+                            .mono()
+                            .hint("unsloth/gemma-4-E2B-it-GGUF")
+                            .text(ui, &mut lib.repo);
+                    } else {
+                        Field::new("Revision")
+                            .optional()
+                            .mono()
+                            .hint("main")
+                            .text(ui, &mut lib.revision);
+                    }
+                });
+                ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
-                    kit::field(ui, "Hugging Face repository", |ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut lib.repo)
-                                .hint_text("unsloth/gemma-4-E2B-it-GGUF")
-                                .desired_width(280.0),
-                        )
-                    });
-                    kit::field(ui, "Revision", |ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut lib.revision)
-                                .hint_text("main")
-                                .desired_width(120.0),
-                        )
-                    });
                     let ok = !lib.broker.is_empty() && lib.repo.contains('/');
-                    if ui
-                        .add_enabled(
-                            ok,
-                            egui::Button::new(icons::label(icons::MAGNIFYING_GLASS, "Fetch card")),
-                        )
-                        .clicked()
-                    {
+                    let fetch = icons::label(icons::MAGNIFYING_GLASS, "Fetch card");
+                    if dialog::plain_button(ui, &fetch, ok).clicked() {
                         let (node, repo, rev) = (
                             lib.broker.clone(),
                             lib.repo.trim().to_string(),
@@ -1092,22 +1081,16 @@ impl Screen {
                             gib(bytes),
                             v["dest"].as_str().unwrap_or("")
                         ));
+                        ui.add_space(8.0);
+                        Field::new(&format!("Type {broker} to confirm"))
+                            .mono()
+                            .width(320.0)
+                            .text(ui, &mut lib.typed);
+                        ui.add_space(8.0);
                         ui.horizontal_wrapped(|ui| {
-                            kit::field(ui, &format!("Type {broker} to confirm"), |ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut lib.typed).desired_width(160.0),
-                                )
-                            });
-                            if ui
-                                .add_enabled(
-                                    !broker.is_empty() && lib.typed == broker,
-                                    egui::Button::new(icons::label(
-                                        icons::DOWNLOAD_SIMPLE,
-                                        "Download",
-                                    )),
-                                )
-                                .clicked()
-                            {
+                            let ok = !broker.is_empty() && lib.typed == broker;
+                            let get = icons::label(icons::DOWNLOAD_SIMPLE, "Download");
+                            if dialog::go_button(ui, &get, ok).clicked() {
                                 let typed = lib.typed.clone();
                                 model.act(move |m| async move {
                                     models::confirm(m.core(), &id, &typed, origin()).await?;

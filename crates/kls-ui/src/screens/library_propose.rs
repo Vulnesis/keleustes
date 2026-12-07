@@ -4,6 +4,8 @@
 
 use crate::icons;
 use crate::kit;
+use crate::kit::dialog;
+use crate::kit::field::Field;
 use crate::model::Model;
 use crate::theme;
 use egui::{Margin, RichText, Ui};
@@ -113,7 +115,7 @@ impl Propose {
                         .show(ui, |ui| {
                             for f in files.iter().filter(|f| offered(f)) {
                                 let mut on = self.paths.contains(&f.path);
-                                if ui.checkbox(&mut on, &f.path).changed() {
+                                if Field::new(&f.path).check(ui, &mut on).changed() {
                                     if on {
                                         self.paths.insert(f.path.clone());
                                     } else {
@@ -123,24 +125,17 @@ impl Propose {
                             }
                         });
                     ui.add_space(8.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.summary)
-                            .hint_text("What it does, in a few words")
-                            .desired_width(f32::INFINITY),
-                    );
-                    ui.add(
-                        egui::TextEdit::multiline(&mut self.why)
-                            .hint_text("Why others would want it")
-                            .desired_rows(3)
-                            .desired_width(f32::INFINITY),
-                    );
-                    ui.add_space(8.0);
+                    Field::new("What it does")
+                        .hint("In a few words")
+                        .text(ui, &mut self.summary);
+                    ui.add_space(12.0);
+                    Field::new("Why others would want it").area(ui, &mut self.why, 3);
+                    ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         let ready = !self.paths.is_empty()
                             && !self.summary.trim().is_empty()
                             && !self.why.trim().is_empty();
-                        if ui
-                            .add_enabled(ready, egui::Button::new("Review"))
+                        if dialog::go_button(ui, "Review", ready)
                             .on_hover_text("Checks the files; nothing is sent to the repository")
                             .clicked()
                         {
@@ -151,7 +146,7 @@ impl Propose {
                                 contribute::draft(&core, &paths, &summary, &why).await
                             })));
                         }
-                        keep = !kit::ghost_button(ui, "Cancel").clicked();
+                        keep = !dialog::plain_button(ui, "Cancel", true).clicked();
                     });
                 }
                 Step::Checking(_) => {

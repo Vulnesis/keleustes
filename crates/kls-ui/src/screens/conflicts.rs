@@ -9,6 +9,7 @@
 
 use crate::icons;
 use crate::kit;
+use crate::kit::field::{self, Field};
 use crate::loader::Loader;
 use crate::model::{Model, Notice};
 use crate::theme;
@@ -183,16 +184,14 @@ impl Screen {
                     )),
                 }
             }
-            ui.add(
-                egui::TextEdit::singleline(&mut self.number_input)
-                    .hint_text("#")
-                    .desired_width(50.0),
-            );
-            ui.add(
-                egui::TextEdit::singleline(&mut self.repo_input)
-                    .hint_text("owner/name")
-                    .desired_width(150.0),
-            );
+            Field::bare("Number")
+                .mono()
+                .width(100.0)
+                .text(ui, &mut self.number_input);
+            Field::bare("owner/name")
+                .mono()
+                .width(220.0)
+                .text(ui, &mut self.repo_input);
         });
         egui::ScrollArea::vertical()
             .id_salt("conflicts_page")
@@ -253,7 +252,7 @@ impl Screen {
             .inner_margin(egui::Margin::symmetric(12, 10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
+                field::bar(ui, |ui| {
                     ui.label(kit::caps(
                         &icons::label(icons::WARNING, "Conflicting"),
                         p.muted,
@@ -286,31 +285,24 @@ impl Screen {
                         .filter(|p| p.mergeable != "conflict")
                         .take(100)
                         .collect();
-                    let shown = current
-                        .as_ref()
-                        .and_then(|(r, n)| {
-                            open.iter()
-                                .find(|p| &p.repo == r && p.number == *n)
-                                .map(|p| format!("{}#{}", p.repo, p.number))
+                    let options: Vec<(Option<(String, i64)>, String)> = open
+                        .iter()
+                        .map(|p| {
+                            (
+                                Some((p.repo.clone(), p.number)),
+                                format!("{}#{} {}", p.repo, p.number, p.title),
+                            )
                         })
-                        .unwrap_or_else(|| format!("{} pull requests", open.len()));
-                    egui::ComboBox::from_id_salt("conflict_open")
-                        .selected_text(shown)
-                        .width(240.0)
-                        .show_ui(ui, |ui| {
-                            for pr in &open {
-                                let sel = current.as_ref() == Some(&(pr.repo.clone(), pr.number));
-                                if ui
-                                    .selectable_label(
-                                        sel,
-                                        format!("{}#{} {}", pr.repo, pr.number, pr.title),
-                                    )
-                                    .clicked()
-                                {
-                                    pick = Some((pr.repo.clone(), pr.number));
-                                }
-                            }
-                        });
+                        .collect();
+                    let mut now = current.clone();
+                    if Field::bare("Open pull request")
+                        .fallback(format!("{} pull requests", open.len()))
+                        .width(320.0)
+                        .select(ui, &mut now, &options)
+                        .changed()
+                    {
+                        pick = now;
+                    }
                 });
             });
         pick
@@ -1033,22 +1025,14 @@ fn result_panel(ui: &mut egui::Ui, edit: &mut FileEdit, message: &mut String) ->
         egui::Frame::new()
             .inner_margin(egui::Margin::symmetric(12, 10))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(kit::caps(
-                        &icons::label(icons::CHAT_TEXT, "Commit message"),
-                        p.muted,
-                    ));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        kit::chip(ui, &icons::label(icons::SEAL_CHECK, "Signed"), p.cyan)
-                            .on_hover_text("Committed via the GitHub API, which signs it");
+                let r = Field::new("Commit message")
+                    .mono()
+                    .area_with(ui, message, 6, |ui, _| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            kit::chip(ui, &icons::label(icons::SEAL_CHECK, "Signed"), p.cyan)
+                                .on_hover_text("Committed via the GitHub API, which signs it");
+                        });
                     });
-                });
-                let r = ui.add(
-                    egui::TextEdit::multiline(message)
-                        .code_editor()
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(6),
-                );
                 msg_changed = r.changed();
             });
     });

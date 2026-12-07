@@ -3,10 +3,12 @@
 
 use crate::icons;
 use crate::kit;
+use crate::kit::dialog;
+use crate::kit::field::{self, Field, Num, Sep};
 use crate::loader::Loader;
 use crate::model::{Model, Notice};
 use crate::screens::workflows;
-use crate::theme::{self, palette};
+use crate::theme::palette;
 use egui::{RichText, Stroke};
 use kls_engine::templates::{self, CATEGORIES, Template};
 use std::collections::HashMap;
@@ -154,7 +156,7 @@ impl Screen {
             .inner_margin(egui::Margin::symmetric(14, 10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
+                field::bar(ui, |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.label(kit::caps(
                         &icons::label(icons::TAG, "Category"),
@@ -169,15 +171,8 @@ impl Screen {
                         }
                     }
                     ui.add_space(8.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.q)
-                            .hint_text(icons::label(icons::MAGNIFYING_GLASS, "Search"))
-                            .desired_width(180.0),
-                    );
-                    ui.checkbox(
-                        &mut self.show_dismissed,
-                        icons::label(icons::EYE_SLASH, "Dismissed"),
-                    );
+                    Field::search("Search").width(220.0).text(ui, &mut self.q);
+                    Field::new("Show dismissed").check(ui, &mut self.show_dismissed);
                 });
             });
     }
@@ -264,33 +259,36 @@ impl Screen {
             });
         }
         ui.add_space(10.0);
-        kit::field_label(ui, "Name");
-        ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(f32::INFINITY));
-        ui.add_space(4.0);
-        kit::field_label(ui, "Repos");
-        ui.add(
-            egui::TextEdit::singleline(&mut self.repos)
-                .hint_text("owner/name, owner/*")
-                .desired_width(f32::INFINITY),
-        )
-        .on_hover_text("Optional, comma-separated");
-        ui.add_space(4.0);
-        kit::field_label(ui, "Run budget, tokens");
-        ui.add(
-            egui::TextEdit::singleline(&mut self.budget)
-                .hint_text("template default")
-                .desired_width(f32::INFINITY),
-        );
-        let budget: Option<i64> = self
-            .budget
-            .trim()
-            .replace([',', '_'], "")
-            .parse()
-            .ok()
-            .filter(|b: &i64| *b > 0);
-        ui.add_space(10.0);
+        let tokens = Num::whole(1, i64::MAX)
+            .unit("tokens")
+            .step(10_000.0)
+            .blank();
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = field::GAP;
+            Field::new("Name")
+                .hint(t.name.clone())
+                .text(ui, &mut self.name);
+            Field::new("Repositories")
+                .optional()
+                .mono()
+                .hint("owner/name or owner/*")
+                .tags_str(ui, &mut self.repos, Sep::Comma);
+            if Field::new("Run budget")
+                .optional()
+                .hint("Template default")
+                .number(ui, &mut self.budget, tokens)
+                .changed()
+            {
+                // People type and paste 1,000,000 and 1_000_000.
+                self.budget.retain(|c| !matches!(c, ',' | '_'));
+            }
+        });
+        let budget = tokens.read(&self.budget);
+        ui.add_space(14.0);
         ui.horizontal(|ui| {
-            if theme::primary_button(ui, &icons::label(icons::COPY, "Use template")).clicked() {
+            let use_it = icons::label(icons::COPY, "Use template");
+            if dialog::go_button(ui, &use_it, budget.is_ok()).clicked() {
+                let budget = budget.ok().flatten().map(|b| b as i64);
                 let (id, name) = (t.id.clone(), self.name.clone());
                 let repos: Vec<String> = self
                     .repos
@@ -313,7 +311,7 @@ impl Screen {
             } else {
                 icons::label(icons::EYE_SLASH, "Dismiss")
             };
-            if kit::ghost_button(ui, &label).clicked() {
+            if dialog::plain_button(ui, &label, true).clicked() {
                 let id = t.id.clone();
                 model.act(move |m| async move {
                     templates::set_template_dismissed(m.core(), &id, !dismissed).await?;
