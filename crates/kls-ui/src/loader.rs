@@ -66,6 +66,14 @@ impl<T: Clone + Send + 'static> Loader<T> {
         self.slot.lock().unwrap().clone()
     }
 
+    /// A refetch to run from an async step, once it is done.
+    pub fn kicker(&self) -> impl FnOnce() + Send + use<T> {
+        let kick = self.kick.clone();
+        move || {
+            let _ = kick.send(());
+        }
+    }
+
     /// Refetch now.
     pub fn reload(&self) {
         let _ = self.kick.send(());

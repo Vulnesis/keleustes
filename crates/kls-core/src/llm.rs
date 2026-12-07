@@ -21,6 +21,7 @@ pub mod local;
 pub mod logs;
 pub mod models;
 pub mod naming;
+pub mod power;
 pub mod profile_files;
 pub mod providers;
 pub mod rollout;

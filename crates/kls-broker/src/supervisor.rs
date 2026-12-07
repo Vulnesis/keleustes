@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,10 @@ use crate::logs::{LogHub, classify, level_of};
 /// Crashes within [`CRASH_WINDOW`] before a server is left `crashed`.
 const MAX_CRASHES: usize = 5;
 const CRASH_WINDOW: Duration = Duration::from_secs(600);
+/// Longest a stop waits for a server to be gone: vLLM's grace period, then
+/// the container engine's own stop and remove. The service definitions
+/// (`service.rs`) allow the broker a little more than this.
+const STOP_WITHIN: Duration = Duration::from_secs(150);
 /// Output kept for classifying a failure.
 const TAIL_BYTES: usize = 64 * 1024;
 
@@ -191,6 +195,9 @@ pub struct Server {
     pub sandboxed: bool,
     inner: Mutex<Inner>,
     stop: watch::Sender<bool>,
+    /// True once the run loop has ended: the process is reaped and its
+    /// memory is free. `State::Crashed` alone does not say that.
+    ended: watch::Sender<bool>,
     changed: Arc<Notify>,
 }
 
@@ -300,6 +307,9 @@ pub struct Dirs {
 
 pub struct Supervisor {
     servers: Mutex<HashMap<String, Arc<Server>>>,
+    /// Set (under the `servers` lock) when the broker is going away, so a
+    /// start that races the stop cannot leave a server behind.
+    closed: AtomicBool,
     logs: LogHub,
     audit: Arc<Chain>,
     dirs: Dirs,
@@ -327,6 +337,7 @@ impl Supervisor {
         }
         Arc::new(Supervisor {
             servers: Mutex::default(),
+            closed: AtomicBool::new(false),
             logs,
             audit,
             dirs,
@@ -410,7 +421,9 @@ impl Supervisor {
             .unwrap()
             .values()
             .find(|s| {
-                s.served_model_name == model && matches!(s.state(), State::Ready | State::Degraded)
+                s.served_model_name == model
+                    && !*s.stop.borrow()
+                    && matches!(s.state(), State::Ready | State::Degraded)
             })
             .cloned()
     }
@@ -445,7 +458,10 @@ impl Supervisor {
                 "the profile asks for the bubblewrap sandbox and bwrap is not available on this host"
             );
         }
-        self.stop(&spec.provider_id).await;
+        // Two copies of a model must never be in memory at once.
+        if self.stop(&spec.provider_id).await == Some(false) {
+            bail!("the server already running for this provider did not stop");
+        }
         let p = &spec.profile;
         let concurrency = p
             .values
@@ -468,41 +484,71 @@ impl Supervisor {
                 ..Default::default()
             }),
             stop: stop_tx,
+            ended: watch::channel(false).0,
             changed: self.changed.clone(),
         });
-        self.servers
-            .lock()
-            .unwrap()
-            .insert(spec.provider_id.clone(), server.clone());
+        {
+            let mut servers = self.servers.lock().unwrap();
+            if self.closed.load(Ordering::Relaxed) {
+                bail!("the broker is stopping");
+            }
+            servers.insert(spec.provider_id.clone(), server.clone());
+        }
         let me = self.clone();
         let s2 = server.clone();
-        tokio::spawn(async move { me.run(s2, spec, stop_rx).await });
+        tokio::spawn(async move {
+            me.run(s2.clone(), spec, stop_rx).await;
+            s2.ended.send_replace(true);
+        });
         self.changed.notify_one();
         Ok(server)
     }
 
-    /// Stops a provider's server and forgets it.
-    pub async fn stop(&self, provider_id: &str) -> bool {
-        let Some(s) = self.servers.lock().unwrap().remove(provider_id) else {
-            return false;
-        };
-        let _ = s.stop.send(true);
-        // Give the run loop time to TERM and reap the child.
-        for _ in 0..150 {
-            if matches!(s.state(), State::Stopped | State::Crashed) {
-                break;
+    /// Stops a provider's server, waits until its process is gone (so the
+    /// model is out of memory) and forgets it. None: there was no server.
+    /// `Some(false)`: it was still there after [`STOP_WITHIN`], and stays
+    /// listed so it can be seen and stopped again.
+    pub async fn stop(&self, provider_id: &str) -> Option<bool> {
+        let s = self.get(provider_id)?;
+        s.stop.send_replace(true);
+        let mut ended = s.ended.subscribe();
+        let gone = tokio::time::timeout(STOP_WITHIN, ended.wait_for(|e| *e))
+            .await
+            .is_ok();
+        if gone {
+            let mut servers = self.servers.lock().unwrap();
+            if servers
+                .get(provider_id)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &s))
+            {
+                servers.remove(provider_id);
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        } else {
+            self.logs
+                .push(&Self::src(provider_id), "error", "did not stop in time");
         }
         self.changed.notify_one();
-        true
+        Some(gone)
     }
 
-    pub async fn stop_all(&self) {
-        let ids: Vec<String> = self.servers.lock().unwrap().keys().cloned().collect();
-        for id in ids {
-            self.stop(&id).await;
+    /// Stops every server at once and refuses new ones: the broker is going
+    /// away. Returns the providers stopped and the ones still running.
+    pub async fn close(&self) -> (Vec<String>, Vec<String>) {
+        let ids: Vec<String> = {
+            let servers = self.servers.lock().unwrap();
+            self.closed.store(true, Ordering::Relaxed);
+            servers.keys().cloned().collect()
+        };
+        let done = futures::future::join_all(ids.iter().map(|id| self.stop(id))).await;
+        let (mut stopped, mut left) = (Vec::new(), Vec::new());
+        for (id, r) in ids.into_iter().zip(done) {
+            if r == Some(false) {
+                left.push(id);
+            } else {
+                stopped.push(id);
+            }
         }
+        (stopped, left)
     }
 
     fn src(provider_id: &str) -> String {
@@ -579,6 +625,8 @@ impl Supervisor {
                             "error",
                             &format!("giving up after {} crash(es): {class}", crashes.len()),
                         );
+                        cleanup_container(&spec.profile).await;
+                        release_lmstudio(&spec.profile).await;
                         return;
                     }
                     if ready_before {
@@ -597,6 +645,7 @@ impl Supervisor {
                 }
             }
         }
+        release_lmstudio(&spec.profile).await;
         server.set(|i| {
             i.state = Some(State::Stopped);
             i.pid = 0;
@@ -752,7 +801,12 @@ impl Supervisor {
                 .env_clear()
                 .envs(env.clone())
                 .kill_on_drop(true);
-            match tokio::time::timeout(Duration::from_secs(600), cmd.output()).await {
+            let out = tokio::select! {
+                r = tokio::time::timeout(Duration::from_secs(600), cmd.output()) => r,
+                // A stop does not wait for the model to finish loading.
+                _ = stop.changed() => return Outcome::Stopped,
+            };
+            match out {
                 Ok(Ok(o)) => {
                     for l in String::from_utf8_lossy(&o.stdout)
                         .lines()
@@ -873,6 +927,9 @@ impl Supervisor {
                     if code == 0 && spec.profile.runtime == Runtime::Lmstudio {
                         return self.watch_detached(server, spec, &upstream, &plan, stop).await;
                     }
+                    // Workers that outlived it would hold the memory the
+                    // restart needs.
+                    kill_group(pid);
                     self.logs.push(&src, "error", &format!("exited with code {code} ({class})"));
                     return Outcome::Failed { class, ready_before: ready };
                 }
@@ -987,12 +1044,8 @@ impl Supervisor {
             }
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-                _ = stop.changed() => {
-                    if let Some(p) = crate::probe::which("lms") {
-                        let _ = crate::probe::run(&p, &["server", "stop"], Duration::from_secs(20)).await;
-                    }
-                    return Outcome::Stopped;
-                }
+                // `run` unloads the model and stops LM Studio's server.
+                _ = stop.changed() => return Outcome::Stopped,
             }
         }
     }
@@ -1192,15 +1245,34 @@ async fn terminate_process(child: &mut tokio::process::Child, pid: u32, runtime:
         unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
     }
     let grace = if runtime.is_vllm() { 15 } else { 5 };
-    if tokio::time::timeout(Duration::from_secs(grace), child.wait())
-        .await
-        .is_err()
-    {
-        if pid > 0 {
-            unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
-        }
+    let ended = tokio::time::timeout(Duration::from_secs(grace), child.wait()).await;
+    // Also when the server itself ended in time: a worker that did not would
+    // keep its model in memory.
+    kill_group(pid);
+    if ended.is_err() {
         let _ = child.kill().await;
         let _ = child.wait().await;
+    }
+}
+
+/// Kills what is left of the process group a server was started in.
+fn kill_group(pid: u32) {
+    if pid > 0 {
+        // SAFETY: signalling a process group we created.
+        unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+    }
+}
+
+/// LM Studio's daemon is not the broker's child and holds the model itself:
+/// `lms server stop` only closes its port, so the model is unloaded first.
+async fn release_lmstudio(p: &LaunchProfile) {
+    if p.runtime != Runtime::Lmstudio {
+        return;
+    }
+    if let Some(lms) = crate::probe::which("lms") {
+        for args in [["unload", p.served_model_name.as_str()], ["server", "stop"]] {
+            let _ = crate::probe::run(&lms, &args, Duration::from_secs(20)).await;
+        }
     }
 }
 
@@ -1434,5 +1506,100 @@ mod tests {
         assert_eq!(with_local_model(spec.clone(), &p).read_only.len(), 1);
         p.model = ModelSource::Named { id: "m".into() };
         assert_eq!(with_local_model(spec, &p).read_only.len(), 1);
+    }
+
+    fn supervisor(d: &Path) -> Arc<Supervisor> {
+        let (logs, _) = LogHub::new(&d.join("logs"));
+        Supervisor::new(
+            logs,
+            Arc::new(Chain::open(&d.join("audit.jsonl"), "h").unwrap()),
+            Dirs {
+                models: d.join("models"),
+                cache: d.join("cache"),
+                scratch: d.join("scratch"),
+                state: d.join("state"),
+            },
+            None,
+            Default::default(),
+        )
+    }
+
+    /// A "model server" that is a shell with a worker, like vLLM's.
+    fn spec(id: &str, script: &str) -> ServerSpec {
+        ServerSpec {
+            provider_id: id.into(),
+            profile: serde_json::from_value(serde_json::json!({
+                "id": id, "name": id, "runtime": "custom",
+                "model": {"type": "named", "id": "m"},
+                "served_model_name": id,
+                "values": {"binary": "/bin/sh", "args": format!("-c '{script}'")},
+            }))
+            .unwrap(),
+            managed: true,
+            attach_url: None,
+            key_hashes: vec![],
+            hf_token: None,
+        }
+    }
+
+    /// Whether any process is left in the group the broker made for `pid`.
+    fn group_lives(pid: u32) -> bool {
+        // SAFETY: signal 0 only checks for existence.
+        unsafe { libc::kill(-(pid as i32), 0) == 0 }
+    }
+
+    async fn pid_of(s: &Server) -> u32 {
+        for _ in 0..100 {
+            match s.snapshot().pid {
+                0 => tokio::time::sleep(Duration::from_millis(50)).await,
+                p => return p,
+            }
+        }
+        panic!("the server did not launch");
+    }
+
+    #[tokio::test]
+    async fn closing_ends_every_server_and_its_workers_and_refuses_new_ones() {
+        let d = tempfile::tempdir().unwrap();
+        let sup = supervisor(d.path());
+        let mut pids = Vec::new();
+        for (id, script) in [
+            ("polite", "sleep 300 & wait"),
+            // The parent leaves on TERM, its worker does not.
+            ("orphaning", "(trap \"\" TERM; sleep 300; sleep 300) & wait"),
+            // Ignores TERM: only the KILL after the grace period ends it.
+            ("stubborn", "trap \"\" TERM; sleep 300 & wait; sleep 300"),
+        ] {
+            let s = sup.start(spec(id, script)).await.unwrap();
+            pids.push(pid_of(&s).await);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(pids.iter().all(|p| group_lives(*p)));
+        let (mut stopped, left) = sup.close().await;
+        stopped.sort();
+        assert_eq!(stopped, ["orphaning", "polite", "stubborn"]);
+        assert!(left.is_empty());
+        // Killed workers are reaped by init a moment later.
+        for _ in 0..40 {
+            if !pids.iter().any(|p| group_lives(*p)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!pids.iter().any(|p| group_lives(*p)), "no process is left");
+        assert!(sup.all().is_empty());
+        assert!(sup.start(spec("late", "sleep 300")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn stopping_tells_gone_from_never_there() {
+        let d = tempfile::tempdir().unwrap();
+        let sup = supervisor(d.path());
+        assert_eq!(sup.stop("x").await, None);
+        let s = sup.start(spec("x", "sleep 300")).await.unwrap();
+        let pid = pid_of(&s).await;
+        assert_eq!(sup.stop("x").await, Some(true));
+        assert!(!group_lives(pid));
+        assert_eq!(sup.stop("x").await, None);
     }
 }
