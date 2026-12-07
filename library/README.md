@@ -13,3 +13,6 @@ through the checks its kind has.
 | Any other kind | A read-only copy under `builtin/` that people can make their own |
 
 Files of one kind apply in name order, then the person's own files.
+
+To offer a file from your own library, use **Propose to Keleustes** in Library,
+Files (docs/library.md, Proposing a file to Keleustes).

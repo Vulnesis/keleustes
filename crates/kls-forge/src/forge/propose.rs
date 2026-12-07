@@ -26,6 +26,9 @@ pub struct Proposal {
     pub message: String,
     /// More files committed on the same branch (path, content).
     pub extra: Vec<(String, String)>,
+    /// Without push access, go through a fork of the signed-in account
+    /// (GitHub; created when there is none).
+    pub fork: bool,
 }
 
 fn s<'a>(v: &'a Value, k: &str) -> &'a str {
@@ -44,6 +47,36 @@ pub fn valid_branch(b: &str) -> bool {
         && !b.ends_with('/')
         && b.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | '.'))
+}
+
+/// How long a new fork gets to be ready.
+const FORK_READY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The signed-in account's fork of `upstream` (`owner/name`), ready to write.
+/// GitHub answers with the fork there is, whatever it is called now.
+async fn own_fork(c: &Client, upstream: &str, base: &str, caller: &str) -> Result<String> {
+    let v = c
+        .request(
+            "POST",
+            &format!("/repos/{upstream}/forks"),
+            Some(&json!({ "default_branch_only": true })),
+            caller,
+        )
+        .await?
+        .json()?;
+    let fork = s(&v, "full_name").to_string();
+    if fork.is_empty() || fork == upstream {
+        bail!("GitHub made no fork of {upstream}");
+    }
+    let head = format!("/repos/{fork}/git/ref/heads/{}", encode_path(base));
+    let until = tokio::time::Instant::now() + FORK_READY;
+    while let Err(e) = c.get_json(&head, caller).await {
+        if tokio::time::Instant::now() >= until {
+            return Err(e.context(format!("the fork {fork} is not ready; try again")));
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    Ok(fork)
 }
 
 /// Opens the pull request; returns `{number, html_url}`.
@@ -65,7 +98,20 @@ pub async fn propose_file(c: &Client, key: &str, p: &Proposal, caller: &str) -> 
         "" => "main".to_string(),
         b => b.to_string(),
     };
-    let r = c.forge_name(key).to_string();
+    let upstream = c.forge_name(key).to_string();
+    let through_fork = p.fork && repo["permissions"]["push"] != true;
+    // The repository written to, and the branch as the pull request names it.
+    let (r, pull_head) = if through_fork {
+        if api.dialect() != Dialect::GitHub {
+            bail!("you cannot push to {upstream}, and forks are used on GitHub only");
+        }
+        let fork = own_fork(c, &upstream, &base, caller).await?;
+        let owner = fork.split('/').next().unwrap_or_default();
+        let head = format!("{owner}:{}", p.branch);
+        (fork, head)
+    } else {
+        (upstream.clone(), p.branch.clone())
+    };
     // The sha of a file on `at`, when it exists (GitHub and Gitea).
     let sha_at = |path: &str, at: &str| {
         let url = format!(
@@ -85,7 +131,7 @@ pub async fn propose_file(c: &Client, key: &str, p: &Proposal, caller: &str) -> 
         Dialect::GitHub => {
             let head = c
                 .get_json(
-                    &format!("/repos/{r}/git/ref/heads/{}", encode_path(&base)),
+                    &format!("/repos/{upstream}/git/ref/heads/{}", encode_path(&base)),
                     caller,
                 )
                 .await?;
@@ -93,13 +139,27 @@ pub async fn propose_file(c: &Client, key: &str, p: &Proposal, caller: &str) -> 
                 .as_str()
                 .ok_or_else(|| anyhow!("the default branch has no commit"))?
                 .to_string();
-            c.request(
-                "POST",
-                &format!("/repos/{r}/git/refs"),
-                Some(&json!({ "ref": format!("refs/heads/{}", p.branch), "sha": sha })),
-                caller,
-            )
-            .await?;
+            let refs = format!("/repos/{r}/git/refs");
+            let new = json!({ "ref": format!("refs/heads/{}", p.branch), "sha": sha });
+            match c.request("POST", &refs, Some(&new), caller).await {
+                Ok(_) => {}
+                Err(e) if e.to_string().contains("already exists") => bail!(
+                    "{r} already has the branch {}: this was proposed before",
+                    p.branch
+                ),
+                // A fork that is behind may not have the commit yet.
+                Err(_) if through_fork => {
+                    c.request(
+                        "POST",
+                        &format!("/repos/{r}/merge-upstream"),
+                        Some(&json!({ "branch": base })),
+                        caller,
+                    )
+                    .await?;
+                    c.request("POST", &refs, Some(&new), caller).await?;
+                }
+                Err(e) => return Err(e),
+            }
             for (path, content) in &files {
                 let mut body =
                     json!({ "message": p.message, "content": b64(content), "branch": p.branch });
@@ -182,7 +242,7 @@ pub async fn propose_file(c: &Client, key: &str, p: &Proposal, caller: &str) -> 
             key,
             &PullIn {
                 title: p.title.clone(),
-                head: p.branch.clone(),
+                head: pull_head,
                 base,
                 body: p.body.clone(),
                 draft: false,
@@ -413,6 +473,7 @@ mod tests {
             title: "t".into(),
             body: "b".into(),
             message: "m".into(),
+            fork: false,
         };
         propose_file(&c, "acme/app", &multi, "user").await.unwrap();
         assert_eq!(gh.count("POST", "/repos/acme/app/git/refs"), 1);
@@ -435,6 +496,89 @@ mod tests {
         gh.clear_calls();
         assert!(propose_file(&c, "acme/app", &p, "factory:x").await.is_err());
         assert_eq!(gh.count("POST", "/repos/acme/app/git/refs"), 0);
+    }
+
+    #[tokio::test]
+    async fn without_push_access_it_goes_through_the_persons_fork() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open(dir.path(), None).await.unwrap();
+        let gh = FakeGh::new();
+        let reply = |status, body: Value| crate::fake::Reply {
+            status,
+            body: body.to_string(),
+            headers: Vec::new(),
+        };
+        let main = json!({ "object": { "sha": "abc123" } });
+        let (up, fork) = ("/repos/acme/app", "/repos/ana/app-1");
+        let repo = |push: bool| {
+            json!({ "full_name": "acme/app", "default_branch": "main",
+                    "permissions": { "push": push } })
+        };
+        gh.on("GET", up, 200, repo(false));
+        gh.on(
+            "GET",
+            &format!("{up}/git/ref/heads/main"),
+            200,
+            main.clone(),
+        );
+        gh.on(
+            "POST",
+            &format!("{up}/forks"),
+            202,
+            json!({ "full_name": "ana/app-1" }),
+        );
+        // The fork takes a moment, and is behind.
+        gh.on_seq(
+            "GET",
+            &format!("{fork}/git/ref/heads/main"),
+            vec![reply(404, json!({})), reply(200, main)],
+        );
+        gh.on_seq(
+            "POST",
+            &format!("{fork}/git/refs"),
+            vec![
+                reply(422, json!({ "message": "Object does not exist" })),
+                reply(201, json!({})),
+            ],
+        );
+        gh.on("POST", &format!("{fork}/merge-upstream"), 200, json!({}));
+        gh.on("PUT", &format!("{fork}/contents/a.md"), 201, json!({}));
+        gh.on(
+            "POST",
+            &format!("{up}/pulls"),
+            201,
+            json!({ "number": 7, "html_url": "https://github.com/acme/app/pull/7" }),
+        );
+        let c = Client::new(gh.clone(), core.clone());
+        let p = Proposal {
+            path: "a.md".into(),
+            content: "a\n".into(),
+            branch: "keleustes/library-1".into(),
+            fork: true,
+            ..Default::default()
+        };
+        propose_file(&c, "acme/app", &p, "user").await.unwrap();
+        let calls = gh.calls();
+        let pull = calls.iter().find(|c| c.path.ends_with("/pulls")).unwrap();
+        let sent = format!("{:?} {:?}", pull.args, pull.stdin);
+        assert!(sent.contains("ana:keleustes/library-1"), "{sent}");
+        assert_eq!(gh.count("POST", &format!("{up}/git/refs")), 0);
+
+        // The same files again: the branch is there.
+        gh.on(
+            "POST",
+            &format!("{fork}/git/refs"),
+            422,
+            json!({ "message": "Reference already exists" }),
+        );
+        let e = propose_file(&c, "acme/app", &p, "user").await.unwrap_err();
+        assert!(e.to_string().contains("proposed before"), "{e}");
+
+        // Nobody's fork is made unless the caller asked for it.
+        gh.clear_calls();
+        let own = Proposal { fork: false, ..p };
+        assert!(propose_file(&c, "acme/app", &own, "user").await.is_err());
+        assert_eq!(gh.count("POST", &format!("{up}/forks")), 0);
     }
 
     #[test]

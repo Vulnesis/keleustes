@@ -8,6 +8,7 @@ use crate::icons;
 use crate::kit;
 use crate::loader::Loader;
 use crate::model::{Model, Notice};
+use crate::screens::library_propose::{Propose, offered};
 use crate::theme;
 use egui::{Align, Color32, Layout, Margin, RichText, Ui, vec2};
 use kls_core::library_fs::{self as lf, FileState, FileStatus, Report};
@@ -49,6 +50,7 @@ pub struct Files {
     filter: String,
     new_path: String,
     confirm_delete: bool,
+    propose: Option<Propose>,
     /// The list as last seen, to reload an unchanged open file when the
     /// folder changes under it.
     seen: Vec<FileState>,
@@ -68,6 +70,7 @@ impl Files {
             filter: String::new(),
             new_path: String::new(),
             confirm_delete: false,
+            propose: None,
             seen: Vec::new(),
         }
     }
@@ -334,6 +337,13 @@ impl Files {
         let mut act: Option<(String, String, Change)> = None;
         let mut copy: Option<(String, String)> = None;
         let mut close = false;
+        let mut propose = None;
+        if let Some(p) = self.propose.as_mut() {
+            if !p.ui(ui, model, files) {
+                self.propose = None;
+            }
+            ui.add_space(GAP);
+        }
         kit::glow(ui).inner_margin(Margin::same(16)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             let Some(o) = self.open.as_mut() else {
@@ -449,6 +459,21 @@ impl Files {
                 {
                     act = Some((o.path.clone(), expected.clone(), Change::Restore));
                 }
+                if self.propose.is_none()
+                    && state.is_some_and(offered)
+                    && ui
+                        .add_enabled(
+                            !dirty && !busy,
+                            egui::Button::new(icons::label(
+                                icons::GIT_PULL_REQUEST,
+                                "Propose to Keleustes",
+                            )),
+                        )
+                        .on_hover_text("Offer it to everyone, as a public pull request")
+                        .clicked()
+                {
+                    propose = Some(Propose::new(&o.path));
+                }
                 if o.new {
                     if kit::ghost_button(ui, "Discard").clicked() {
                         close = true;
@@ -497,6 +522,9 @@ impl Files {
         });
         if close {
             self.open = None;
+        }
+        if propose.is_some() {
+            self.propose = propose;
         }
         if let Some((dest, text)) = copy {
             self.open = Some(Open {

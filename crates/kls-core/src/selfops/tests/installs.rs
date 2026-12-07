@@ -290,3 +290,89 @@ async fn a_change_made_elsewhere_is_not_overwritten() {
     assert!(note(&s).contains("changed in the library"), "{}", note(&s));
     assert_eq!(version(&core, "mcp", "gh").await, Some(2));
 }
+
+#[tokio::test]
+async fn a_policy_change_is_a_pull_request_to_a_managed_repository() {
+    let (core, _d) = core().await;
+    let forge = Arc::new(Pulls::default());
+    core.set_pull_requests(forge.clone());
+    let repo = |name: &str, managed| kls_store::github::GhRepo {
+        full_name: format!("acme/{name}"),
+        owner: "acme".into(),
+        name: name.into(),
+        managed,
+        ..Default::default()
+    };
+    for r in [repo("app", true), repo("other", false)] {
+        core.store().gh_upsert_repo(&r).await.unwrap();
+        core.store()
+            .gh_set_repo_managed(&r.full_name, r.managed)
+            .await
+            .unwrap();
+    }
+    *forge.file.lock().unwrap() = Some("mode: audit\n".into());
+    let at = &crate::library_fs::sha("mode: audit\n")[..12];
+    let json = format!(
+        r#"{{"action":"policy.propose","repo":"acme/app","file":"ai-firewall","version":"{at}","text":"mode: block","summary":"block by default","why":"Audit is over."}}"#
+    );
+    refused(&core, &json.replace("acme/app", "acme/other"), "manages").await;
+    refused(&core, &json.replace("ai-firewall", "ci"), "file is").await;
+    refused(&core, &json.replace("mode: block", "- block"), "by name").await;
+    refused(&core, &json.replace(at, "000000000000"), "read it again").await;
+
+    let shown = propose(&core, &json).await.pending.unwrap().preview;
+    assert!(shown.contains("-mode: audit\n+mode: block"), "{shown}");
+    let said = apply(&core, &json).await;
+    assert!(said.contains("once it is merged"), "{said}");
+    let sent = forge.opened.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    assert!(!sent[0].fork);
+    let file = (
+        ".vulnetix/ai-firewall.yaml".to_string(),
+        "mode: block\n".to_string(),
+    );
+    assert_eq!(sent[0].files, [file]);
+}
+
+#[derive(Default)]
+struct Pulls {
+    file: Mutex<Option<String>>,
+    opened: Mutex<Vec<crate::contribute::PullRequest>>,
+}
+
+#[async_trait::async_trait]
+impl crate::contribute::PullRequests for Pulls {
+    async fn route(&self, _repo: &str) -> Result<crate::contribute::Route> {
+        Ok(crate::contribute::Route {
+            login: "ana".into(),
+            can_push: true,
+            public: false,
+        })
+    }
+    async fn file(&self, _repo: &str, _path: &str) -> Result<Option<String>> {
+        Ok(self.file.lock().unwrap().clone())
+    }
+    async fn open(&self, pr: &crate::contribute::PullRequest) -> Result<String> {
+        self.opened.lock().unwrap().push(pr.clone());
+        Ok("https://example.com/pull/1".into())
+    }
+}
+
+#[tokio::test]
+async fn a_contribution_waits_for_the_person() {
+    let (core, _d) = core().await;
+    let forge = Arc::new(Pulls::default());
+    core.set_pull_requests(forge.clone());
+    crate::vault::save_library(&core, "", "prompt", "triage", "", "Sort them.\n", "")
+        .await
+        .unwrap();
+    crate::library_fs::reconcile(&core).await.unwrap();
+    let json = r#"{"action":"contribute.propose","paths":["prompt/triage.md"],"summary":"add a triage prompt","why":"It helps."}"#;
+    let shown = propose(&core, json).await.pending.unwrap().preview;
+    assert!(shown.starts_with("PUBLIC"), "{shown}");
+    assert!(shown.contains("Sort them."), "{shown}");
+    assert!(forge.opened.lock().unwrap().is_empty());
+    let said = apply(&core, json).await;
+    assert!(said.contains("https://example.com/pull/1"), "{said}");
+    assert_eq!(forge.opened.lock().unwrap().len(), 1);
+}

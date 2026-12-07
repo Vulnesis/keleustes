@@ -213,6 +213,32 @@ In the repository, the shipped files other than the agents and crews are in
 `library/`, in this same layout. They are compiled in, so the app works
 without any file, and a test runs each one through its checks.
 
+## Proposing a file to Keleustes
+
+**Propose to Keleustes** in the Files tab, or asking Tune, offers up to ten of
+your files to everyone. It opens a pull request on `Vulnesis/keleustes` that
+adds or replaces the same paths under `library/`.
+
+- The pull request is **public**. You see the repository, the account, the
+  branch, the title, the description and every file whole before it is opened.
+- It uses the GitHub account Keleustes is signed in with. Without push access
+  it goes through your fork, which is created if you have none.
+- Only a version that is in use can be proposed. If a file changes after you
+  reviewed it, review it again.
+- These stop a file: something that looks like a secret, characters that do
+  not show, a path in a home folder, the full name of a private repository
+  Keleustes knows, a hook that carries scripts, and an MCP server with a
+  written-out value in its environment or headers.
+- These are pointed out: the name of one of your hosts, the short name of a
+  private repository, an email address. Other private details are yours to
+  spot.
+- Settings, budgets, keys, `models.yaml` and launch profiles with a custom
+  runtime cannot be proposed.
+
+Once merged and released, recommendation rules, readiness changes, model advice
+and launch profiles become defaults. Other kinds become read-only copies under
+`builtin/` that people can choose to use.
+
 ## Model tiers: models.yaml
 
 `models.yaml` at the top of the folder names the model for each tier. A

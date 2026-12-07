@@ -16,6 +16,7 @@ mod files;
 mod hosts;
 mod installs;
 mod provider;
+mod pulls;
 #[cfg(test)]
 mod tests;
 mod trial;

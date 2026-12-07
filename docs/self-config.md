@@ -19,6 +19,9 @@ It can change:
 - Hooks and MCP servers, in the library and on your hosts
   ([below](#hooks-and-mcp-servers)).
 
+It can also open a pull request, for a repository's Vulnetix policy or to offer
+your files to everyone ([below](#pull-requests)).
+
 It cannot reach keys and secrets, a hook's scripts, the kill switch, which
 hosts there are, or the code. A saved skill, prompt, command or process still
 has to be sent to a host from the Library screen.
@@ -127,6 +130,20 @@ What this cannot do:
 - A removed MCP server stays on the host as a disabled entry.
 - A hook can be replaced, or deleted from the library, but not taken off a host
   from here.
+
+## Pull requests
+
+Apply opens the pull request, as the account Keleustes is signed in with.
+Nothing takes effect until someone merges it on the forge.
+
+- **Policy files**: `.vulnetix/config.yaml` and `.vulnetix/ai-firewall.yaml` in
+  a repository Keleustes manages and you can push to. The proposal shows the
+  diff and the whole file. Tune checks that the file is YAML with named
+  settings and holds no secret; whether the settings are right is checked by
+  the repository's own workflows.
+- **Your library files, to Keleustes**: see
+  [Proposing a file to Keleustes](library.md#proposing-a-file-to-keleustes).
+  This pull request is public.
 
 ## What holds it in
 

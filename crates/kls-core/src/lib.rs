@@ -22,6 +22,7 @@ pub mod audit;
 pub mod belai;
 pub mod board;
 pub mod classify;
+pub mod contribute;
 pub mod control;
 pub mod engine;
 pub mod estimates;
@@ -77,6 +78,8 @@ struct Inner {
     gateway: std::sync::OnceLock<Arc<dyn NodeGateway>>,
     /// The routing queue's host ranking (kls-router), when it runs here.
     placer: std::sync::OnceLock<Arc<dyn gateway::Placer>>,
+    /// Pull requests through the forge plane (kls-forge), when it runs here.
+    pulls: std::sync::OnceLock<Arc<dyn contribute::PullRequests>>,
     /// Ids of events this process emitted, until the tail passes them.
     local_events: std::sync::Mutex<std::collections::HashSet<i64>>,
     /// Set once the tail runs; until then nothing is tracked.
@@ -103,6 +106,7 @@ impl Core {
                 bus,
                 gateway: std::sync::OnceLock::new(),
                 placer: std::sync::OnceLock::new(),
+                pulls: std::sync::OnceLock::new(),
                 local_events: Default::default(),
                 tailing: Default::default(),
                 emit_lock: Default::default(),

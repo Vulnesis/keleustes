@@ -89,6 +89,8 @@ pub fn start(core: &Core) -> Arc<Service> {
     s.spawn_poller();
     // Webhook deliveries, when Settings turns them on (docs/webhooks.md).
     crate::ingress::start(&s);
+    // Pull requests a person opens from Tune or the library.
+    core.set_pull_requests(s.clone());
     // The external kanban binding: forge providers and its tick.
     crate::kanban::start(&s);
     // The roll-up re-captures missed merged pulls through this plane.

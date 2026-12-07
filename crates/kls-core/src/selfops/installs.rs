@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 use super::hosts::{belai_hosts, host, origin};
 use crate::belai::library::manifest_hash;
+use crate::contribute::literal;
 use crate::gateway::{DispatchSpec, LibraryRef};
 use crate::{Core, control, hosts, vault};
 
@@ -114,10 +115,6 @@ async fn holders(core: &Core, kind: &str, name: &str) -> Result<Vec<(Node, bool)
         }
     }
     Ok(out)
-}
-
-fn literal(v: &str) -> bool {
-    v != "vulnetix:cli" && !["env:", "cred:", "vault:"].iter().any(|p| v.starts_with(p))
 }
 
 /// Replaces literal arguments, environment values and header values.

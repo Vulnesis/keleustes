@@ -8,7 +8,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::provider::Target;
-use super::{ACTOR, budgets, files, hosts, installs};
+use super::{ACTOR, budgets, files, hosts, installs, pulls};
 use crate::Core;
 use crate::audit::config;
 
@@ -33,6 +33,7 @@ enum Write {
     Budget(Box<budgets::Change>),
     Host(Box<hosts::Change>),
     Install(Box<installs::Change>),
+    Pull(Box<pulls::Change>),
     Prefer {
         id: String,
         preferred: bool,
@@ -171,6 +172,15 @@ pub async fn run(core: &Core, target: &Target, block: &str) -> Result<Outcome> {
                 }
             }
         }
+        "contribute.propose" => {
+            let (preview, change) = pulls::contribute(core, &v).await?;
+            propose(action, preview, Write::Pull(Box::new(change)))
+        }
+        "policy.read" => read(action, pulls::read_policy(core, &v).await?),
+        "policy.propose" => {
+            let (preview, change) = pulls::propose_policy(core, &v).await?;
+            propose(action, preview, Write::Pull(Box::new(change)))
+        }
         "profiles.list" => {
             crate::llm::providers::ensure_seed_profiles(core).await?;
             let rows: Vec<Value> = store
@@ -263,6 +273,7 @@ impl Pending {
             Write::Budget(change) => change.apply(core).await,
             Write::Host(change) => change.apply(core, typed).await,
             Write::Install(change) => change.apply(core).await,
+            Write::Pull(change) => change.apply(core).await,
             Write::Prefer { id, preferred } => {
                 let mut p = crate::llm::providers::profile(core, id).await?;
                 p.preferred = *preferred;
