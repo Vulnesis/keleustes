@@ -256,6 +256,39 @@ state, version, the sandbox tag, GPU memory, the runtimes found on PATH, each
 server's state with context length and tokens per second, and downloads in
 progress.
 
+### Freeing memory and stopping a broker
+
+| Where | Control | What happens |
+| --- | --- | --- |
+| Machines, Running | **Stop** on a model | `server_stop`: that server ends |
+| Machines | **Free memory**, **Free memory on all** | `server_stop` for every server; the broker stays linked |
+| Machines | **Stop broker** | `broker_stop`: every server ends, then the broker process |
+| Machines, for the broker on this machine | **Start broker** | `kls-broker service start` |
+
+A stop is done only when the server's processes are gone: TERM, a grace period,
+then KILL for the whole process group; a container is stopped and removed, and
+LM Studio is told to unload the model. A server that is still there after 150
+seconds is reported as a failure and stays listed. What was stopped stays off:
+its provider turns off and the broker forgets the server, so a restart or a
+login does not load it again.
+
+A person may use these while the kill switch is on, because they only turn
+things off. A plan or a workflow may not, and starting is still refused.
+
+A broker that Keleustes revokes stops its servers, forgets them and exits, also
+when it was revoked while offline and learns it on its next dial. A broker on
+this machine that is not linked here is shown as **This machine** and can be
+stopped.
+
+`systemctl --user stop kls-broker`, `kls-broker service stop` and Ctrl-C also
+end the servers, but the broker loads the same models when it next starts. Use
+`kls-broker service stop --forget` to prevent that. A service installed by an
+older version keeps its shorter stop timeout until `kls-broker service install`
+is run again.
+
+On the command line: `keleustes llm free <broker>` and
+`keleustes llm stop-broker <broker>`.
+
 A broker certificate can call `Node.Link`, `Host.*`, `Sessions.Audit` and
 `Broker.*` only. A belai host's certificate cannot call `Broker.*`. Brokers
 take no dispatch and are not listed in New session.

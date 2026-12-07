@@ -79,6 +79,7 @@ pub fn systemd_unit(exe: &str, data: &str, listen: &str) -> String {
          ExecStart={exe} --data {data} run --listen {listen}\n\
          Restart=on-failure\n\
          RestartSec=5\n\
+         TimeoutStopSec=180\n\
          \n\
          [Install]\n\
          WantedBy=default.target\n"
@@ -104,7 +105,8 @@ pub fn launchd_plist(exe: &str, data: &str, listen: &str) -> String {
     <string>{listen}</string>
   </array>
   <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ExitTimeOut</key><integer>180</integer>
   <key>StandardOutPath</key><string>{log}</string>
   <key>StandardErrorPath</key><string>{log}</string>
 </dict>
@@ -211,6 +213,54 @@ impl Manager<'_> {
         Ok(file)
     }
 
+    /// The installed definition, or why there is none to start or stop.
+    fn installed(&self) -> Result<PathBuf> {
+        match self.file() {
+            None => bail!("kls-broker service runs on Linux (systemd) and macOS (launchd)"),
+            Some(f) if !f.exists() => bail!("no service is installed: kls-broker service install"),
+            Some(f) => Ok(f),
+        }
+    }
+
+    pub fn start(&self) -> Result<()> {
+        let f = self.installed()?;
+        let ok = match self.os {
+            "linux" => self.run.run("systemctl", &["--user", "start", UNIT])?,
+            // Loaded, though its process may have ended.
+            _ if self.state() == State::Active => self.run.run(
+                "launchctl",
+                &["kickstart", &format!("{}/{LABEL}", self.domain())],
+            )?,
+            _ => self.run.run(
+                "launchctl",
+                &["bootstrap", &self.domain(), &f.to_string_lossy()],
+            )?,
+        };
+        if !ok {
+            bail!("the service manager did not start {UNIT}");
+        }
+        Ok(())
+    }
+
+    /// Stops the broker and, through its TERM handler, its model servers.
+    pub fn stop(&self) -> Result<()> {
+        self.installed()?;
+        if self.state() != State::Active {
+            return Ok(());
+        }
+        let ok = match self.os {
+            "linux" => self.run.run("systemctl", &["--user", "stop", UNIT])?,
+            _ => self.run.run(
+                "launchctl",
+                &["bootout", &format!("{}/{LABEL}", self.domain())],
+            )?,
+        };
+        if !ok {
+            bail!("the service manager did not stop {UNIT}");
+        }
+        Ok(())
+    }
+
     pub fn uninstall(&self) -> Result<()> {
         let Some(file) = self.file() else {
             bail!("kls-broker service runs on Linux (systemd) and macOS (launchd)");
@@ -257,6 +307,32 @@ impl Manager<'_> {
             Ok(true) => State::Active,
             _ => State::Inactive,
         }
+    }
+}
+
+/// Unloads this process's own launchd agent before a wanted exit. An agent
+/// installed before `SuccessfulExit` was set would be started again, and a
+/// loaded agent that exited would block the next `service start`. Nothing to
+/// do elsewhere: systemd leaves a clean exit alone.
+pub fn leave_launchd() {
+    if !std::env::var("XPC_SERVICE_NAME").is_ok_and(|n| n == LABEL) {
+        return;
+    }
+    let target = format!("{}/{LABEL}", this_host(&Exec).domain());
+    let Ok(mut c) = Command::new("launchctl")
+        .args(["bootout", &target])
+        .stdin(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    // bootout may itself wait for this process to end: give it time to ask,
+    // not to finish.
+    for _ in 0..30 {
+        if !matches!(c.try_wait(), Ok(None)) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
 
@@ -326,6 +402,59 @@ mod tests {
                 "systemctl --user daemon-reload",
             ]
         );
+    }
+
+    #[test]
+    fn start_and_stop_need_an_installed_service() {
+        let mac = format!("gui/501/{LABEL}");
+        for (os, want) in [
+            (
+                "linux",
+                vec![
+                    "systemctl --user start kls-broker.service".to_string(),
+                    "systemctl --user --quiet is-active kls-broker.service".into(),
+                    "systemctl --user stop kls-broker.service".into(),
+                ],
+            ),
+            (
+                "macos",
+                vec![
+                    format!("launchctl print {mac}"),
+                    format!("launchctl kickstart {mac}"),
+                    format!("launchctl print {mac}"),
+                    format!("launchctl bootout {mac}"),
+                ],
+            ),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let fake = Fake(Mutex::new(Vec::new()), true);
+            let m = Manager {
+                os,
+                home: d.path().to_path_buf(),
+                uid: 501,
+                run: &fake,
+            };
+            assert!(m.start().is_err());
+            assert!(m.stop().is_err());
+            assert!(fake.0.lock().unwrap().is_empty(), "nothing ran");
+            m.install(Path::new("/x/kls-broker"), Path::new("/d"), "127.0.0.1:1")
+                .unwrap();
+            fake.0.lock().unwrap().clear();
+            m.start().unwrap();
+            m.stop().unwrap();
+            assert_eq!(*fake.0.lock().unwrap(), want);
+        }
+    }
+
+    /// A wanted exit must not bring the broker and its models back, and the
+    /// service manager must outwait the slowest server.
+    #[test]
+    fn definitions_leave_a_clean_exit_alone() {
+        let u = systemd_unit("/x", "/d", "127.0.0.1:1");
+        assert!(u.contains("Restart=on-failure\n") && u.contains("TimeoutStopSec=180\n"));
+        let p = launchd_plist("/x", "/d", "127.0.0.1:1");
+        assert!(p.contains("<key>SuccessfulExit</key><false/>"));
+        assert!(p.contains("<key>ExitTimeOut</key><integer>180</integer>"));
     }
 
     #[test]

@@ -64,6 +64,56 @@ pub fn enroll(exe: &Path, token: &str) -> Result<String> {
     ))
 }
 
+/// The broker installed on this machine, as `kls-broker status` tells it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Local {
+    pub exe: PathBuf,
+    /// Empty when it has not joined.
+    pub node_id: String,
+    /// Its service is running.
+    pub active: bool,
+    /// A service is installed, running or not.
+    pub installed: bool,
+}
+
+/// Asks the broker at `exe` for its join and its service.
+pub fn status(exe: &Path) -> Result<Local> {
+    let out = run(exe, &["status", "--json"])?;
+    // `launchctl print` writes to the same output first.
+    let last = out.lines().rev().find(|l| !l.trim().is_empty());
+    let v: serde_json::Value =
+        serde_json::from_str(last.unwrap_or("")).context("kls-broker status")?;
+    let service = v["service"].as_str().unwrap_or("");
+    Ok(Local {
+        exe: exe.into(),
+        node_id: v["node_id"].as_str().unwrap_or("").into(),
+        active: service == "active",
+        installed: matches!(service, "active" | "inactive"),
+    })
+}
+
+/// Stops its service and model servers, and has it forget those servers so
+/// the next start loads nothing.
+pub fn stop(exe: &Path) -> Result<()> {
+    run(exe, &["service", "stop", "--forget"]).map(|_| ())
+}
+
+pub fn start(exe: &Path) -> Result<()> {
+    run(exe, &["service", "start"]).map(|_| ())
+}
+
+fn run(exe: &Path, args: &[&str]) -> Result<String> {
+    let o = Command::new(exe)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("start {}", exe.display()))?;
+    if !o.status.success() {
+        bail!("kls-broker {}: {}", args.join(" "), first_line(&o.stderr));
+    }
+    Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
 fn first_line(b: &[u8]) -> String {
     String::from_utf8_lossy(b)
         .lines()
@@ -101,5 +151,33 @@ mod tests {
         assert_eq!(log, "argv: join\nkls1.abc\nargv: service install\n");
         assert!(enroll(&exe, "kls1.a b").is_err());
         assert!(enroll(&exe, "nope").is_err());
+    }
+
+    #[test]
+    fn status_reads_the_last_line_and_stop_forgets_the_servers() {
+        let d = tempfile::tempdir().unwrap();
+        let log = d.path().join("log");
+        let exe = d.path().join("kls-broker");
+        std::fs::write(
+            &exe,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> {}\nif [ \"$1\" = status ]; then echo 'gui/501 = {{'; echo '{{\"node_id\":\"b1\",\"service\":\"active\"}}'; fi\nif [ \"$2\" = start ]; then echo 'no service' >&2; exit 1; fi\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let l = status(&exe).unwrap();
+        assert_eq!(
+            (l.node_id.as_str(), l.active, l.installed),
+            ("b1", true, true)
+        );
+        stop(&exe).unwrap();
+        let e = start(&exe).unwrap_err().to_string();
+        assert_eq!(e, "kls-broker service start: no service");
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "status --json\nservice stop --forget\nservice start\n"
+        );
     }
 }

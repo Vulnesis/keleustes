@@ -827,7 +827,7 @@ CREATE TABLE host_plan_runs (id TEXT PRIMARY KEY, plan_id TEXT NOT NULL, plan_ve
 
 **`kls-core/src/host.rs`** (new):
 - `request_action(node, kind, params, dry_run, origin) -> ActionId` checks, in this order:
-  1. kill switch
+  1. kill switch (a person's `server_stop` and `broker_stop` pass: they only turn model servers and brokers off)
   2. A2A
   3. node online
   4. the kind is listed in `host_actions`
@@ -953,7 +953,7 @@ This extends `justfile:31-38`. It runs `belai/e2e/keleustes_test.go`-style tests
 6. **Config:** `config_set agents.max_workers=2`. `settings.json` changes, and a stale `if_match` is refused.
 7. **Repos:** clone a local bare repo exposed as a forge fixture, then trust it. The inventory shows it with owner and name.
 8. **belai upgrade:** direct install from a local release fixture with `checksums.txt`. The link comes back with the new version. A bad checksum is refused.
-9. **Rules:** with the kill switch on, every mutating kind is refused on both sides, and the audit chain verifies with all `host.action.*` entries.
+9. **Rules:** with the kill switch on, every mutating kind except a person's `server_stop` and `broker_stop` is refused on both sides, and the audit chain verifies with all `host.action.*` entries.
 
 ### 8.3 Manual (release checklist)
 

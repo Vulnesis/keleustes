@@ -34,8 +34,14 @@ pub fn audit_stream(node_id: &str) -> String {
     )
 }
 
-/// Runs until `Revoked` or the process ends.
-pub async fn run(b: Arc<Broker>, joined: Joined, proxy: Proxy, logq: LogQueue) -> Result<()> {
+/// What Keleustes answers a node it no longer knows as joined. Said when a
+/// revoked node dials again, so one revoked while offline learns it too.
+fn says_revoked(s: &tonic::Status) -> bool {
+    s.code() == tonic::Code::PermissionDenied && s.message() == "node revoked"
+}
+
+/// Runs until Keleustes revokes this broker, and returns its reason.
+pub async fn run(b: Arc<Broker>, joined: Joined, proxy: Proxy, logq: LogQueue) -> String {
     let logq = Arc::new(tokio::sync::Mutex::new(logq));
     let mut backoff = Duration::from_secs(1);
     let mut seen: HashSet<String> = HashSet::new();
@@ -47,9 +53,9 @@ pub async fn run(b: Arc<Broker>, joined: Joined, proxy: Proxy, logq: LogQueue) -
                 tracing::info!("linked to {}", joined.node.server_name);
                 let out = session(&b, &joined, ch, &proxy, &logq, &mut seen, &readiness).await;
                 match out {
-                    Ok(Ended::Revoked(r)) => {
-                        tracing::error!("Keleustes revoked this broker: {r}");
-                        return Err(anyhow!("revoked: {r}"));
+                    Ok(Ended::Revoked(r)) => return r,
+                    Err(e) if e.downcast_ref().is_some_and(says_revoked) => {
+                        return "node revoked".into();
                     }
                     Ok(Ended::Closed) => tracing::warn!("link closed"),
                     Err(e) => tracing::warn!("link: {e:#}"),
@@ -273,7 +279,7 @@ async fn session(
                     _ => {}
                 },
                 Ok(None) => break Ok(Ended::Closed),
-                Err(e) => break Err(anyhow!("link: {}", e.message())),
+                Err(e) => break Err(anyhow::Error::new(e).context("link")),
             },
             a = actions.message() => match a {
                 Ok(Some(a)) => {
@@ -283,7 +289,7 @@ async fn session(
                     }
                 }
                 Ok(None) => break Ok(Ended::Closed),
-                Err(e) => break Err(anyhow!("actions: {}", e.message())),
+                Err(e) => break Err(anyhow::Error::new(e).context("actions")),
             },
             r = &mut log_task => {
                 break match r { Ok(r) => r.map(|_| Ended::Closed), Err(e) => Err(anyhow!("logs task: {e}")) };

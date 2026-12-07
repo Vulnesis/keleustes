@@ -118,6 +118,15 @@ enum ServiceCmd {
         #[arg(long, default_value = "127.0.0.1:18090")]
         listen: String,
     },
+    /// Start the installed service.
+    Start,
+    /// Stop the service and its model servers. It starts again at the next
+    /// login.
+    Stop {
+        /// Do not load the same models when it starts again.
+        #[arg(long)]
+        forget: bool,
+    },
     /// Stop the service and remove its definition.
     Uninstall,
     /// Print the service state.
@@ -184,6 +193,7 @@ async fn build(paths: Paths) -> Result<Built> {
         downloads: Mutex::new(HashMap::new()),
         specs: Mutex::new(HashMap::new()),
         proxy_url: Mutex::new(String::new()),
+        quit: tokio::sync::Notify::new(),
         hub_base: download::HF_BASE.into(),
     });
     let _ = broker
@@ -233,7 +243,10 @@ async fn serve_proxy(
 }
 
 async fn shutdown(b: &Arc<Broker>) {
-    b.sup.stop_all().await;
+    let (_, left) = b.sup.close().await;
+    if !left.is_empty() {
+        tracing::error!("still running: {}", left.join(", "));
+    }
 }
 
 /// Ctrl-C, or the TERM that `systemctl stop`, launchd and `kill` send. Without
@@ -350,6 +363,17 @@ pub async fn main() -> Result<()> {
                         eprintln!("To keep it running after you log out: loginctl enable-linger");
                     }
                 }
+                ServiceCmd::Start => {
+                    m.start()?;
+                    println!("started");
+                }
+                ServiceCmd::Stop { forget } => {
+                    m.stop()?;
+                    if forget && paths.servers().exists() {
+                        identity::write_private(&paths.servers(), b"[]")?;
+                    }
+                    println!("stopped");
+                }
                 ServiceCmd::Uninstall => {
                     m.uninstall()?;
                     println!("removed");
@@ -449,7 +473,18 @@ pub async fn main() -> Result<()> {
                 }
             }
             tokio::select! {
-                r = link::run(b.clone(), joined, p, built.queue) => { shutdown(&b).await; r?; }
+                // Only a revocation ends the link. The exit is clean: a
+                // failure would have systemd start the broker, and its
+                // models, again.
+                why = link::run(b.clone(), joined, p, built.queue) => {
+                    tracing::error!("Keleustes revoked this broker ({why}); stopping its servers");
+                    actions::release(&b).await;
+                    kls_broker::service::leave_launchd();
+                }
+                _ = b.quit.notified() => {
+                    tracing::info!("stopped by Keleustes");
+                    kls_broker::service::leave_launchd();
+                }
                 _ = stop_signal() => { shutdown(&b).await; }
             }
         }

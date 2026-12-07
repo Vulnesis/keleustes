@@ -43,19 +43,23 @@ impl Class {
 }
 
 /// The closed list. Keleustes's `hosts::KINDS` carries the same entries.
-pub const KINDS: [(&str, Class); 11] = [
+pub const KINDS: [(&str, Class); 12] = [
     ("card_fetch", Class::Read),
     ("log_bundle", Class::Read),
     ("model_remove", Class::Config),
     ("server_start", Class::Config),
     ("server_stop", Class::Config),
     ("server_restart", Class::Config),
+    ("broker_stop", Class::Config),
     ("profile_switch", Class::Config),
     ("key_rotate", Class::Config),
     ("model_pull", Class::Provision),
     ("runtime_install", Class::Provision),
     ("broker_upgrade", Class::Provision),
 ];
+
+/// How long a stopped broker stays linked to report that it stopped.
+const LAST_WORDS: Duration = Duration::from_secs(2);
 
 pub fn class_of(kind: &str) -> Option<Class> {
     KINDS.iter().find(|(k, _)| *k == kind).map(|(_, c)| *c)
@@ -201,6 +205,7 @@ pub async fn run(b: Arc<Broker>, a: pb::HostAction, tx: mpsc::Sender<pb::HostAct
         b.logs.redact(t);
     }
     let res = dispatch(&b, &a, class, token.clone(), &mut up).await;
+    let quit = a.kind == "broker_stop" && !a.dry_run;
     if let Some(t) = &token {
         b.logs.unredact(t);
     }
@@ -246,6 +251,22 @@ pub async fn run(b: Arc<Broker>, a: pb::HostAction, tx: mpsc::Sender<pb::HostAct
             .await;
         }
     }
+    if quit {
+        // The link task sends the result above and the now empty status
+        // frame before the process ends.
+        tokio::time::sleep(LAST_WORDS).await;
+        b.quit.notify_one();
+    }
+}
+
+/// Stops every server and forgets them, so a later start of the broker does
+/// not load their models again. Returns the providers stopped and the ones
+/// still running.
+pub async fn release(b: &Broker) -> (Vec<String>, Vec<String>) {
+    let r = b.sup.close().await;
+    b.specs.lock().unwrap().clear();
+    save_specs(b);
+    r
 }
 
 pub enum Done {
@@ -398,9 +419,24 @@ async fn dispatch(
             let stopped = b.sup.stop(&provider).await;
             b.specs.lock().unwrap().remove(&provider);
             save_specs(b);
+            if stopped == Some(false) {
+                bail!("the server for {provider} is still running");
+            }
             Ok(Done::Result(
-                json!({"provider_id": provider, "stopped": stopped}),
+                json!({"provider_id": provider, "stopped": stopped.is_some()}),
             ))
+        }
+        // Every model out of memory, then the process ends (`run` below).
+        "broker_stop" => {
+            if a.dry_run {
+                let ids: Vec<String> = b.sup.all().iter().map(|s| s.provider_id.clone()).collect();
+                return Ok(Done::Preview(json!({ "stop": ids })));
+            }
+            let (stopped, left) = release(b).await;
+            if !left.is_empty() {
+                up.line(format!("still running: {}", left.join(", ")));
+            }
+            Ok(Done::Result(json!({"stopped": stopped, "left": left})))
         }
         "server_restart" => {
             let provider = checked_provider(param(a, "provider_id"))?.to_string();

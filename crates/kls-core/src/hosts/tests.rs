@@ -169,8 +169,9 @@ async fn kill_switch_refuses_every_change_and_audits() {
     for (kind, class) in KINDS {
         let r = req(kind, Origin::owner("products"));
         let res = request_action(&t.core, r).await;
-        if class == Class::Read {
-            // O3: a person's click may still read, audited as stopped.
+        if class == Class::Read || RELEASE_KINDS.contains(&kind) {
+            // O3: a person's click may still read, and may turn model servers
+            // and brokers off, audited as stopped.
             let row = res.unwrap_or_else(|e| panic!("{kind}: {e}"));
             assert_eq!(row.state, "queued");
         } else {
@@ -184,10 +185,18 @@ async fn kill_switch_refuses_every_change_and_audits() {
     auto.origin.plan_id = "p1".into();
     let e = request_action(&t.core, auto).await.unwrap_err();
     assert_eq!(refusal_of(&e).unwrap().code(), "kill_switch");
+    // So is an automatic release.
+    for kind in RELEASE_KINDS {
+        let mut auto = req(kind, Origin::owner("x"));
+        auto.origin.surface = "plan:p1".into();
+        auto.origin.plan_id = "p1".into();
+        let e = request_action(&t.core, auto).await.unwrap_err();
+        assert_eq!(refusal_of(&e).unwrap().code(), "kill_switch", "{kind}");
+    }
 
     let entries = ledger(&t.core).await;
     for (kind, class) in KINDS {
-        if class.mutating() {
+        if class.mutating() && !RELEASE_KINDS.contains(&kind) {
             assert!(
                 entries
                     .iter()
@@ -232,6 +241,13 @@ async fn queued_action_refused_at_delivery_after_stop() {
     assert!(
         may_deliver(&t.core, &read).await.unwrap(),
         "clicked read leaves"
+    );
+    let off = request_action(&t.core, req("broker_stop", Origin::owner("llm")))
+        .await
+        .unwrap();
+    assert!(
+        may_deliver(&t.core, &off).await.unwrap(),
+        "clicked release leaves"
     );
     assert!(
         ledger(&t.core)

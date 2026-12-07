@@ -116,6 +116,8 @@ pub struct Broker {
     /// The last spec per provider, for restart and key rotation.
     pub specs: Mutex<HashMap<String, supervisor::ServerSpec>>,
     pub proxy_url: Mutex<String>,
+    /// Notified when Keleustes stopped this broker.
+    pub quit: tokio::sync::Notify,
     pub hub_base: String,
 }
 

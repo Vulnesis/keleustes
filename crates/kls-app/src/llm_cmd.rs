@@ -7,9 +7,9 @@ use anyhow::Result;
 use clap::Subcommand;
 use kls_core::Core;
 use kls_core::hosts::Origin;
-use kls_core::llm::models;
 use kls_core::llm::models::ModelCard;
 use kls_core::llm::providers::{self, ProviderInput};
+use kls_core::llm::{local, models, power};
 use serde_json::json;
 use std::time::Duration;
 
@@ -75,6 +75,17 @@ pub enum LlmCmd {
     Enable { id: String },
     /// Stop the provider's server.
     Disable { id: String },
+    /// Stop every model server on a broker and free its memory; the broker
+    /// stays linked.
+    Free {
+        /// Broker node id or name.
+        broker: String,
+    },
+    /// Stop a broker: its model servers, then its process.
+    StopBroker {
+        /// Broker node id or name.
+        broker: String,
+    },
     /// Switch the provider to another launch profile of the same model.
     Switch { id: String, profile: String },
     /// Offer the provider to belai hosts (on) or stop offering it (off).
@@ -209,6 +220,16 @@ pub async fn run(core: &Core, cmd: &LlmCmd) -> Result<i32> {
         }
         LlmCmd::Enable { id } => out(json!({ "action": providers::enable(core, id).await?.id })),
         LlmCmd::Disable { id } => out(json!({ "action": providers::disable(core, id).await?.id })),
+        LlmCmd::Free { broker } => {
+            let node = broker_id(core, broker).await?;
+            out(json!({ "broker": node, "stopping": power::free(core, &node).await? }))
+        }
+        LlmCmd::StopBroker { broker } => {
+            let node = broker_id(core, broker).await?;
+            let here = local::find().and_then(|e| local::status(&e).ok());
+            power::stop_broker(core, &node, here).await?;
+            out(json!({ "broker": node, "stopping": true }))
+        }
         LlmCmd::Switch { id, profile } => out(
             json!({ "action": providers::switch_profile(core, id, profile).await?.map(|r| r.id) }),
         ),

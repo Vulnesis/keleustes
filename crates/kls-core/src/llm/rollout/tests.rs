@@ -287,3 +287,51 @@ async fn built_ins_follow_the_release_and_overrides_do_not() {
     assert_eq!(providers::ensure_seed_profiles(&t.core).await.unwrap(), 0);
     assert_eq!(t.own().await, "8192");
 }
+
+async fn kinds_sent(t: &T) -> Vec<String> {
+    let mut k: Vec<String> = t
+        .core
+        .store()
+        .host_actions("b1", 50)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.state == "queued")
+        .map(|a| a.kind)
+        .collect();
+    k.sort();
+    k
+}
+
+#[tokio::test]
+async fn freeing_a_broker_stops_every_server_under_the_kill_switch() {
+    let t = T::new().await;
+    // A server whose provider is gone is in the broker's frame only.
+    let s = BrokerStatus {
+        servers: vec![ModelServer {
+            provider_id: "orphan".into(),
+            state: "ready".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    t.core.broker_status_apply("b1", s).await.unwrap();
+    crate::control::stop(&t.core, "incident").await.unwrap();
+    assert_eq!(super::super::power::free(&t.core, "b1").await.unwrap(), 2);
+    assert_eq!(kinds_sent(&t).await, ["server_stop", "server_stop"]);
+    let p = t.core.store().llm_provider("gemma").await.unwrap().unwrap();
+    assert!(!p.enabled);
+    // Turning it on again is still refused.
+    assert!(providers::enable(&t.core, "gemma").await.is_err());
+}
+
+#[tokio::test]
+async fn stopping_a_broker_turns_its_providers_off() {
+    let t = T::new().await;
+    super::super::power::stop_broker(&t.core, "b1", None)
+        .await
+        .unwrap();
+    assert_eq!(kinds_sent(&t).await, ["broker_stop"]);
+    let p = t.core.store().llm_provider("gemma").await.unwrap().unwrap();
+    assert!(!p.enabled);
+}

@@ -260,7 +260,7 @@ impl Screen {
             Step::Variant => self.variant_ui(ui, model, data),
             Step::Machines => {
                 self.minted_panel(ui, model, data);
-                self.brokers_ui(ui, data);
+                self.brokers_ui(ui, model, data);
                 ui.add_space(12.0);
                 self.library_ui(ui, model, data);
             }
@@ -271,7 +271,7 @@ impl Screen {
                     self.wizard_ui(ui, model, data);
                 }
             }
-            Step::Running => self.running_ui(ui, data),
+            Step::Running => self.running_ui(ui, model, data),
             Step::Routing => {
                 self.key_panel(ui);
                 self.providers_ui(ui, model, data);
@@ -1320,7 +1320,7 @@ impl Screen {
         }
     }
 
-    fn running_ui(&mut self, ui: &mut egui::Ui, data: &Data) {
+    fn running_ui(&mut self, ui: &mut egui::Ui, model: &Model, data: &Data) {
         let p = palette(ui.ctx());
         if self.log_node.lock().unwrap().0.is_empty()
             && let Some(b) = data
@@ -1384,7 +1384,7 @@ impl Screen {
             ui.add_space(12.0);
         }
         for (b, s) in &servers {
-            let color = super::server_color(&p, &s.state);
+            let (state, color) = super::server_state(&p, b.online, &s.state);
             kit::section(
                 ui,
                 icons::PULSE,
@@ -1394,7 +1394,8 @@ impl Screen {
                     if s.sandboxed {
                         kit::chip(ui, &icons::label(icons::SHIELD_CHECK, "sandbox"), p.cyan);
                     }
-                    kit::chip(ui, &format!("● {}", s.state), color);
+                    kit::chip(ui, &format!("● {state}"), color);
+                    self.stop_model_button(ui, model, b, &s.provider_id);
                 },
                 |ui| {
                     ui.label(

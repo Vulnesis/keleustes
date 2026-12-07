@@ -241,18 +241,13 @@ pub async fn enable(core: &Core, id: &str) -> Result<HostActionRow> {
 
 /// Asks the broker to stop the provider's server.
 pub async fn disable(core: &Core, id: &str) -> Result<HostActionRow> {
-    let mut p = get(core, id).await?;
+    let p = get(core, id).await?;
     let row = request_action(
         core,
         ActionRequest::new(&p.node_id, "server_stop", origin()).param("provider_id", &p.id),
     )
     .await?;
-    p.enabled = false;
-    p.updated_at = kls_store::now_ms();
-    core.store().upsert_llm_provider(&p).await?;
-    rollout::stopped(core, id).await?;
-    core.emit(kinds::PROVIDER_DISABLED, id, &json!({ "action": row.id }))
-        .await?;
+    super::power::mark_off(core, p, &row.id).await?;
     Ok(row)
 }
 

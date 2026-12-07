@@ -152,7 +152,7 @@ impl Level {
 pub const SESSION_DELETE: &str = "session_delete";
 
 /// The closed list of host action kinds and their class.
-pub const KINDS: [(&str, Class); 34] = [
+pub const KINDS: [(&str, Class); 35] = [
     ("inventory_refresh", Class::Read),
     ("native_rescan", Class::Read),
     ("product_probe", Class::Read),
@@ -183,6 +183,7 @@ pub const KINDS: [(&str, Class); 34] = [
     ("server_start", Class::Config),
     ("server_stop", Class::Config),
     ("server_restart", Class::Config),
+    ("broker_stop", Class::Config),
     ("profile_switch", Class::Config),
     ("key_rotate", Class::Config),
     ("model_pull", Class::Provision),
@@ -193,6 +194,18 @@ pub const KINDS: [(&str, Class); 34] = [
 
 pub fn class_of(kind: &str) -> Option<Class> {
     KINDS.iter().find(|(k, _)| *k == kind).map(|(_, c)| *c)
+}
+
+/// Kinds that only turn something off and free its memory. A person's click
+/// may send them while the kill switch is on or a maintenance window holds
+/// changes: they start no work, so refusing them would only keep models
+/// loaded on a stopped factory.
+pub const RELEASE_KINDS: [&str; 2] = ["server_stop", "broker_stop"];
+
+/// Whether the kill switch applies to this kind from this origin: to every
+/// change except a clicked release, and to anything automatic.
+fn kill_switch_applies(kind: &str, class: Class, origin: &Origin) -> bool {
+    !origin.is_click() || (class.mutating() && !RELEASE_KINDS.contains(&kind))
 }
 
 /// Whether `kind` names a host action. `Fleet.Request` (agents and peer
@@ -1131,10 +1144,10 @@ pub async fn request_action(core: &Core, mut req: ActionRequest) -> Result<HostA
         return Err(refuse(core, &req, cls, Refusal::NotConsole, "").await);
     }
 
-    // 1. Kill switch (rule 3; decision O3 for reads).
+    // 1. Kill switch (rule 3; decision O3 for reads, and releases).
     let st = control::state(core).await?;
     let mode = control_word(st.mode);
-    if class.mutating() || !req.origin.is_click() {
+    if kill_switch_applies(&req.kind, class, &req.origin) {
         // Emits the audited factory.refused event when it blocks, and holds
         // changes inside a maintenance window (the switch itself off).
         if let Err(e) = control::check(core, "provision", &req.node_id, &req.origin.label()).await {
@@ -1362,7 +1375,7 @@ pub async fn may_deliver(core: &Core, row: &HostActionRow) -> Result<bool> {
         return Ok(true);
     }
     let class = row.class_enum().unwrap_or(Class::Shell);
-    if !class.mutating() && row.origin().is_click() {
+    if !kill_switch_applies(&row.kind, class, &row.origin()) {
         return Ok(true);
     }
     let mode = control_word(st.mode);

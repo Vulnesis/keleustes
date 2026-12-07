@@ -25,6 +25,8 @@ use std::sync::{Arc, Mutex};
 #[path = "models_flow.rs"]
 mod flow;
 pub use flow::{Step, set_step, step};
+#[path = "models_power.rs"]
+mod power;
 
 pub const READY: bool = true;
 
@@ -97,6 +99,9 @@ pub struct Screen {
     local: Arc<Mutex<Option<Result<String, String>>>>,
     library: Library,
     flow: flow::Flow,
+    /// The broker on this machine, if one is installed.
+    here: Loader<Option<kls_core::llm::local::Local>>,
+    ask: Option<power::Ask>,
 }
 
 impl Screen {
@@ -176,6 +181,8 @@ impl Screen {
             local: Arc::default(),
             library: Library::default(),
             flow: flow::Flow::default(),
+            here: Loader::new(model, &["node.", "host.action.finished"], |_| power::here()),
+            ask: None,
         }
     }
 
@@ -225,6 +232,7 @@ impl Screen {
                 }
                 self.flow_ui(ui, model, &data);
             });
+        self.power_dialog(ui.ctx(), model);
     }
 
     fn minted_panel(&mut self, ui: &mut egui::Ui, model: &Model, data: &Data) {
@@ -358,7 +366,7 @@ impl Screen {
         ui.add_space(12.0);
     }
 
-    fn brokers_ui(&mut self, ui: &mut egui::Ui, data: &Data) {
+    fn brokers_ui(&mut self, ui: &mut egui::Ui, model: &Model, data: &Data) {
         let p = palette(ui.ctx());
         kit::section(
             ui,
@@ -367,6 +375,8 @@ impl Screen {
             false,
             |_| {},
             |ui| {
+                self.free_all_button(ui, data);
+                self.unlisted_ui(ui, data);
                 if data.brokers.is_empty() {
                     kit::empty(
                         ui,
@@ -402,6 +412,7 @@ impl Screen {
                                 *self.log_node.lock().unwrap() = (b.id.clone(), String::new());
                                 self.logs.reload();
                             }
+                            self.broker_buttons(ui, model, b);
                         });
                         for g in &b.status.gpus {
                             ui.horizontal(|ui| {
@@ -445,7 +456,11 @@ impl Screen {
                                 } else {
                                     s.state.clone()
                                 };
-                                kit::chip(ui, &state, server_color(&p, &s.state));
+                                let (text, color) = match b.online {
+                                    true => (state, server_color(&p, &s.state)),
+                                    false => server_state(&p, false, &s.state),
+                                };
+                                kit::chip(ui, &text, color);
                                 ui.label(RichText::new(&s.provider_id).strong());
                                 ui.label(
                                     RichText::new(format!(
@@ -472,6 +487,7 @@ impl Screen {
                                 if !s.last_error_class.is_empty() {
                                     kit::chip(ui, &s.last_error_class, p.red);
                                 }
+                                self.stop_model_button(ui, model, b, &s.provider_id);
                             });
                         }
                         for d in b.status.downloads.iter().filter(|d| d.state != "done") {
@@ -842,6 +858,16 @@ impl Screen {
                 }
             },
         );
+    }
+}
+
+/// A server's state and its colour. An offline broker's last frame says what
+/// ran then, not what holds memory now.
+fn server_state(p: &crate::theme::Palette, online: bool, state: &str) -> (String, egui::Color32) {
+    if online {
+        (state.into(), server_color(p, state))
+    } else {
+        (format!("last seen {state}"), p.muted)
     }
 }
 
