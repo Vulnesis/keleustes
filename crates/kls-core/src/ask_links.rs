@@ -69,7 +69,7 @@ pub fn repo_key(repo: &str) -> Option<String> {
 
 /// The question a session waits on: the structured ask, or the id of a
 /// free-text question from an older host.
-async fn pending(core: &Core, session_id: &str) -> Result<Option<PendingAsk>> {
+pub async fn pending(core: &Core, session_id: &str) -> Result<Option<PendingAsk>> {
     let s = core.store();
     if let Some(a) = s
         .session_extras(session_id)
@@ -261,48 +261,55 @@ pub async fn on_comment(core: &Core, data: &Value) -> Result<usize> {
     }
     let mut n = 0;
     for l in links {
-        let Some(ask) = pending(core, &l.session_id)
-            .await?
-            .filter(|a| a.id == l.ask_id)
-        else {
-            // The question was answered elsewhere: the link is done.
-            core.store()
-                .mark_ask_answered(&l.session_id, &l.ask_id)
-                .await?;
-            continue;
-        };
-        let origin = format!("github:{author}");
-        if crate::control::check(core, "prompt", &l.session_id, &origin)
-            .await
-            .is_err()
-        {
-            continue;
-        }
-        let url = match s("url") {
+        let at = match s("url") {
             "" => l.url.as_str(),
             u => u,
         };
-        core.queue_inbox(&l.session_id, answer_of(&ask, author, url, body))
-            .await?;
-        core.store()
-            .mark_ask_answered(&l.session_id, &l.ask_id)
-            .await?;
-        audit(
-            core,
-            format!("{author} answered a question on {}", l.url),
-            json!({ "session": l.session_id, "ask": l.ask_id }),
-            json!({ "author": author, "comment": url, "outcome": "answered" }),
-        )
-        .await?;
-        core.emit(
-            ANSWERED,
-            &l.session_id,
-            &json!({ "ask": l.ask_id, "url": url, "author": author }),
-        )
-        .await?;
-        n += 1;
+        match answer(core, &l.session_id, &l.ask_id, author, "github", at, body).await {
+            Ok(answered) => n += usize::from(answered),
+            Err(e) if crate::control::is_blocked(&e) => continue,
+            Err(e) => return Err(e),
+        }
     }
     Ok(n)
+}
+
+/// Answers the question `ask_id` with what `author`, already trusted by the
+/// caller, wrote at `at` (a comment's URL, or "Slack"). False when the
+/// session no longer waits on it.
+pub async fn answer(
+    core: &Core,
+    session_id: &str,
+    ask_id: &str,
+    author: &str,
+    via: &str,
+    at: &str,
+    body: &str,
+) -> Result<bool> {
+    let Some(ask) = pending(core, session_id).await?.filter(|a| a.id == ask_id) else {
+        // Answered elsewhere: its link is done.
+        core.store().mark_ask_answered(session_id, ask_id).await?;
+        return Ok(false);
+    };
+    let origin = format!("{via}:{author}");
+    crate::control::check(core, "prompt", session_id, &origin).await?;
+    core.queue_inbox(session_id, answer_of(&ask, author, at, body))
+        .await?;
+    core.store().mark_ask_answered(session_id, ask_id).await?;
+    audit(
+        core,
+        format!("{author} answered a question on {at}"),
+        json!({ "session": session_id, "ask": ask_id }),
+        json!({ "author": author, "comment": at, "outcome": "answered" }),
+    )
+    .await?;
+    core.emit(
+        ANSWERED,
+        session_id,
+        &json!({ "ask": ask_id, "url": at, "author": author }),
+    )
+    .await?;
+    Ok(true)
 }
 
 /// Answers questions from forge comments for the life of the process.

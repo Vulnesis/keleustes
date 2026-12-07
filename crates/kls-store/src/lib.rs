@@ -877,6 +877,7 @@ pub mod audit;
 pub mod belai;
 pub mod board;
 pub mod candidates;
+pub mod chat;
 pub mod engine;
 pub mod github;
 pub mod host;

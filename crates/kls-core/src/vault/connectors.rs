@@ -44,7 +44,8 @@ pub const KINDS: [ConnectorKind; 10] = [
         id: "slack",
         label: "Slack",
         fields: &["botToken"],
-        optional: &[],
+        // Socket Mode, to take replies (docs/chat.md).
+        optional: &["appToken"],
     },
     ConnectorKind {
         id: "discord",

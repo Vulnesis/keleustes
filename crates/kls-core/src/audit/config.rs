@@ -286,6 +286,21 @@ pub static SECTIONS: &[Section] = &[
         ],
     },
     Section {
+        id: "chat",
+        title: "Chat replies",
+        desc: "Sessions' questions are posted to a Slack channel, and a reply in the thread answers them. The Slack connector in the Vault needs a bot token and an app token.",
+        fields: &[
+            f(crate::github::settings::CHAT_REPLIES, "Answer questions from Slack", Kind::Enum, "off")
+                .opts(&[("off", "Off"), ("on", "On")]),
+            f(crate::github::settings::CHAT_CHANNEL, "Channel id", Kind::Str, "")
+                .range(0.0, 100.0)
+                .help("From the channel's details in Slack, such as C012AB3CD. Invite the app to the channel."),
+            f(crate::github::settings::CHAT_PEOPLE, "Who may answer", Kind::Str, "")
+                .range(0.0, 4000.0)
+                .help("Slack member ids and names: U012AB3CD=Ana, U045EF6GH=Bo. Their replies act with your rights; everyone else is ignored."),
+        ],
+    },
+    Section {
         id: "signing",
         title: "Commit signing",
         desc: "Commits made from Keleustes (a merge from the conflict editor) are made through the GitHub API, which signs them, or by a node's git.",

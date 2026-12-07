@@ -81,6 +81,8 @@ pub mod kinds {
     /// A signed webhook delivery arrived (subject: the repository key; data
     /// `{event, delivery, outcome}`).
     pub const WEBHOOK: &str = "forge.webhook";
+    /// The chat connection changed state: `state`. Subject: "slack".
+    pub const CHAT: &str = "forge.chat";
     /// The webhook listener started, stopped or could not listen (data
     /// `{state, listen, error}`).
     pub const INGRESS: &str = "forge.ingress";
@@ -118,6 +120,12 @@ pub mod settings {
     pub const INGRESS_KEY: &str = "ingress.key_file";
     /// Part of every derived webhook secret: raising it changes them all.
     pub const INGRESS_GENERATION: &str = "ingress.generation";
+    /// Post questions to chat and take replies ("on", "off" default; docs/chat.md).
+    pub const CHAT_REPLIES: &str = "chat.replies";
+    /// The channel's id.
+    pub const CHAT_CHANNEL: &str = "chat.channel";
+    /// Who may answer: `<user id>=<name>`, comma-separated.
+    pub const CHAT_PEOPLE: &str = "chat.people";
     /// Poll org audit logs and repository posture ("on" default, "off").
     pub const RISK_POLL: &str = "github.risk_poll";
 }
