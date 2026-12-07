@@ -3,20 +3,23 @@
 //! - The signature is checked before anything is looked up. The secret comes
 //!   from the path, so a caller without it gets the same 401 for a managed
 //!   repository and one that does not exist.
-//! - A body is hashed as it arrives and never held.
+//! - A forge's body is hashed as it arrives and never held. A chat reply
+//!   (`/hooks/chat/`) is held, up to 256 KB, and read once proven.
 //! - Connections are limited in number and in time, and take one request.
 //! - Refused callers are counted and audited at most once a minute, so
 //!   strangers cannot fill the ledger.
 
 use super::secret::{self, Master, Verifier};
 use super::{CALLER, Config, Tls, address};
+use crate::chat::hooks;
 use crate::forge::{Dialect, guard};
 use crate::service::Service;
 use anyhow::{Context, Result, bail};
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Request, State};
+use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
@@ -29,6 +32,8 @@ use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 
+/// A chat message with its envelope.
+const MAX_CHAT: usize = 256 * 1024;
 /// GitHub's payload limit.
 pub const MAX_BODY: usize = 25 * 1024 * 1024;
 const MAX_CONNECTIONS: usize = 64;
@@ -76,6 +81,7 @@ pub struct Receiver {
     master: Master,
     seen: Mutex<Seen>,
     refusals: Mutex<Refusals>,
+    google: hooks::Keys,
 }
 
 type Answer = (StatusCode, &'static str);
@@ -116,11 +122,13 @@ impl Receiver {
             master,
             seen: Mutex::default(),
             refusals: Mutex::default(),
+            google: Default::default(),
         })
     }
 
     pub fn router(self: Arc<Self>) -> Router {
         Router::new()
+            .route("/hooks/chat/{app}", axum::routing::post(chat))
             .route("/hooks/{*path}", axum::routing::post(deliver))
             .with_state(self)
     }
@@ -242,6 +250,32 @@ async fn deliver(State(r): State<Arc<Receiver>>, req: Request) -> Answer {
         Err(e) => {
             tracing::warn!("webhook: {e:#}");
             (StatusCode::INTERNAL_SERVER_ERROR, "try again\n")
+        }
+    }
+}
+
+async fn chat(State(r): State<Arc<Receiver>>, Path(app): Path<String>, req: Request) -> Response {
+    // Both services only call https addresses.
+    let Some(public) = r.cfg.public.as_ref().filter(|p| p.https()) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let (parts, body) = req.into_parts();
+    let Ok(body) = axum::body::to_bytes(body, MAX_CHAT).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    let auth = parts.headers.get("authorization");
+    let auth = auth.and_then(|v| v.to_str().ok()).unwrap_or("");
+    match hooks::deliver(&r.svc, public, &r.google, &app, auth, &body).await {
+        Ok(hooks::Outcome::Answer(v)) => axum::Json(v).into_response(),
+        Ok(hooks::Outcome::Unknown) => StatusCode::NOT_FOUND.into_response(),
+        Ok(hooks::Outcome::Stopped) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Ok(hooks::Outcome::Unproven) => {
+            r.refused().await;
+            UNSIGNED.into_response()
+        }
+        Err(e) => {
+            tracing::warn!("chat reply: {e:#}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
 }

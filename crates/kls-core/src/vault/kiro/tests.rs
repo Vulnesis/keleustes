@@ -275,6 +275,8 @@ async fn connector_secrets_are_kept_never_granted_and_opened_audited() {
             .contains("botToken")
     );
     assert!(connectors::encode("discord", &[f("url", "http://x/y")]).is_err());
+    assert!(connectors::encode("discord", &[]).is_err());
+    assert!(connectors::encode("discord", &[f("botToken", TOKEN)]).is_ok());
     assert!(connectors::encode("jira", &[f("email", "me"), f("apiToken", "t")]).is_err());
     assert!(connectors::encode("nope", &[]).is_err());
     assert!(connectors::encode("slack", &[f("botToken", TOKEN), f("extra", "x")]).is_err());

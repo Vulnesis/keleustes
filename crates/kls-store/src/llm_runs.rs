@@ -1,5 +1,5 @@
 //! What each local provider's server was started with, and the last launch
-//! profile that got it ready (migration 0286).
+//! profile that got it ready (migration 0287).
 
 use crate::Store;
 use anyhow::Result;

@@ -608,15 +608,8 @@ mod tests {
     /// A fake `gh` that prints a device code, then waits for approval.
     #[cfg(unix)]
     fn fake_gh(dir: &std::path::Path, body: &str) -> String {
-        use std::os::unix::fs::PermissionsExt;
-        let p = dir.join("gh");
-        std::fs::write(
-            &p,
-            format!("#!/bin/sh\nif [ \"$1\" = config ]; then echo ssh; exit 0; fi\n{body}\n"),
-        )
-        .unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        p.to_string_lossy().into_owned()
+        let body = format!("if [ \"$1\" = config ]; then echo ssh; exit 0; fi\n{body}");
+        fake_cli(dir, "gh", &body)
     }
 
     #[cfg(unix)]
@@ -714,13 +707,22 @@ mod tests {
         assert!(login_with_token(&gh, " ").await.is_err());
     }
 
-    /// A fake CLI script (any name) that runs `body`.
+    /// A fake CLI script (any name) that runs `body`. Another process writes
+    /// it: a test that forks meanwhile would inherit our open file, and the
+    /// script could not run ("text file busy").
     #[cfg(unix)]
     fn fake_cli(dir: &std::path::Path, name: &str, body: &str) -> String {
-        use std::os::unix::fs::PermissionsExt;
         let p = dir.join(name);
-        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let wrote = std::process::Command::new("sh")
+            .args([
+                "-c",
+                r#"printf '#!/bin/sh\n%s\n' "$2" > "$1" && chmod 755 "$1""#,
+                "sh",
+            ])
+            .arg(&p)
+            .arg(body)
+            .status();
+        assert!(wrote.unwrap().success());
         p.to_string_lossy().into_owned()
     }
 
