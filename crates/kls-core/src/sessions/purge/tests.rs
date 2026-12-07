@@ -272,3 +272,77 @@ async fn an_earlier_record_does_not_take_the_files_with_it() {
     assert_eq!(t.native_key, "k");
     assert_eq!(target_of_native(&core, "n1", "k").await.unwrap(), t);
 }
+
+/// A session deleted right after it ended: the host has not listed its native
+/// session yet, so it scans before it is asked what to delete.
+#[tokio::test]
+async fn a_session_not_listed_yet_is_scanned_for_first() {
+    use kls_store::belai::{SessionExtras, SessionHarness};
+    for found in [true, false] {
+        let (core, _d) = setup("config").await;
+        let s = Session {
+            id: "h1".into(),
+            kind: "harness".into(),
+            provider: "codex".into(),
+            ..Default::default()
+        };
+        core.session_upsert("n1", s).await.unwrap();
+        core.session_end("n1", "h1", 1, "done").await.unwrap();
+        let x = SessionExtras {
+            session_id: "h1".into(),
+            harness: Some(SessionHarness {
+                session_id: "x".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        core.store().save_session_extras(&x).await.unwrap();
+        let t = target_of(&core, "h1").await.unwrap();
+        assert_eq!(t.native_key, "");
+        assert_eq!(t.unlisted, Some(("codex".into(), "x".into())));
+
+        let host = async {
+            let scanned = Update {
+                result_json: r#"{"sessions":1}"#.into(),
+                ..done()
+            };
+            answer(&core, "native_rescan", false, scanned).await;
+            // The list comes after the answer.
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let n = kls_store::native::NativeSession {
+                node_id: "n1".into(),
+                key: "k".into(),
+                harness: "codex".into(),
+                native_id: if found { "x" } else { "other" }.into(),
+                live: "idle".into(),
+                ..Default::default()
+            };
+            core.store()
+                .apply_native_sessions("n1", true, &[n], &[], 10)
+                .await
+                .unwrap();
+            if !found {
+                tokio::time::sleep(LISTED).await;
+            }
+            let u = Update {
+                preview_json: r#"{"kind":"session_delete"}"#.into(),
+                preview_sha256: "p1".into(),
+                ..done()
+            };
+            answer(&core, SESSION_DELETE, true, u).await;
+        };
+        let (p, ()) = tokio::join!(preview(&core, &t, false, origin(), LONG), host);
+        let p = p.unwrap();
+        let row = core.store().host_action(&p.action_id).await.unwrap();
+        let params = row.unwrap().params();
+        assert_eq!(params.get("session_id").map(String::as_str), Some("h1"));
+        if found {
+            assert_eq!(params.get("native_key").map(String::as_str), Some("k"));
+            assert_eq!(p.native_key, "k");
+            assert!(p.notes.is_empty());
+        } else {
+            assert_eq!(params.get("native_key"), None);
+            assert_eq!(p.notes, ["the host does not list codex session x"]);
+        }
+    }
+}

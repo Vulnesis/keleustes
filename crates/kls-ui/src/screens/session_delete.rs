@@ -118,6 +118,8 @@ impl Dialog {
             .await;
             *step.lock().unwrap() = match got {
                 Ok(p) => Step::Ready(p),
+                // Listed only now, or changed since: the owner is asked after all.
+                Err(e) if !ended && e.to_string().contains("may still be running") => Step::Ask,
                 Err(e) => Step::Failed(format!("{e:#}")),
             };
             Ok(None)

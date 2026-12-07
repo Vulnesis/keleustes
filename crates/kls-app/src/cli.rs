@@ -1241,8 +1241,13 @@ pub async fn run(core: &Core, hub: &kls_node::Hub, cmd: &SessionsCmd, ctx: &Ctx)
             }
             .map_err(|e| fail(Code::InvalidState, format!("{e:#}")))?;
             let data = |deleted: bool, p: &purge::Preview| {
+                let key = if p.native_key.is_empty() {
+                    &target.native_key
+                } else {
+                    &p.native_key
+                };
                 json!({ "nodeId": target.node_id, "sessionId": target.session_id,
-                        "key": target.native_key, "deleted": deleted,
+                        "key": key, "deleted": deleted,
                         "recordOnly": record_only, "files": p.files, "steps": p.steps,
                         "notes": p.notes })
             };
