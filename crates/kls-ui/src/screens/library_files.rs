@@ -6,6 +6,7 @@
 
 use crate::icons;
 use crate::kit;
+use crate::kit::field::{self, Field};
 use crate::loader::Loader;
 use crate::model::{Model, Notice};
 use crate::screens::library_propose::{Propose, offered};
@@ -182,12 +183,12 @@ impl Files {
     }
 
     pub fn header_actions(&mut self, ui: &mut Ui, model: &Model) {
-        ui.add(
-            egui::TextEdit::singleline(&mut self.new_path)
-                .hint_text("agents/name.md")
-                .desired_width(200.0),
-        )
-        .on_hover_text("A path in the library folder (docs/library.md, Layout)");
+        Field::bare("agents/name.md")
+            .mono()
+            .width(220.0)
+            .text(ui, &mut self.new_path)
+            .response
+            .on_hover_text("A path in the library folder (docs/library.md, Layout)");
         if theme::primary_button(ui, &icons::label(icons::PLUS, "New file")).clicked() {
             let path = self.new_path.trim().to_string();
             match lf::writable(&path) {
@@ -235,18 +236,16 @@ impl Files {
             self.seen = files.clone();
         }
         let pal = theme::palette(ui.ctx());
-        ui.horizontal_wrapped(|ui| {
+        field::bar(ui, |ui| {
             ui.label(RichText::new(icons::label(icons::FOLDER, &root)).color(pal.muted))
                 .on_hover_text("The library folder: a git repository, one commit per change");
             if kit::ghost_button(ui, "Copy path").clicked() {
                 ui.ctx().copy_text(root.clone());
             }
             ui.add_space(8.0);
-            ui.add(
-                egui::TextEdit::singleline(&mut self.filter)
-                    .hint_text(icons::label(icons::FUNNEL, "Filter"))
-                    .desired_width(180.0),
-            );
+            Field::search("Filter")
+                .width(220.0)
+                .text(ui, &mut self.filter);
         });
         ui.add_space(14.0);
         let w = ui.available_width();

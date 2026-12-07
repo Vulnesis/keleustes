@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex};
 use egui::RichText;
 use kls_core::selfops::{self, Entry, ProviderChoice, Session, Target, Verdict};
 
+use crate::kit::dialog;
+use crate::kit::field::{self, Field};
 use crate::loader::Loader;
 use crate::model::Model;
 use crate::theme::palette;
@@ -188,42 +190,43 @@ impl Screen {
         );
         ui.add_space(8.0);
         let mut chosen: Option<Target> = None;
-        ui.horizontal_wrapped(|ui| {
-            kit::field(ui, "Provider", |ui| {
-                let now = find(&self.provider).map_or("Choose a provider".into(), label);
-                egui::ComboBox::from_id_salt("tune_provider")
-                    .selected_text(now)
-                    .show_ui(ui, |ui| {
-                        for c in &choices {
-                            let key = Some((c.id.clone(), c.local));
-                            if ui
-                                .selectable_value(&mut self.provider, key, label(c))
-                                .changed()
-                            {
-                                self.slot.lock().unwrap().trial = None;
-                                // With one model, the provider is the choice.
-                                if let [only] = c.models.as_slice() {
-                                    chosen = Some(target(c, only));
-                                }
-                            }
-                        }
-                    });
-            });
+        field::row(ui, 240.0, 2, |ui, i| {
+            if i == 0 {
+                let options: Vec<(Option<(String, bool)>, String)> = choices
+                    .iter()
+                    .map(|c| (Some((c.id.clone(), c.local)), label(c)))
+                    .collect();
+                let out = Field::new("Provider").hint("Choose a provider").select(
+                    ui,
+                    &mut self.provider,
+                    &options,
+                );
+                if out.changed() {
+                    self.slot.lock().unwrap().trial = None;
+                    // With one model, the provider is the choice.
+                    if let Some(c) = find(&self.provider)
+                        && let [only] = c.models.as_slice()
+                    {
+                        chosen = Some(target(c, only));
+                    }
+                }
+                return;
+            }
             let Some(c) = find(&self.provider) else {
                 return;
             };
-            kit::field(ui, "Model", |ui| {
-                let now = trial.as_ref().map(|(t, _)| t.model.as_str());
-                egui::ComboBox::from_id_salt("tune_model")
-                    .selected_text(now.unwrap_or("Choose a model"))
-                    .show_ui(ui, |ui| {
-                        for m in &c.models {
-                            if ui.selectable_label(now == Some(m), m).clicked() && now != Some(m) {
-                                chosen = Some(target(c, m));
-                            }
-                        }
-                    });
-            });
+            let options: Vec<(String, &String)> = c.models.iter().map(|m| (m.clone(), m)).collect();
+            let mut now = trial
+                .as_ref()
+                .map(|(t, _)| t.model.clone())
+                .unwrap_or_default();
+            let out = Field::new("Model")
+                .hint("Choose a model")
+                .fallback(now.clone())
+                .select(ui, &mut now, &options);
+            if out.changed() {
+                chosen = Some(target(c, &now));
+            }
         });
         if let Some(c) = find(&self.provider)
             && !c.local
@@ -348,19 +351,18 @@ impl Screen {
                         ui.label(kit::mono(&pending.preview, 12.0, p.muted));
                         let name = pending.confirm();
                         if let Some(name) = name {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.typed)
-                                    .hint_text(format!("type {name}"))
-                                    .desired_width(240.0),
-                            );
+                            ui.add_space(8.0);
+                            Field::new("Type the name to apply it")
+                                .hint(name)
+                                .mono()
+                                .width(320.0)
+                                .text(ui, &mut self.typed);
+                            ui.add_space(8.0);
                         }
                         let ok = name.is_none_or(|n| self.typed.trim() == n);
                         ui.horizontal(|ui| {
-                            let apply = ui
-                                .add_enabled(ok, egui::Button::new("Apply"))
-                                .on_disabled_hover_text("Type the name")
-                                .clicked();
-                            if apply || kit::ghost_button(ui, "Reject").clicked() {
+                            let apply = dialog::go_button(ui, "Apply", ok).clicked();
+                            if apply || dialog::plain_button(ui, "Reject", true).clicked() {
                                 let typed = std::mem::take(&mut self.typed);
                                 self.turn(model, Turn::Decide(apply, typed));
                             }
@@ -375,14 +377,15 @@ impl Screen {
                 }
                 if !session.locked() && session.pending().is_none() {
                     ui.add_space(8.0);
-                    ui.add(
-                        egui::TextEdit::multiline(&mut self.input)
-                            .hint_text("What should Keleustes do differently?")
-                            .desired_rows(2)
-                            .desired_width(f32::INFINITY),
+                    Field::bare("What should Keleustes do differently?").area(
+                        ui,
+                        &mut self.input,
+                        3,
                     );
+                    ui.add_space(8.0);
                     let ready = turn.is_none() && !self.input.trim().is_empty();
-                    if ui.add_enabled(ready, egui::Button::new("Send")).clicked() {
+                    let send = icons::label(icons::PAPER_PLANE_TILT, "Send");
+                    if dialog::go_button(ui, &send, ready).clicked() {
                         let text = std::mem::take(&mut self.input).trim().to_string();
                         self.turn(model, Turn::Send(text));
                     }

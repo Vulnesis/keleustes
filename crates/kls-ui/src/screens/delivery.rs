@@ -7,6 +7,7 @@
 use crate::fmt;
 use crate::icons;
 use crate::kit;
+use crate::kit::field::{self, Field};
 use crate::loader::Loader;
 use crate::model::{Model, Notice};
 use crate::theme;
@@ -334,7 +335,7 @@ impl Screen {
             }
         });
         // Filters: range, search, scope, CSV path.
-        ui.horizontal_wrapped(|ui| {
+        field::bar(ui, |ui| {
             ui.label(egui::RichText::new(icons::CALENDAR).color(p.muted))
                 .on_hover_text("Range");
             for (d, w) in RANGES {
@@ -343,12 +344,9 @@ impl Screen {
                 }
             }
             ui.add_space(8.0);
-            ui.add(
-                egui::TextEdit::singleline(&mut self.edit.q)
-                    .hint_text(icons::label(icons::MAGNIFYING_GLASS, "Search"))
-                    .desired_width(200.0),
-            )
-            .on_hover_text("Title, repo, key, person");
+            Field::search("Title, repo, key or person")
+                .width(260.0)
+                .text(ui, &mut self.edit.q);
             if self.tab == Tab::Contributors {
                 for (s, w) in [
                     (ScopeSel::All, "All"),
@@ -361,9 +359,11 @@ impl Screen {
                 }
             }
             ui.add_space(8.0);
-            ui.label(egui::RichText::new(icons::FILE_TEXT).color(p.muted))
-                .on_hover_text("CSV path");
-            ui.add(egui::TextEdit::singleline(&mut self.path).desired_width(300.0));
+            Field::bare("CSV path")
+                .icon(icons::FILE_TEXT)
+                .mono()
+                .width(340.0)
+                .text(ui, &mut self.path);
         });
         ui.add_space(10.0);
         self.apply();
@@ -2505,12 +2505,14 @@ fn forge_panel(
         |_| {},
         |ui| match reqs {
             Some(Ok(rows)) if !rows.is_empty() => {
-                ui.add(
-                    egui::TextEdit::singleline(url)
-                        .hint_text(icons::label(icons::LINK, "Pull request URL"))
-                        .desired_width(260.0),
-                )
-                .on_hover_text("Sent with Took over");
+                Field::new("Pull request URL")
+                    .optional()
+                    .icon(icons::LINK)
+                    .mono()
+                    .width(420.0)
+                    .help("Sent with Took over.")
+                    .text(ui, url);
+                ui.add_space(8.0);
                 egui::Grid::new("forge_requests")
                     .num_columns(5)
                     .striped(true)

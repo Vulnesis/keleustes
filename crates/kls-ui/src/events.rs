@@ -4,6 +4,8 @@
 use crate::fmt;
 use crate::icons;
 use crate::kit;
+use crate::kit::dialog::{Act, Dialog};
+use crate::kit::field::{self, Field};
 use crate::model::Snapshot;
 use crate::theme::{Palette, palette};
 use egui::{Color32, RichText};
@@ -523,15 +525,13 @@ impl Events {
             .inner_margin(egui::Margin::same(12))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    kit::field(ui, "Search", |ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.filter)
-                                .hint_text(icons::label(icons::MAGNIFYING_GLASS, "run:… card:… repo:… needs"))
-                                .desired_width(300.0_f32.max(ui.available_width() * 0.3)),
-                        )
+                field::bar(ui, |ui| {
+                    Field::search("Words, or run: card: repo: kind:")
+                        .salt("event_search")
+                        .width(320.0_f32.max(ui.available_width() * 0.3))
+                        .text(ui, &mut self.filter)
+                        .response
                         .on_hover_text("Words, or run: card: repo: node: wf: session: budget: agent: kind: needs");
-                    });
                     if !self.filter.is_empty()
                         && kit::ghost_button(ui, icons::X).on_hover_text("Clear").clicked()
                     {
@@ -540,22 +540,16 @@ impl Events {
                     // Saved views, export and a link to this view.
                     let views = self.views(model);
                     if !views.is_empty() {
-                        egui::ComboBox::from_id_salt("event_views")
-                            .selected_text(icons::label(icons::BOOKS, "Views"))
-                            .show_ui(ui, |ui| {
-                                for (name, f) in &views {
-                                    if ui.selectable_label(self.filter == *f, name).clicked() {
-                                        self.filter = f.clone();
-                                    }
-                                }
-                            });
+                        let options: Vec<(String, &String)> =
+                            views.iter().map(|(name, f)| (f.clone(), name)).collect();
+                        Field::bare("Saved views")
+                            .width(180.0)
+                            .select(ui, &mut self.filter, &options);
                     }
                     if !self.filter.trim().is_empty() {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.view_name)
-                                .hint_text("view name")
-                                .desired_width(110.0),
-                        );
+                        Field::bare("Name this view")
+                            .width(160.0)
+                            .text(ui, &mut self.view_name);
                         if kit::ghost_button(ui, icons::FLOPPY_DISK)
                             .on_hover_text("Save this view")
                             .clicked()
@@ -880,13 +874,13 @@ impl Events {
             return;
         };
         let p = palette(ctx);
-        let mut open = true;
         let data: serde_json::Value = serde_json::from_str(&e.data_json).unwrap_or_default();
-        egui::Window::new(icons::label(icons::PULSE, &e.kind))
-            .open(&mut open)
-            .default_width(460.0)
-            .collapsible(false)
-            .show(ctx, |ui| {
+        let was = self.filter.clone();
+        let mut left = false;
+        let dialog = Dialog::new("event_detail", icons::PULSE, &e.kind).width(640.0);
+        let act = dialog.show(ctx, |parts| {
+            parts.body(|ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
                 ui.label(kit::mono(
                     &format!("#{} · {}", e.id, fmt::when(e.at)),
                     12.0,
@@ -902,6 +896,7 @@ impl Events {
                         .clicked()
                     {
                         model.go(screen, Some(e.subject.clone()));
+                        left = true;
                     }
                     if !e.kind.starts_with("workflow.")
                         && !e.kind.starts_with("engine.")
@@ -988,13 +983,12 @@ impl Events {
                         ui.ctx().copy_text(pretty.clone());
                     }
                 });
-                egui::ScrollArea::vertical()
-                    .max_height(260.0)
-                    .show(ui, |ui| {
-                        ui.add(egui::Label::new(kit::mono(&pretty, 12.0, p.text)).wrap());
-                    });
+                ui.add(egui::Label::new(kit::mono(&pretty, 12.0, p.text)).wrap());
             });
-        if !open {
+            Act::None
+        });
+        // A filter picked here shows in the list behind.
+        if act == Act::Close || left || self.filter != was {
             self.selected = None;
         }
     }

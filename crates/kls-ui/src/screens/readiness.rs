@@ -7,6 +7,7 @@
 use crate::fmt;
 use crate::icons;
 use crate::kit;
+use crate::kit::field::{self, Field};
 use crate::loader::Loader;
 use crate::model::{Model, Notice};
 use crate::theme::{self, Palette};
@@ -235,31 +236,23 @@ impl Screen {
     }
 
     fn machine_picker(&mut self, ui: &mut Ui, d: &Data) {
-        let label = match &self.machine {
-            Some(k) => Self::host_name(d, k).to_string(),
-            None => "Every machine".into(),
-        };
-        egui::ComboBox::from_id_salt("readiness_machine")
-            .selected_text(label)
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.machine, None, "Every machine");
-                for h in &d.hosts {
-                    let me = if h.machine_key == d.me {
-                        " (this machine)"
-                    } else {
-                        ""
-                    };
-                    ui.selectable_value(
-                        &mut self.machine,
-                        Some(h.machine_key.clone()),
-                        format!("{}{me}", h.hostname),
-                    );
-                }
-            });
+        let options: Vec<(Option<String>, String)> = std::iter::once((None, "Any".to_string()))
+            .chain(d.hosts.iter().map(|h| {
+                let me = if h.machine_key == d.me {
+                    " (this machine)"
+                } else {
+                    ""
+                };
+                (Some(h.machine_key.clone()), format!("{}{me}", h.hostname))
+            }))
+            .collect();
+        Field::new("Machine")
+            .fallback("?")
+            .filter(ui, &mut self.machine, &None, &options);
     }
 
     fn actions_ui(&mut self, ui: &mut Ui, model: &Model, d: &Data, pal: &Palette) {
-        ui.horizontal(|ui| {
+        field::bar(ui, |ui| {
             for (s, name) in [
                 (Show::Open, "Open"),
                 (Show::Done, "Done"),
@@ -272,11 +265,9 @@ impl Screen {
             }
             ui.add_space(12.0);
             self.machine_picker(ui, d);
-            ui.add(
-                egui::TextEdit::singleline(&mut self.filter)
-                    .hint_text(icons::label(icons::FUNNEL, "Filter"))
-                    .desired_width(200.0),
-            );
+            Field::search("Filter")
+                .width(220.0)
+                .text(ui, &mut self.filter);
         });
         ui.add_space(8.0);
         let f = self.filter.to_ascii_lowercase();
@@ -662,7 +653,7 @@ impl Screen {
     }
 
     fn repos_ui(&mut self, ui: &mut Ui, d: &Data, pal: &Palette) {
-        ui.horizontal(|ui| {
+        field::bar(ui, |ui| {
             let before = self.machine.clone();
             self.machine_picker(ui, d);
             if self.machine.is_none() {
@@ -672,11 +663,9 @@ impl Screen {
                 *self.repos_for.lock().unwrap() = self.machine.clone();
                 self.repos.reload();
             }
-            ui.add(
-                egui::TextEdit::singleline(&mut self.filter)
-                    .hint_text(icons::label(icons::FUNNEL, "Filter"))
-                    .desired_width(200.0),
-            );
+            Field::search("Filter")
+                .width(220.0)
+                .text(ui, &mut self.filter);
         });
         if *self.repos_for.lock().unwrap() != self.machine {
             *self.repos_for.lock().unwrap() = self.machine.clone();

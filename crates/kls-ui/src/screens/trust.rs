@@ -88,11 +88,9 @@ impl Screen {
             {
                 model.go(crate::Screen::Audit, Some("kind:gate".into()));
             }
-            ui.add(
-                egui::TextEdit::singleline(&mut self.filter)
-                    .hint_text(icons::label(icons::FUNNEL, "Filter"))
-                    .desired_width(200.0),
-            );
+            kit::field::Field::search("Filter")
+                .width(220.0)
+                .text(ui, &mut self.filter);
             if let Some(Ok(r)) = &loaded {
                 ui.label(
                     RichText::new(icons::label(icons::CLOCK, &fmt::when(r.as_of)))

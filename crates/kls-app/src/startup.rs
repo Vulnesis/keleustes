@@ -655,6 +655,7 @@ pub fn resolve_in_window(
         "Keleustes",
         options,
         Box::new(move |cc| {
+            kls_ui::icons::install(&cc.egui_ctx);
             kls_ui::theme::apply(&cc.egui_ctx, kls_ui::theme::Mode::System);
             let mut app = ConflictApp {
                 shared: app_shared,
