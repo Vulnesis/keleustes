@@ -51,6 +51,12 @@ pub enum WebhooksCmd {
         #[command(flatten)]
         which: Which,
     },
+    /// Open an issue that asks an administrator to add the webhook. It holds
+    /// neither the secret nor your address.
+    Ask {
+        /// owner/name, or host/owner/name off github.com.
+        repo: String,
+    },
     /// Delete the webhook Keleustes added. Others are left alone.
     Remove {
         #[command(flatten)]
@@ -65,12 +71,14 @@ impl WebhooksCmd {
             WebhooksCmd::Plan { .. } => "webhooks.plan",
             WebhooksCmd::Apply { .. } => "webhooks.apply",
             WebhooksCmd::Status { .. } => "webhooks.status",
+            WebhooksCmd::Ask { .. } => "webhooks.ask",
             WebhooksCmd::Remove { .. } => "webhooks.remove",
         }
     }
 
     pub fn mutating(&self) -> bool {
-        matches!(self, WebhooksCmd::Apply { .. } | WebhooksCmd::Remove { .. })
+        use WebhooksCmd::*;
+        matches!(self, Apply { .. } | Ask { .. } | Remove { .. })
     }
 }
 
@@ -106,7 +114,7 @@ fn line(s: &Step, done: bool) -> String {
         Action::Elsewhere { url, .. } => {
             format!("left alone: a webhook delivers to {url} (apply --adopt takes it over)")
         }
-        Action::Blocked { why } => format!("not possible: {why}"),
+        Action::Blocked { why, .. } => format!("not possible: {why}"),
     };
     format!("{}  {what}", s.repo)
 }
@@ -114,14 +122,14 @@ fn line(s: &Step, done: bool) -> String {
 /// The steps as the result; an error when none was possible.
 fn finish(steps: Vec<Step>) -> Result<Done> {
     if let [s] = steps.as_slice()
-        && let Action::Blocked { why } = &s.action
+        && let Action::Blocked { why, .. } = &s.action
     {
         bail!("{why}");
     }
     let blocked: Vec<String> = steps
         .iter()
         .filter_map(|s| match &s.action {
-            Action::Blocked { why } => Some(format!("{}: {why}", s.repo)),
+            Action::Blocked { why, .. } => Some(format!("{}: {why}", s.repo)),
             _ => None,
         })
         .collect();
@@ -209,6 +217,15 @@ pub async fn run(core: &Core, cmd: &WebhooksCmd, ctx: &Ctx) -> Result<Done> {
                 out.push(v);
             }
             Ok(Done::data(json!({ "repos": out })))
+        }
+        WebhooksCmd::Ask { repo } => {
+            check(repo)?;
+            let url = reconcile::ask(&kls_forge::service(core), repo, "cli").await?;
+            ctx.out(format!("Asked in {url}"));
+            ctx.out(format!(
+                "Send the administrator privately: keleustes webhooks show {repo} --secret"
+            ));
+            Ok(Done::data(json!({ "repo": repo, "issue": url })))
         }
         WebhooksCmd::Remove { which } => {
             let svc = kls_forge::service(core);

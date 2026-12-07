@@ -59,5 +59,7 @@ rules:
   - id: ingress.address
   # Webhooks as Keleustes set them.
   - id: ingress.drift
+  # Keleustes may add the webhooks.
+  - id: ingress.permission
   # Webhook deliveries arrive.
   - id: ingress.unreachable

@@ -118,8 +118,13 @@ pub mod settings {
     pub const INGRESS_TLS: &str = "ingress.tls";
     pub const INGRESS_CERT: &str = "ingress.cert_file";
     pub const INGRESS_KEY: &str = "ingress.key_file";
+    /// Events webhooks ask for: "all" (default), or "triggers" and/or GitHub event names.
+    pub const INGRESS_EVENTS: &str = "ingress.events";
     /// Part of every derived webhook secret: raising it changes them all.
     pub const INGRESS_GENERATION: &str = "ingress.generation";
+    /// Open an issue for a question that waits: "off" (default), "private"
+    /// (private repositories only), "on" (docs/checkpoints.md).
+    pub const QUESTIONS: &str = "forge.question_issues";
     /// Post questions to chat and take replies ("on", "off" default; docs/chat.md).
     pub const CHAT_REPLIES: &str = "chat.replies";
     /// Which service: "slack" (default), "discord", "teams", "google_chat".

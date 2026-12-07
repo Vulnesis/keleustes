@@ -22,7 +22,7 @@ kls-router.workspace = true
 kls-broker.workspace = true
 kls-scan.workspace = true
 anyhow.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util"] }
 async-trait.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

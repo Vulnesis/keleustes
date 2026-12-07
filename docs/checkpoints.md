@@ -21,17 +21,34 @@ comment there answers the question, so a person can answer from the forge
   keleustes checkpoint link <ask-id> https://github.com/acme/api/issues/7
   ```
 
+- **As an MCP tool.** `keleustes mcp` is an MCP server on stdin and stdout
+  with one tool, `link_checkpoint`, which does the same. Add it to a harness
+  on the machine Keleustes runs on.
+- **Keleustes opens the issue**, for a session that cannot:
+
+  ```sh
+  keleustes checkpoint file <ask-id>
+  ```
+
+  To do this for every question, set **Settings > Forge > Open issues for
+  waiting questions** (`forge.question_issues`) to `private` for private
+  repositories only, or `on` for every managed one. It is off by default,
+  because everyone who can read the repository can read the question. An issue
+  is opened when a question has waited 2 minutes without a link, at most 10 an
+  hour. It starts no workflow, and Keleustes closes it once the session no
+  longer waits.
+
 The link is refused, and the refusal recorded in the audit ledger, when:
 
 | Refused when | Why |
 |---|---|
-| The URL is not `https://<host>/<owner>/<repo>/issues/<n>` or `.../pull/<n>` | Only issues and pull requests carry questions. |
+| The URL is not an https link to an issue, pull request or merge request | Only issues and pull requests carry questions. |
 | The repository is not the session's own | A session cannot point its question at another project. |
 | The session is not waiting on that question, or has ended | The link would answer nothing. |
 | The session has no repository | There is nothing to check the link against. |
 
 A link made is in the audit ledger too (kind `session`, with its source:
-`host` or `cli`).
+`host`, `cli`, `mcp` or `keleustes`).
 
 ### Answering on the forge
 

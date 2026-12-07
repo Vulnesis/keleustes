@@ -94,6 +94,7 @@ named markers are kept:
 | `slsa.level` | A project you can push to is below the SLSA build level set in **Settings → Readiness** (L2 by default), has an unprotected default branch, or has few signed commits. One action per project, however many clones you have. |
 | `ingress.address` | [Webhooks](webhooks.md) are on and the public address is a private, local or carrier-grade NAT one, while a managed repository is on a public forge. |
 | `ingress.drift` | A webhook Keleustes added was deleted, edited or pointed elsewhere on the forge, or your settings changed since. |
+| `ingress.permission` | Adding a webhook was refused: the sign-in lacks a scope, or only an administrator may. The action can open an issue that asks one. |
 | `ingress.unreachable` | GitHub or GitLab reports that deliveries of a webhook Keleustes added fail. Gitea and Forgejo do not report this. |
 
 Recommendations are rules too: `recommend.*` actions suggest git hooks

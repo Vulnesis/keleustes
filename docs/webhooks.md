@@ -3,7 +3,7 @@
 Keleustes polls managed repositories (every 2 minutes by default). With
 webhooks on, the forge tells Keleustes when a repository changes, and
 Keleustes reads that repository about two seconds later. Polling stays on as
-the fallback.
+the fallback, at a [slower pace](#polling-with-webhooks).
 
 Webhooks are off until you turn them on, because they open a port.
 
@@ -40,6 +40,11 @@ an administrator the settings and the page to enter them on:
 keleustes webhooks show acme/api --secret
 ```
 
+`keleustes webhooks ask acme/api` opens an issue on the repository that asks
+for the webhook. It leaves out the secret and your address, which you send
+privately. When `apply` was refused, Readiness also raises an action with
+these steps, or with the `gh` command that adds a missing scope.
+
 If your provider puts you behind carrier-grade NAT, your router has no public
 address to forward from. Use a tunnel, or stay with polling.
 
@@ -54,6 +59,7 @@ In Settings > Webhooks, or with `keleustes config`:
 | `ingress.public_base` | | Scheme, host and port forges deliver to. No path. |
 | `ingress.tls` | `http` | What the listener itself speaks (below). |
 | `ingress.cert_file`, `ingress.key_file` | | PEM files for the HTTPS modes. |
+| `ingress.events` | `all` | Which events the webhooks ask for (below). |
 | `ingress.generation` | `1` | Raise it to change every webhook secret. |
 
 Changes apply without a restart, within 30 seconds. A renewed certificate
@@ -65,13 +71,22 @@ file is read at the next start, or when a setting changes.
 | `insecure_ssl` | You want encryption without a trusted certificate. The forge is told not to check it. Without certificate files, Keleustes makes its own. |
 | `cert` | You have a name and a trusted certificate. |
 
+| `ingress.events` | The webhooks ask for |
+|---|---|
+| `all` | Everything Keleustes reads: pushes, pull requests, reviews, issues, comments, CI, releases, packages, deployments and security alerts. |
+| `triggers` | What the triggers of your published workflows need, plus pull requests, issues and comments. |
+| `triggers, release` | The same, plus the events you name, by their GitHub names on every forge. Without `triggers`, only the named ones are added. |
+
+With `triggers`, publishing a workflow can change what is needed. Readiness
+then says the webhook lacks events; run `apply` again.
+
 GitLab needs an `https` public address. It sends the secret itself in a
 header instead of signing the body, so plain HTTP would give the secret away.
 
 ## Changing and removing
 
 Run `apply` again after you change the public address, `ingress.tls` or
-`ingress.generation`. It edits the webhook it added before and never adds a
+`ingress.events` or `ingress.generation`. It edits the webhook it added before and never adds a
 second one. It also puts back what someone changed on the forge.
 
 | `plan` says | Meaning |
@@ -112,6 +127,22 @@ the address path and `ingress.generation`. Every repository has its own, and
 asking again gives the same one. A vault that is lost or replaced means new
 secrets.
 
+## Polling with webhooks
+
+A repository is polled at every fifth interval (10 minutes by default) instead
+of every one while all of these hold:
+
+- `apply` wrote its webhook, for your current address and with every event
+  (`ingress.events` is `all`).
+- A delivery, other than a ping, arrived in the last 24 hours and since
+  Keleustes started.
+- No board card is linked to its issues. Changes to cards are sent to the
+  forge when the repository is polled.
+
+Some things come without a delivery, such as a pull request that now
+conflicts, and can take until the next poll to show. Refreshing by hand reads
+every repository.
+
 ## What a delivery does
 
 A delivery is only a signal to read. Its contents are used to check the
@@ -128,6 +159,10 @@ again can cause a read and nothing else.
 | 404 | Signed correctly, but the repository is not managed. |
 | 413 | Larger than 25 MB. |
 | 503 | The factory is paused or stopped. Polling catches up when it runs again. |
+
+The same listener takes replies from Teams and Google Chat, under
+`/hooks/chat/` ([Answer from chat](chat.md)). Those are checked the way each
+service signs them.
 
 Deliveries are in the audit ledger (`webhook.deliver`) with their event name
 and delivery id. Refused callers are counted and recorded at most once a

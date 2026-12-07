@@ -8,7 +8,7 @@
 //! address may be a colleague's Keleustes, or this one before a reinstall:
 //! it is only taken over when asked (`adopt`).
 
-use super::hook::Hook;
+use super::hook::{self, Hook};
 use crate::forge::auth::AuthState;
 use crate::forge::{Connection, Dialect};
 use crate::service::Service;
@@ -24,6 +24,9 @@ use std::collections::BTreeMap;
 
 /// Hook path to [`Applied`], as JSON.
 pub const APPLIED: &str = "ingress.applied";
+/// Repository key to the issue that asks an administrator ("" before one is
+/// opened), as JSON: where [`apply`] was refused.
+pub const REFUSED: &str = "ingress.refused";
 
 /// A hook's settings as the forge reports them.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -72,7 +75,27 @@ pub enum Action {
     },
     Blocked {
         why: String,
+        need: Need,
     },
+}
+
+/// What would unblock it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Need {
+    #[default]
+    Other,
+    /// The sign-in lacks the scope: `gh auth refresh`.
+    Scope,
+    /// Someone who administers the repository.
+    Admin,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{why}")]
+struct Denied {
+    why: String,
+    need: Need,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -183,8 +206,9 @@ fn request(d: Dialect, h: &Hook, secret: &str) -> Value {
         Dialect::GitLab => {
             let mut v = json!({ "url": h.url, "token": secret,
                                 "enable_ssl_verification": h.verify_tls });
-            for e in &h.events {
-                v[e] = json!(true);
+            // An edit leaves what it does not name as it was.
+            for e in hook::events(d) {
+                v[*e] = json!(h.events.iter().any(|x| x == e));
             }
             v
         }
@@ -222,8 +246,9 @@ async fn records(core: &Core) -> Result<BTreeMap<String, Applied>> {
         .unwrap_or_default())
 }
 
+static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn remember(core: &Core, path: &str, a: Option<Applied>) -> Result<()> {
-    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _g = ONE.lock().await;
     let mut all = records(core).await?;
     match a {
@@ -233,6 +258,34 @@ async fn remember(core: &Core, path: &str, a: Option<Applied>) -> Result<()> {
     core.store()
         .set_setting(APPLIED, &serde_json::to_string(&all)?)
         .await
+}
+
+/// Where [`apply`] was refused, and the issue that asks for it.
+pub async fn refused(core: &Core) -> Result<BTreeMap<String, String>> {
+    Ok(core
+        .store()
+        .setting(REFUSED)
+        .await?
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default())
+}
+
+/// `Some`: `key` was refused, with the issue if there is one. `None`: no
+/// longer.
+async fn note_refused(core: &Core, key: &str, issue: Option<&str>) -> Result<()> {
+    let _g = ONE.lock().await;
+    let mut all = refused(core).await?;
+    let before = all.clone();
+    match issue {
+        Some("") => drop(all.entry(key.into()).or_default()),
+        Some(url) => drop(all.insert(key.into(), url.into())),
+        None => drop(all.remove(key)),
+    }
+    if all != before {
+        let s = serde_json::to_string(&all)?;
+        core.store().set_setting(REFUSED, &s).await?;
+    }
+    Ok(())
 }
 
 /// Decides from what the forge has.
@@ -308,6 +361,11 @@ struct Look {
     have: Vec<Remote>,
 }
 
+/// The command that gives gh the missing scope.
+pub fn refresh(host: &str) -> String {
+    format!("gh auth refresh --hostname {host} -s admin:repo_hook")
+}
+
 /// Why the forge would not list or change the hooks, for a person.
 async fn explain(svc: &Service, h: &Hook, e: anyhow::Error) -> anyhow::Error {
     let status = match e.downcast_ref::<GhError>() {
@@ -324,17 +382,24 @@ async fn explain(svc: &Service, h: &Hook, e: anyhow::Error) -> anyhow::Error {
             .iter()
             .all(|s| missing.iter().any(|m| m == s))
     {
-        return anyhow::anyhow!(
-            "the sign-in may not manage webhooks: gh auth refresh --hostname {} -s admin:repo_hook",
-            h.conn.host
-        );
+        return Denied {
+            why: format!(
+                "the sign-in may not manage webhooks: {}",
+                refresh(&h.conn.host)
+            ),
+            need: Need::Scope,
+        }
+        .into();
     }
-    anyhow::anyhow!(
-        "{} lets only a repository administrator manage webhooks ({status}). Send one the output \
-         of: keleustes webhooks show {} --secret",
-        h.conn.host,
-        h.repo
-    )
+    Denied {
+        why: format!(
+            "{} lets only a repository administrator manage webhooks ({status}). Send one the \
+             output of: keleustes webhooks show {} --secret",
+            h.conn.host, h.repo
+        ),
+        need: Need::Admin,
+    }
+    .into()
 }
 
 async fn look(svc: &Service, key: &str, caller: &str) -> Result<Look> {
@@ -391,6 +456,10 @@ fn blocked(key: &str, e: anyhow::Error) -> Step {
         settings_url: String::new(),
         action: Action::Blocked {
             why: format!("{e:#}"),
+            need: e
+                .downcast_ref::<Denied>()
+                .map(|d| d.need)
+                .unwrap_or_default(),
         },
         forge_says: String::new(),
         failing: false,
@@ -402,6 +471,31 @@ pub async fn applied(core: &Core) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for path in records(core).await?.into_keys() {
         if let Some((_, key)) = super::repo_at(core, &path).await? {
+            out.push(key);
+        }
+    }
+    Ok(out)
+}
+
+/// The managed repositories whose webhook, as last written, announces
+/// everything the poller reads.
+pub async fn covered(core: &Core) -> Result<Vec<String>> {
+    let Some(super::Config {
+        public: Some(public),
+        ..
+    }) = super::Config::wanted(core).await?
+    else {
+        return Ok(vec![]);
+    };
+    let mut out = Vec::new();
+    for (path, a) in records(core).await? {
+        if let Some((conn, key)) = super::repo_at(core, &path).await?
+            && a.got.active
+            && a.got.url == public.url(&path)
+            && hook::events(conn.dialect())
+                .iter()
+                .all(|e| a.got.events.iter().any(|g| g == e))
+        {
             out.push(key);
         }
     }
@@ -487,7 +581,62 @@ pub async fn apply(svc: &Service, key: &str, adopt: bool, caller: &str) -> Step 
         }
         Ok(step)
     };
-    r.await.unwrap_or_else(|e| blocked(key, e))
+    let step = r.await.unwrap_or_else(|e| blocked(key, e));
+    let noted = match step.action {
+        Action::Blocked {
+            need: Need::Scope | Need::Admin,
+            ..
+        } => note_refused(svc.core(), &step.repo, Some("")).await,
+        Action::Blocked { .. } => Ok(()),
+        _ => note_refused(svc.core(), &step.repo, None).await,
+    };
+    if let Err(e) = noted {
+        tracing::warn!("webhook of {key}: {e:#}");
+    }
+    step
+}
+
+/// Opens an issue on `key` that asks an administrator to add the webhook,
+/// once. It holds neither the secret nor this machine's address: whoever
+/// reads the repository can read it.
+pub async fn ask(svc: &Service, key: &str, caller: &str) -> Result<String> {
+    let h = Hook::of(svc, key).await?;
+    let core = svc.core();
+    if let Some(url) = refused(core).await?.get(&h.repo)
+        && !url.is_empty()
+    {
+        return Ok(url.clone());
+    }
+    let c = svc.client_conn(&h.conn).await?;
+    let body = format!(
+        "I run Keleustes, which follows this repository. A webhook would tell it about changes at \
+         once instead of by polling. Only a repository administrator can add one.\n\n\
+         - Where: {}\n- Content type: `application/json`\n- Events: {}\n\n\
+         I will send the payload URL and the secret privately. Please do not post them here.",
+        h.settings_url,
+        h.events
+            .iter()
+            .map(|e| format!("`{e}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let v = c
+        .api()
+        .create_issue(
+            &c,
+            &h.repo,
+            "Add a webhook for Keleustes",
+            &body,
+            &[],
+            caller,
+        )
+        .await?;
+    let url = ["html_url", "web_url"]
+        .iter()
+        .find_map(|k| v[*k].as_str())
+        .context("the forge's answer names no issue")?;
+    note_refused(core, &h.repo, Some(url)).await?;
+    Ok(url.into())
 }
 
 /// When the last delivery for `key` was taken (ms), as far as events are kept.

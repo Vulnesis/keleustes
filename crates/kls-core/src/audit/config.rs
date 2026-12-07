@@ -251,6 +251,9 @@ pub static SECTIONS: &[Section] = &[
             f("forge.pr_state", "Pull request state", Kind::Enum, "draft")
                 .opts(&[("draft", "Draft"), ("ready", "Ready for review")]),
             f("forge.protected", "Never push to protected branches", Kind::Bool, "true"),
+            f(crate::github::settings::QUESTIONS, "Open issues for waiting questions", Kind::Enum, "off")
+                .opts(&[("off", "Off"), ("private", "In private repositories"), ("on", "In every managed repository")])
+                .help("When a session waits 2 minutes on a question with no issue, Keleustes opens one so a comment can answer it. Everyone who can read the repository can read the question."),
             f("systemone.min_confidence", "Minimum decision confidence", Kind::Num, "0.8")
                 .range(0.0, 1.0),
         ],
@@ -280,6 +283,9 @@ pub static SECTIONS: &[Section] = &[
                 .help("PEM chain. Without one, the unchecked mode makes its own."),
             f(crate::github::settings::INGRESS_KEY, "Private key file", Kind::Str, "")
                 .range(0.0, 1000.0),
+            f(crate::github::settings::INGRESS_EVENTS, "Events", Kind::Str, "all")
+                .range(0.0, 500.0)
+                .help("all; or triggers, for what published workflows need; or triggers and more GitHub event names: triggers, release. Apply the webhooks again after a change."),
             f(crate::github::settings::INGRESS_GENERATION, "Secret generation", Kind::Int, "1")
                 .range(1.0, 1_000_000.0)
                 .help("Raising it changes every webhook secret. Hooks fail until their secret is updated on the forge."),
