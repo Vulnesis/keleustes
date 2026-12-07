@@ -6,6 +6,7 @@
 pub mod forge;
 pub mod history;
 pub mod identity;
+pub mod ingress;
 pub mod signing;
 pub mod slsa;
 pub mod tools;
@@ -88,6 +89,12 @@ pub const RULES: &[(&str, &str)] = &[
         slsa::LEVEL,
         "SLSA source and build track level against the target",
     ),
+    (
+        ingress::ADDRESS,
+        "Webhooks point at an address forges can reach",
+    ),
+    (ingress::DRIFT, "Webhooks as Keleustes set them"),
+    (ingress::UNREACHABLE, "Webhook deliveries arrive"),
 ];
 
 /// Options the rules take from settings and the library.
@@ -116,6 +123,7 @@ pub fn evaluate(f: &Facts, l: &Lookups, o: &RuleOpts) -> Vec<Outcome> {
     signing::eval(f, l, &mut out);
     history::eval(f, &mut out);
     slsa::eval(f, l, o, &mut out);
+    ingress::eval(l, &mut out);
     out.0 = o.overrides.apply(out.0);
     crate::custom::eval(f, &o.overrides, &mut out);
     for (_, rules) in EXTRA.read().unwrap_or_else(|e| e.into_inner()).iter() {

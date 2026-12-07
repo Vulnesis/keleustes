@@ -8,6 +8,7 @@
 
 use anyhow::{Result, anyhow};
 use kls_core::Core;
+use kls_forge::ingress::{self, reconcile::Step};
 use kls_forge::{Client, Connection, Dialect, ForgeKind};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -49,6 +50,17 @@ pub struct Lookups {
     pub accounts: HashMap<String, AccountLookup>,
     /// Hosts main has no connection for, with why.
     pub unreachable: HashMap<String, String>,
+    /// This machine's webhooks; `None` while deliveries are off.
+    pub webhooks: Option<Webhooks>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Webhooks {
+    pub address: String,
+    /// Why a forge on the internet cannot deliver to `address`.
+    pub private_address: Option<String>,
+    /// One per repository whose webhook Keleustes wrote.
+    pub steps: Vec<Step>,
 }
 
 impl Lookups {
@@ -159,7 +171,41 @@ pub async fn gather(core: &Core, facts: &[&Facts], only: Option<&[String]>) -> L
             out.remotes.insert(format!("{host}/{owner}/{repo}"), r);
         }
     }
+    if facts.iter().any(|f| f.local) {
+        out.webhooks = webhooks(core).await;
+    }
     out
+}
+
+/// Forges on the internet, which a private address never hears from.
+const PUBLIC_FORGES: &[&str] = &["gitlab.com", "codeberg.org", "gitea.com"];
+
+async fn webhooks(core: &Core) -> Option<Webhooks> {
+    // Settings that do not parse are reported where the listener starts.
+    let cfg = ingress::Config::wanted(core).await.ok()??;
+    let public = cfg.public?;
+    let mut out = Webhooks {
+        address: public.as_str().into(),
+        ..Default::default()
+    };
+    let managed = core.store().gh_managed_repos().await.unwrap_or_default();
+    // github.com keys carry no host.
+    if managed.iter().any(|r| {
+        let mut parts = r.full_name.split('/');
+        let first = parts.next().unwrap_or("");
+        parts.count() == 1 || PUBLIC_FORGES.contains(&first)
+    }) {
+        out.private_address = public.private();
+    }
+    let svc = kls_forge::service(core);
+    let keys = ingress::reconcile::applied(core).await.unwrap_or_default();
+    for chunk in keys.chunks(PARALLEL) {
+        let futs = chunk
+            .iter()
+            .map(|k| ingress::reconcile::plan(&svc, k, CALLER));
+        out.steps.extend(futures::future::join_all(futs).await);
+    }
+    Some(out)
 }
 
 /// The key kls-forge uses for `owner/repo` on this client's connection.

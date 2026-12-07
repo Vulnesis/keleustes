@@ -1,6 +1,7 @@
-//! The poller: there are no webhooks, so managed repositories of every
-//! enabled connection are read on a timer (conditional requests on
-//! GitHub), inside the factory share of the rate budget. A refusal (share
+//! The poller: managed repositories of every enabled connection are read on
+//! a timer (conditional requests on GitHub), inside the factory share of the
+//! rate budget. A webhook delivery ([`crate::ingress`]) runs the same pass
+//! for its repository alone, so both share one set of cursors. A refusal (share
 //! used up, rate limited, secondary limit) ends that connection's pass and
 //! the next one waits for the window to reset. A stopped factory polls
 //! nothing (refused, emitted and audited).
@@ -86,6 +87,24 @@ pub async fn connections(core: &Core) -> Result<Vec<Connection>> {
 
 /// One pass over the managed repositories of enabled orgs, per connection.
 pub async fn poll_once(core: &Core, selector: &Selector) -> Result<PollReport> {
+    pass(core, selector, None).await
+}
+
+/// The same pass for the repositories in `only` (keys), without the org
+/// reads. A key that is not a managed repository is left out.
+pub async fn poll_repos(
+    core: &Core,
+    selector: &Selector,
+    only: &BTreeSet<String>,
+) -> Result<PollReport> {
+    pass(core, selector, Some(only)).await
+}
+
+async fn pass(
+    core: &Core,
+    selector: &Selector,
+    only: Option<&BTreeSet<String>>,
+) -> Result<PollReport> {
     let mut rep = PollReport {
         at: now_ms(),
         ..Default::default()
@@ -97,7 +116,10 @@ pub async fn poll_once(core: &Core, selector: &Selector) -> Result<PollReport> {
     }
     let conns = connections(core).await?;
     let orgs = core.store().gh_orgs().await?;
-    let managed = core.store().gh_managed_repos().await?;
+    let mut managed = core.store().gh_managed_repos().await?;
+    if let Some(only) = only {
+        managed.retain(|r| only.contains(&r.full_name));
+    }
     // Repositories a board project mirrors (setting `github.issue_mirror`).
     let mirrored: BTreeSet<String> = core
         .issue_mirrors()
@@ -106,16 +128,6 @@ pub async fn poll_once(core: &Core, selector: &Selector) -> Result<PollReport> {
         .map(|r| r.repo)
         .collect();
     for conn in &conns {
-        let (status, gh) = selector.select_conn(conn).await;
-        let mut part = ConnPoll {
-            connection: conn.id.clone(),
-            host: conn.host.clone(),
-            route: status.label(),
-            ..Default::default()
-        };
-        if conn.is_github_com() || rep.route.is_empty() {
-            rep.route = status.label();
-        }
         let keys: BTreeSet<String> = if conn.is_github_com() {
             BTreeSet::new()
         } else {
@@ -144,6 +156,19 @@ pub async fn poll_once(core: &Core, selector: &Selector) -> Result<PollReport> {
                 }
             })
             .collect();
+        if only.is_some() && mine.is_empty() {
+            continue;
+        }
+        let (status, gh) = selector.select_conn(conn).await;
+        let mut part = ConnPoll {
+            connection: conn.id.clone(),
+            host: conn.host.clone(),
+            route: status.label(),
+            ..Default::default()
+        };
+        if conn.is_github_com() || rep.route.is_empty() {
+            rep.route = status.label();
+        }
         let Some(gh) = gh else {
             if !mine.is_empty() || conn.is_github_com() {
                 part.refused = Some(status.label());
@@ -172,7 +197,10 @@ pub async fn poll_once(core: &Core, selector: &Selector) -> Result<PollReport> {
             continue;
         }
         // New repositories in managed orgs, at most hourly.
-        for o in orgs.iter().filter(|o| o.managed && o.enabled) {
+        for o in orgs
+            .iter()
+            .filter(|o| only.is_none() && o.managed && o.enabled)
+        {
             let ours = if conn.is_github_com() {
                 !o.login.contains('/')
                     || !conns
@@ -199,7 +227,7 @@ pub async fn poll_once(core: &Core, selector: &Selector) -> Result<PollReport> {
         // github-risk: managed orgs' audit logs (hourly, GitHub only).
         for o in orgs
             .iter()
-            .filter(|o| o.managed && o.enabled && o.kind == "Organization")
+            .filter(|o| only.is_none() && o.managed && o.enabled && o.kind == "Organization")
         {
             if part.refused.is_some() {
                 break;

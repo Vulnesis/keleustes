@@ -1259,7 +1259,7 @@ impl Engine {
                         (ok, ev.subject.clone())
                     }
                 }
-                // GitHub (M4 mirrors it; there are no webhooks): the
+                // GitHub (M4 mirrors it; a webhook delivery only makes it read): the
                 // mirror's `github.*` events stand for the webhook names.
                 "webhook" | "label" => {
                     let card = data_str(data, &["cardId", "card_id"])

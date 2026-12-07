@@ -55,3 +55,9 @@ rules:
     thresholds:
       # Percent of recent commits that must be signed.
       signed_percent: 80
+  # Webhooks point at an address forges can reach.
+  - id: ingress.address
+  # Webhooks as Keleustes set them.
+  - id: ingress.drift
+  # Webhook deliveries arrive.
+  - id: ingress.unreachable

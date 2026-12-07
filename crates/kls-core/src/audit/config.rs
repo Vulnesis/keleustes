@@ -256,6 +256,36 @@ pub static SECTIONS: &[Section] = &[
         ],
     },
     Section {
+        id: "ingress",
+        title: "Webhooks",
+        desc: "Forges tell Keleustes about a change at once instead of at the next poll. Each delivery is signed; polling stays on as the fallback.",
+        fields: &[
+            f(crate::github::settings::INGRESS, "Take webhook deliveries", Kind::Enum, "off")
+                .opts(&[("off", "Off"), ("on", "On")])
+                .help("Opens the listener below. Anything without a valid signature is refused."),
+            f(crate::github::settings::INGRESS_LISTEN, "Listen address", Kind::Listen, crate::github::DEFAULT_INGRESS_LISTEN)
+                .help("IP and port to bind. Forward this port from your router, or put a proxy or tunnel in front of it."),
+            f(crate::github::settings::INGRESS_PUBLIC, "Public address", Kind::Str, "")
+                .range(0.0, 300.0)
+                .help("What forges deliver to: http://203.0.113.7:7480, or https://hooks.example.com. You own the DNS record."),
+            f(crate::github::settings::INGRESS_TLS, "Listener TLS", Kind::Enum, "http")
+                .opts(&[
+                    ("http", "Plain HTTP (signed, not encrypted)"),
+                    ("insecure_ssl", "HTTPS, certificate not checked by the forge"),
+                    ("cert", "HTTPS with a trusted certificate"),
+                ])
+                .help("Plain HTTP also suits a proxy that ends TLS. GitLab needs an https public address: it sends its secret in a header."),
+            f(crate::github::settings::INGRESS_CERT, "Certificate file", Kind::Str, "")
+                .range(0.0, 1000.0)
+                .help("PEM chain. Without one, the unchecked mode makes its own."),
+            f(crate::github::settings::INGRESS_KEY, "Private key file", Kind::Str, "")
+                .range(0.0, 1000.0),
+            f(crate::github::settings::INGRESS_GENERATION, "Secret generation", Kind::Int, "1")
+                .range(1.0, 1_000_000.0)
+                .help("Raising it changes every webhook secret. Hooks fail until their secret is updated on the forge."),
+        ],
+    },
+    Section {
         id: "signing",
         title: "Commit signing",
         desc: "Commits made from Keleustes (a merge from the conflict editor) are made through the GitHub API, which signs them, or by a node's git.",

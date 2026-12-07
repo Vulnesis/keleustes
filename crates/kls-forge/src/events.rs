@@ -1,5 +1,5 @@
-//! Events a webhook would have sent, synthesised by the poller (there are
-//! no webhooks on a desktop): new commits on the default branch (`push`),
+//! Events a webhook would have sent, synthesised by the poller (a webhook
+//! delivery only makes it read sooner, see [`crate::ingress`]): new commits on the default branch (`push`),
 //! finished CI runs (`workflow_run.completed`), published releases and new
 //! security alerts. Each list keeps a cursor per connection and repository
 //! (in `gh_etags`, key `cursor|<connection>|<kind>|<repo>`); the first read

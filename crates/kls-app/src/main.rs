@@ -26,6 +26,7 @@ mod satellite;
 mod startup;
 mod tray;
 mod vault_cmd;
+mod webhooks_cmd;
 
 #[derive(Parser)]
 #[command(name = "keleustes", version, about = "The desktop Software Factory")]
@@ -124,6 +125,12 @@ enum Cmd {
     Checkpoint {
         #[command(subcommand)]
         cmd: checkpoint_cmd::CheckpointCmd,
+    },
+    /// Webhooks, so a forge tells Keleustes about changes at once: plan and
+    /// apply them, see their status, or show what to enter by hand.
+    Webhooks {
+        #[command(subcommand)]
+        cmd: webhooks_cmd::WebhooksCmd,
     },
     /// The routing queue: submit work, see where it went and why, and act
     /// on what waits (retry, route to a host, give up, requeue).
@@ -371,6 +378,7 @@ fn kind_of(cmd: &Cmd) -> (String, bool) {
         Cmd::Hook { cmd } => (cmd.kind().into(), true),
         Cmd::Library { cmd } => (cmd.kind().into(), cmd.mutating()),
         Cmd::Checkpoint { cmd } => (cmd.kind().into(), cmd.mutating()),
+        Cmd::Webhooks { cmd } => (cmd.kind().into(), cmd.mutating()),
         Cmd::Route { cmd } => (sub("route"), cmd.mutating()),
         Cmd::Credit { cmd } => (sub("credit"), cmd.mutating()),
         Cmd::Llm { .. } => (sub("llm"), false),
@@ -389,6 +397,7 @@ async fn run_verb(cmd: &Cmd, core: &Core, hub: &kls_node::Hub, ctx: &ax::Ctx) ->
         Cmd::Hook { cmd } => hook_cmd::run(core, cmd, ctx).await,
         Cmd::Library { cmd } => library_cmd::run(core, cmd, ctx).await,
         Cmd::Checkpoint { cmd } => checkpoint_cmd::run(core, cmd, ctx).await,
+        Cmd::Webhooks { cmd } => webhooks_cmd::run(core, cmd, ctx).await,
         Cmd::Route { cmd } => route_cmd::run(core, cmd, ctx).await,
         Cmd::Credit { cmd } => route_cmd::run_credit(core, cmd, ctx).await,
         Cmd::Join { token, replace } => satellite::join(core, token.clone(), *replace, ctx).await,

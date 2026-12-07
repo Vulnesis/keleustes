@@ -48,8 +48,9 @@ Deep links: `keleustes://repos/signin[:refresh][:browser|:token][@<connection id
 - Off GitHub a conflict resolution is a merge commit built with git and
   pushed with `--force-with-lease` (`signing: unsigned_push`); it needs the
   local CLI.
-- No webhooks: the poller reads every enabled connection and synthesises
-  push, CI run, release and security alert events.
+- The poller reads every enabled connection and synthesises push, CI run,
+  release and security alert events. [Webhooks](webhooks.md) are optional and
+  only make it read sooner.
 
 ## Install the CLIs
 
@@ -642,11 +643,11 @@ URL-encoded; `{r}` is `owner/name`.
 | Conflict commit | git data API, two parents | git push (§3.6) | git push (§3.6) |
 | Permission / association | payload `author_association` | `projects/{p}/members/all/{uid}` access level | `/collaborators/{login}/permission`; 403 → teams (as `permissionFromTeams`) |
 | Rate budget | headers + `rate_limit` | `RateLimit-*` headers | counted window |
-| Polling (no webhooks) | ETag 304s make idle polls free | `updated_after` cursor per repo | `since` cursor per repo (issues); pulls by `recentupdate` until older than cursor |
+| Polling | ETag 304s make idle polls free | `updated_after` cursor per repo | `since` cursor per repo (issues); pulls by `recentupdate` until older than cursor |
 
 Polling: the poller gets one cursor per `(connection, repo, list)` in
 `gh_etags` (key `cursor|<route>|<path>`, body = last `updated_at`). Webhooks
-stay out of scope: a desktop app has no public endpoint, as today.
+are optional and only wake the poller (docs/webhooks.md).
 
 ---
 
@@ -661,7 +662,7 @@ same ids and notes; pin it to a copy of
 | id | github | ghes | gitea | forgejo | gitlab | Keleustes note |
 |---|---|---|---|---|---|---|
 | connect | native | emulated | emulated | emulated | emulated | the CLI's own sign-in (gh / glab / tea) |
-| webhooks | native | native | emulated | emulated | emulated | **not used on desktop: polling on every kind** |
+| webhooks | native | native | emulated | emulated | emulated | optional, beside polling (docs/webhooks.md) |
 | repos | native | native | emulated | emulated | emulated | |
 | pull_requests | native | native | native | native | emulated (MR iid) | |
 | draft | native | native | emulated `WIP:` | emulated `WIP:` | emulated `Draft:` | |
