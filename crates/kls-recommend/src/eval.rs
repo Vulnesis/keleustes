@@ -7,6 +7,7 @@ use kls_readiness::facts::{Facts, Remote, Repo};
 use kls_readiness::model::{Finding, Outcome, Remedy, Scope, Severity};
 use serde_json::{Value, json};
 
+use crate::offer::State;
 use crate::rules::Rule;
 use crate::script;
 
@@ -26,7 +27,14 @@ pub fn applies(r: &Rule, repo: &Repo) -> bool {
     any_of(&r.when.ecosystems, &ctx.ecosystems())
         && any_of(&r.when.scanners, &scanners)
         && (!r.when.signing || repo.git.commit_gpgsign)
+        && (!r.when.ci || !repo.ci.is_empty())
+        && (!r.when.issues
+            || repo
+                .forge_remote()
+                .and_then(|m| m.issues.as_ref())
+                .is_some_and(|i| !i.is_empty()))
         && (r.script.is_some()
+            || r.offer.is_some()
             || script::applicable(r, ctx)
                 .iter()
                 .any(|c| !script::variants(c, ctx).is_empty()))
@@ -84,7 +92,7 @@ pub fn runs_here(r: &Rule, ctx: &RepoContext, f: &Facts) -> Vec<String> {
     pick(&|c| c.fallback).into_iter().take(1).collect()
 }
 
-fn severity(s: &str) -> Severity {
+pub(crate) fn severity(s: &str) -> Severity {
     match s {
         "low" => Severity::Low,
         "medium" => Severity::Medium,
@@ -312,11 +320,16 @@ pub fn repo_finding(r: &Rule, repo: &Repo, f: &Facts) -> Option<Finding> {
 }
 
 /// Every rule against every repository with a known context. Linked
-/// worktrees share their main clone's hooks and are skipped.
-pub fn evaluate(f: &Facts, rules: &[Rule]) -> Vec<Outcome> {
-    let mut out = Vec::new();
+/// worktrees share their main clone's hooks and are skipped. `st` is what
+/// offers are checked against.
+pub fn evaluate(f: &Facts, rules: &[Rule], st: Option<&State>) -> Vec<Outcome> {
+    let (offers, rules): (Vec<&Rule>, Vec<&Rule>) = rules.iter().partition(|r| r.offer.is_some());
+    let mut out: Vec<Outcome> = offers
+        .iter()
+        .filter_map(|r| crate::offer::evaluate(r, r.offer.as_ref()?, f, st))
+        .collect();
     for repo in f.repos.iter().filter(|r| r.context.known && !r.worktree) {
-        for r in rules {
+        for r in &rules {
             if let Some(x) = repo_finding(r, repo, f) {
                 out.push(Outcome::Found(x));
             }

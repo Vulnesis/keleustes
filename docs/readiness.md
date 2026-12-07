@@ -61,6 +61,7 @@ one stored for that repository.
 | Package Firewall | User-level registry config the CLI's `package-firewall` command writes (`~/.npmrc`, `~/.config/pip/pip.conf`, `~/.config/uv/uv.toml`, `~/.cargo/config.toml`, `~/.m2/settings.xml`, NuGet, Composer, ...) that names the firewall. Kept as ecosystem names. |
 | AI Firewall | AI client config the CLI's `ai-firewall` command writes (Claude Code, Codex, Continue, Aider, shell rc files) that names the gateway. Kept as client names. |
 | Clouds | CLI config present: `~/.aws/config`, gcloud configurations, Azure profile, `~/.kube/config`, Wrangler, doctl, fly, hcloud, OCI, Pulumi, Terraform Cloud. Kept as cloud names; never profiles, accounts or keys. |
+| Coding harnesses | A harness's folder in your home (`~/.claude`, `~/.codex`, ...; belai's table, vendored as `crates/kls-scan/src/harnesses.json`). Kept as its name and the names of your agents and skills there, never their text. |
 
 ## What is read
 

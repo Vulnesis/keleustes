@@ -2,6 +2,7 @@
 //! extended by the files in `<data>/library/recommendations/`.
 
 use crate::checks;
+use crate::offer::Offer;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -38,6 +39,23 @@ pub struct When {
     pub scanners: Option<Vec<String>>,
     /// Commits in this clone are signed (`commit.gpgsign`).
     pub signing: bool,
+    /// The repository has CI.
+    pub ci: bool,
+    /// The repository has open issues.
+    pub issues: bool,
+    /// Offers only: the machine Keleustes itself runs on.
+    pub local: bool,
+}
+
+impl When {
+    /// Whether nothing is asked of a repository, so an offer stands on a
+    /// machine without any.
+    pub fn any_repo(&self) -> bool {
+        Self {
+            local: false,
+            ..self.clone()
+        } == Self::default()
+    }
 }
 
 /// One command a rule can run.
@@ -90,6 +108,8 @@ pub struct Rule {
     /// A catalogue tool to offer installing when no choice can run here.
     pub install: Option<String>,
     pub webhook: Option<Webhook>,
+    /// Something other than a git hook ([`crate::offer`]).
+    pub offer: Option<Offer>,
     /// info, low, medium or high (default info).
     pub severity: String,
     pub disabled: bool,
@@ -119,13 +139,20 @@ impl Rule {
             bail!("rule id {:?} must be 1-50 of a-z, 0-9 and -", self.id);
         }
         if !self.disabled {
-            if !kls_scan::context::hooks::EVENTS.contains(&self.event.as_str()) {
+            if let Some(o) = &self.offer {
+                o.check().with_context(|| format!("rule {}", self.id))?;
+                if !self.event.is_empty() || !self.choose.is_empty() || self.script.is_some() {
+                    bail!("rule {}: an offer has no event, choose or script", self.id);
+                }
+            } else if !kls_scan::context::hooks::EVENTS.contains(&self.event.as_str()) {
                 bail!("rule {}: {:?} is not a git hook event", self.id, self.event);
             }
             if self.title.trim().is_empty() {
                 bail!("rule {}: a title is required", self.id);
             }
-            if let Some(s) = &self.script {
+            if self.offer.is_some() {
+                // Nothing to run.
+            } else if let Some(s) = &self.script {
                 if !checks::valid_name(s) {
                     bail!("rule {}: script {s:?} is not a check name", self.id);
                 }

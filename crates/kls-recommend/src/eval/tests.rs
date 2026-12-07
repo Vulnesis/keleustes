@@ -54,7 +54,8 @@ fn facts(tools: &[&str], repo: Repo) -> Facts {
 }
 
 fn found(f: &Facts) -> Vec<Finding> {
-    evaluate(f, &rules())
+    let st = State::default();
+    evaluate(f, &rules(), Some(&st))
         .into_iter()
         .map(|o| match o {
             Outcome::Found(x) => x,

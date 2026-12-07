@@ -13,7 +13,8 @@ The folder is `library` in the data directory (on Linux
 | `library.files` | `true` | `false` leaves the folder alone and keeps the library in the database only. |
 | `library.dir` | empty | Another folder for the library. |
 
-`keleustes library dir` prints the folder. `keleustes library sync` runs one
+`keleustes library install` adds an agent or skill to a coding harness
+([Offers](recommendations.md#offers)). `keleustes library dir` prints the folder. `keleustes library sync` runs one
 pass now. The running app also runs one at start, after every save in the
 app, and every 3 seconds.
 

@@ -16,16 +16,20 @@
 //!   to the repository in a pull request (`propose_pr`), or the tool's
 //!   install commands.
 //!
+//! A rule can offer a workflow, agents or a skill instead ([`offer`]).
+//!
 //! Findings go through the readiness reconcile, so they open, refresh,
 //! close when the hook appears and stay dismissed when dismissed.
 
 pub mod checks;
 pub mod eval;
 pub mod library;
+pub mod offer;
 pub mod rules;
 pub mod script;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Rule family prefix: findings are `recommend.<id>`.
 pub const FAMILY: &str = "recommend";
@@ -41,15 +45,31 @@ pub fn rules_dir(data: &Path) -> PathBuf {
 /// Every process that ingests reports calls this before its first ingest.
 pub fn register(data: &Path) {
     let fallback = rules_dir(data);
+    let load = move || rules::load(Some(&library::dir().unwrap_or_else(|| fallback.clone())));
+    let offers = load.clone();
+    kls_readiness::lookups::register(
+        FAMILY,
+        Arc::new(move |core| {
+            let (rules, _) = offers();
+            Box::pin(async move { Ok(serde_json::to_value(offer::state(&core, &rules).await?)?) })
+        }),
+    );
+    kls_readiness::fix::register(
+        offer::USE_TEMPLATE,
+        Arc::new(|core, args| Box::pin(offer::use_template(core, args))),
+    );
     kls_readiness::rules::register(
         FAMILY,
-        Box::new(move |f, _l, _o| {
-            let dir = library::dir().unwrap_or_else(|| fallback.clone());
-            let (rules, problems) = rules::load(Some(&dir));
+        Box::new(move |f, l, _o| {
+            let (rules, problems) = load();
             for p in problems {
                 tracing::warn!("recommendation rules: {p}");
             }
-            eval::evaluate(f, &rules)
+            let st = l
+                .extra
+                .get(FAMILY)
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            eval::evaluate(f, &rules, st.as_ref())
         }),
     );
 }

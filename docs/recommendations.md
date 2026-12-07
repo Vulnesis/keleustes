@@ -2,7 +2,9 @@
 
 Keleustes recommends git hooks for each repository, based on what the
 repository is built with (see [Repository context](readiness.md#repository-context))
-and what is installed on the machine. Recommendations are readiness actions
+and what is installed on the machine. It also [offers](#offers) workflows
+for the repositories it manages, and agents and a skill for the coding
+harnesses on a machine. Recommendations are readiness actions
 under the rule family `recommend.*`. They appear in the same list, and you
 run, dismiss and mark them done the same way.
 
@@ -121,6 +123,52 @@ Both fixes are audited and respect the kill switch, like every readiness
 fix. A local install on another machine is queued for that machine's
 reporter.
 
+## Offers
+
+An offer is one action per machine, whatever the number of repositories.
+
+| Rule | Offers | When |
+|---|---|---|
+| `recommend.workflow-issue-fix` | Workflow `issue-fix` | Open issues |
+| `recommend.workflow-remediation` | Workflow `remediation-candidates` | Open issues |
+| `recommend.workflow-follow-up` | Workflow `remediation-follow-up` | Open issues |
+| `recommend.workflow-ci-failure` | Workflow `ci-failure-fixer` | CI and a test suite |
+| `recommend.workflow-hardening` | Workflow `actions-workflow-hardening` | CI |
+| `recommend.workflow-dependency-alerts` | Workflow `dependabot-alert-triage` | A package manifest |
+| `recommend.workflow-secret-alerts` | Workflow `secret-leak-response` | Always |
+| `recommend.workflow-code-scanning` | Workflow `code-scanning-triage` | CodeQL or Semgrep config |
+| `recommend.agents-dependencies` | The dependency triage agent of each ecosystem | A package manifest |
+| `recommend.skill-operator` | Skill `keleustes-operator` | The machine Keleustes runs on |
+
+**Workflows.** The action is on the machine Keleustes runs on. It lists the
+managed repositories with a clone there that no workflow covers, and how
+many matching events went unanswered in the last 30 days. The fix
+(`use_template`) makes a draft limited to those repositories. Nothing runs
+until you publish it. A repository is covered by a workflow made from the
+same template (a draft counts), or by a live one the rule names in
+`satisfied_by`: a template id, `default:<key>` for a seeded default, or
+`event:<name>` for any workflow started by that event.
+
+**Agents and skills.** The action has one fix (`install_library`) for each
+harness found that can take them, which adds the files for your account
+(`~/.claude/agents`, `~/.config/opencode/agent`, `~/.agents/skills`, ...).
+Once one harness has them all, the action closes. To add an agent or skill
+from your library anywhere else, or to one repository:
+
+```
+keleustes library install agent belai:deps-go --harness claude-code
+keleustes library install skill keleustes-operator --harness codex --repo .
+```
+
+- Agents are written for Claude Code and opencode. Other harnesses' agent
+  formats are not supported yet. Skills go to every harness with a skills
+  folder.
+- The library's item is used before the builtin of the same name. The part
+  of the name before `:` is dropped.
+- An agent limited to reading stays limited. The model is left to the
+  harness.
+- A file that is already there with other text is never replaced.
+
 ## Paired workflows
 
 Each rule can name the forge event and the workflow template that do the
@@ -190,7 +238,11 @@ rules:
 | `when.ecosystems`, `when.iac`, `when.languages` | The repository has one of these. An empty list means any. |
 | `when.test_suites` | The repository has a detected test suite. |
 | `when.scanners` | The repository has config for one of these scanners (`vulnesis`, `semgrep`, `gitleaks`, ...). An empty list means any. |
+| `when.ci` | The repository has CI definitions. |
+| `when.issues` | The repository has open issues. |
+| `when.local` | Offers only: the machine Keleustes runs on. |
 | `when.signing` | `commit.gpgsign` is on in the clone. |
+| `offer` | One of `workflow: <template id>`, `skill: <name>` or `agents: [{name, ecosystems}]`, instead of a hook (no `event`, `choose` or `script`). See [Offers](#offers). |
 | `script` | A [check](#checks) to run, instead of `choose`. |
 | `satisfied_by` | Programs that mean an existing hook already covers the rule. `cargo audit` also matches `cargo audit --deny warnings`. |
 | `choose[].run` | The command. `{tests}` stands for the detected test suites, `{install}` for installing the lockfiles the Package Firewall serves. All of them run. |

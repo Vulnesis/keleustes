@@ -218,3 +218,125 @@ rules:
       scanners: [vulnesis]
     script: vex-with-fix
     severity: low
+
+  # Offers: a workflow for the repositories Keleustes manages, or agents and
+  # a skill for the coding harnesses on a machine.
+  - id: workflow-issue-fix
+    title: Fix issues from a label
+    description: >-
+      Labelling an issue sf:fix starts a crew on it, which answers with a
+      draft pull request.
+    when:
+      issues: true
+    satisfied_by: ["default:issue-to-pr"]
+    offer:
+      workflow: issue-fix
+
+  - id: workflow-remediation
+    title: Remediate hard problems with several candidate pull requests
+    description: >-
+      Labelling an issue sf:remediate fixes it at once when that is easy.
+      Otherwise several crews each try another approach, and you pick the
+      pull request to merge.
+    when:
+      issues: true
+    offer:
+      workflow: remediation-candidates
+
+  - id: workflow-follow-up
+    title: Continue work when someone comments
+    description: >-
+      A comment on an issue or pull request the factory worked on is taken
+      up on the same branch.
+    when:
+      issues: true
+    offer:
+      workflow: remediation-follow-up
+
+  - id: workflow-ci-failure
+    title: Fix failing checks
+    description: A failed check on a pull request gets a fix proposed.
+    when:
+      ci: true
+      test_suites: true
+    satisfied_by: ["default:ci-fix"]
+    offer:
+      workflow: ci-failure-fixer
+
+  - id: workflow-hardening
+    title: Review changes to CI workflows
+    description: >-
+      A pull request that changes a GitHub Actions workflow is checked for
+      unpinned actions and broad permissions.
+    when:
+      ci: true
+    satisfied_by: ["default:cli-gha-posture"]
+    offer:
+      workflow: actions-workflow-hardening
+
+  - id: workflow-dependency-alerts
+    title: Triage dependency alerts
+    description: >-
+      A new Dependabot alert is checked for whether the repository is
+      really affected.
+    when:
+      ecosystems: []
+    satisfied_by: ["event:dependabot_alert.created"]
+    offer:
+      workflow: dependabot-alert-triage
+
+  - id: workflow-secret-alerts
+    title: Respond to leaked secrets
+    description: A new secret scanning alert starts the leak response.
+    satisfied_by: ["event:secret_scanning_alert.created"]
+    severity: low
+    offer:
+      workflow: secret-leak-response
+
+  - id: workflow-code-scanning
+    title: Triage code scanning alerts
+    description: A new code scanning alert is checked against the code.
+    when:
+      scanners: [codeql, semgrep]
+    satisfied_by: ["event:code_scanning_alert.created"]
+    offer:
+      workflow: code-scanning-triage
+
+  - id: agents-dependencies
+    title: Add the dependency triage agents your repositories need
+    description: >-
+      Read-only agents that judge a dependency finding for one ecosystem
+      and name the exact manifest change. belai has them built in; this
+      adds them to another coding harness for your account.
+    when:
+      ecosystems: []
+    offer:
+      agents:
+        - name: "belai:deps-go"
+          ecosystems: [golang]
+        - name: "belai:deps-javascript"
+          ecosystems: [npm, deno]
+        - name: "belai:deps-python"
+          ecosystems: [pypi, conda]
+        - name: "belai:deps-rust"
+          ecosystems: [cargo]
+        - name: "belai:deps-ruby"
+          ecosystems: [rubygems]
+        - name: "belai:deps-php"
+          ecosystems: [composer]
+        - name: "belai:deps-jvm"
+          ecosystems: [maven, clojars]
+        - name: "belai:deps-dotnet"
+          ecosystems: [nuget]
+        - name: "belai:deps-apple"
+          ecosystems: [swift, cocoapods, carthage]
+
+  - id: skill-operator
+    title: Teach your coding harness to drive Keleustes
+    description: >-
+      The keleustes-operator skill covers starting sessions, answering
+      their questions and reading results with the keleustes command.
+    when:
+      local: true
+    offer:
+      skill: keleustes-operator

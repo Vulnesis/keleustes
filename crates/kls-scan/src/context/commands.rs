@@ -211,7 +211,7 @@ fn has_dotnet_project(root: &Path) -> bool {
 pub(crate) fn just_recipes(root: &Path) -> Vec<String> {
     let Some(text) = ["justfile", "Justfile", ".justfile"]
         .iter()
-        .find_map(|n| super::read_small(&root.join(n), 256 * 1024))
+        .find_map(|n| super::read_small(&root.join(n), 1024 * 1024))
     else {
         return Vec::new();
     };
