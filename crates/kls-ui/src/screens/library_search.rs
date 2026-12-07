@@ -8,16 +8,20 @@
 use crate::fmt;
 use crate::icons;
 use crate::kit;
+use crate::kit::dialog::{self, Act, Dialog, Foot};
+use crate::kit::field::{self, Field, Sep, weight};
 use crate::loader::Loader;
 use crate::model::{Model, Notice};
 use crate::theme;
 use egui::{Align, Color32, Layout, Margin, RichText, Stroke, Ui, vec2};
 use egui_extras::{Column, TableBuilder};
+use kls_core::libsearch::kls_libsearch::catalogue::Tap;
 use kls_core::libsearch::kls_libsearch::{
-    Class, Ecosystem, Flag, GhApi, Hit, ItemType, LicenceClass, LicencePolicy, Locator, NoteKind,
-    Query, Trust,
+    Class, Converted, Ecosystem, Flag, GhApi, Hit, ItemType, LicenceClass, LicencePolicy, Locator,
+    Mode, NoteKind, Query, Trust, fetch,
 };
 use kls_core::libsearch::{self as ls, Ack, Preview, SearchResult, Status};
+use kls_core::vault;
 use kls_store::libsearch::{BundleEntry, Provenance, UpdateState};
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -27,7 +31,9 @@ pub const READY: bool = true;
 
 const DEBOUNCE: Duration = Duration::from_millis(300);
 const FILTER_W: f32 = 220.0;
-const PREVIEW_W: f32 = 380.0;
+const PREVIEW_W: f32 = 340.0;
+/// The least width of the results table, with its column gaps.
+const RESULTS_W: f32 = 562.0;
 const GAP: f32 = 16.0;
 
 pub fn type_icon(t: ItemType) -> &'static str {
@@ -64,12 +70,50 @@ fn flag_icon(f: &Flag) -> &'static str {
     }
 }
 
+/// A scan flag in plain words.
 fn flag_text(f: &Flag) -> String {
-    let d = f.detail();
-    if d.is_empty() {
-        f.name().to_string()
-    } else {
-        format!("{}  {d}", f.name())
+    match f {
+        Flag::RunsCode => "It runs commands on the node".into(),
+        Flag::ShellExpansion => "Using it runs shell commands written in its text".into(),
+        Flag::FileInclude => "It puts files from the node into its prompt".into(),
+        Flag::PipeToShell => "It pipes a download into a shell".into(),
+        Flag::RemoteUrl(host) => format!("It contacts {host}"),
+        Flag::HiddenText => "It had hidden characters, which were removed".into(),
+        Flag::SecretLike => "It contains text that looks like a key or password".into(),
+        Flag::PromptInjection => {
+            "It has text that may try to override an agent's instructions".into()
+        }
+        Flag::LongBase64 => "It contains a long block of encoded data".into(),
+        Flag::Upstream(why) => format!("Its source warns about it: {why}"),
+        Flag::ProtocolMismatch => {
+            "It was written for another tool and converted, so it may behave differently".into()
+        }
+        Flag::FilesNotCarried(1) => "1 file is not carried over".into(),
+        Flag::FilesNotCarried(n) => format!("{n} files are not carried over"),
+        Flag::NeedsProgram(p) => format!("It needs {p} on the node"),
+        Flag::LicenceUnknown => "Its licence is unknown".into(),
+        Flag::LicenceRestricted(l) => format!("Its licence is {l}, which sets terms on its use"),
+        Flag::Refused(why) => format!("Refused: {why}"),
+    }
+}
+
+fn licence_flag(f: &Flag) -> bool {
+    matches!(f, Flag::LicenceUnknown | Flag::LicenceRestricted(_))
+}
+
+/// What the converter left out, at most eight names.
+fn dropped_text(c: &Converted) -> Option<String> {
+    let all: Vec<&str> = c
+        .notes
+        .iter()
+        .filter(|n| n.kind == NoteKind::Dropped)
+        .map(|n| n.field.as_str())
+        .collect();
+    let shown = all.iter().take(8).copied().collect::<Vec<_>>().join(", ");
+    match all.len() {
+        0 => None,
+        n if n > 8 => Some(format!("Not carried over: {shown} and {} more", n - 8)),
+        _ => Some(format!("Not carried over: {shown}")),
     }
 }
 
@@ -109,10 +153,83 @@ enum View {
 }
 
 /// The review dialog's state.
+#[derive(Default)]
 struct Review {
     ticks: BTreeSet<String>,
+    /// One tick for the licence: its scan flag and `Ack::licence`.
     licence: bool,
     rename: String,
+}
+
+impl Review {
+    fn needs_licence(c: &Converted) -> bool {
+        c.licence.needs_ack() || c.flags.iter().any(licence_flag)
+    }
+
+    /// How many boxes are still empty.
+    fn left(&self, c: &Converted) -> usize {
+        let flags = c
+            .review_flags()
+            .into_iter()
+            .filter(|f| !licence_flag(f) && !self.ticks.contains(&f.key()))
+            .count();
+        flags + usize::from(Self::needs_licence(c) && !self.licence)
+    }
+
+    /// What holds the import back, or that nothing does, and whether it can go.
+    fn say(&self, c: &Converted, update: bool, stopped: bool) -> (String, bool) {
+        let name = self.rename.trim();
+        if stopped {
+            ("The factory is stopped".into(), false)
+        } else if name.is_empty() {
+            ("Give it a name".into(), false)
+        } else if !vault::valid_name(name) {
+            ("Change the name to continue".into(), false)
+        } else {
+            match self.left(c) {
+                0 if update => ("Ready to update".into(), true),
+                0 => ("Ready to import".into(), true),
+                n => (format!("{n} left to check"), false),
+            }
+        }
+    }
+
+    fn ack(&self, c: &Converted) -> Ack {
+        Ack {
+            flags: c.review_flags().into_iter().cloned().collect(),
+            licence: c.licence.needs_ack() && self.licence,
+            rename: Some(self.rename.trim().to_string()).filter(|n| *n != c.name),
+        }
+    }
+}
+
+/// The document with another name in it. The library refuses an item whose
+/// document is named differently. `None` when the text holds no name.
+fn renamed_doc(c: &Converted, name: &str) -> Option<String> {
+    let text = c.doc_text();
+    if matches!(c.target.kind(), "hook" | "mcp") {
+        let mut v: serde_json::Value = serde_json::from_str(&text).ok()?;
+        v.as_object_mut()?.insert("name".into(), name.into());
+        return Some(v.to_string());
+    }
+    let head = text.strip_prefix("---\n")?;
+    let end = head.find("\n---")?;
+    let at = if head.starts_with("name:") {
+        0
+    } else {
+        head[..end].find("\nname:")? + 1
+    };
+    let stop = at + head[at..].find('\n')?;
+    Some(format!("---\n{}name: {name}{}", &head[..at], &head[stop..]))
+}
+
+/// Where the import lands. Another name is looked up only when it is saved.
+fn saved_as(existing: Option<i64>, renamed: bool) -> String {
+    match existing {
+        _ if renamed => "A new version if that name exists, or a new item".into(),
+        Some(v) => format!("Existing item, version {}", v + 1),
+        None => "New item, version 1".into(),
+    }
 }
 
 type BundleLoader = ((String, i64), Loader<Vec<BundleEntry>>);
@@ -169,6 +286,8 @@ pub struct Discover {
     review: Option<Review>,
     view: View,
     show_sources: bool,
+    /// Add a website index instead of a repository.
+    add_site: bool,
     tap_spec: String,
     tap_globs: String,
     tap_type: Option<ItemType>,
@@ -222,6 +341,7 @@ impl Discover {
             review: None,
             view: View::Results,
             show_sources: false,
+            add_site: false,
             tap_spec: String::new(),
             tap_globs: String::new(),
             tap_type: None,
@@ -398,11 +518,9 @@ impl Discover {
     fn search_row(&mut self, ui: &mut Ui, res: Option<&SearchResult>) {
         let pal = theme::palette(ui.ctx());
         ui.horizontal_wrapped(|ui| {
-            let r = ui.add(
-                egui::TextEdit::singleline(&mut self.text)
-                    .hint_text(icons::label(icons::MAGNIFYING_GLASS, "Search"))
-                    .desired_width(320.0),
-            );
+            let r = Field::search("Search every source")
+                .width(320.0)
+                .text(ui, &mut self.text);
             if r.changed() {
                 self.mark_dirty();
             }
@@ -437,7 +555,7 @@ impl Discover {
     ) {
         let w = ui.available_width();
         let h = ui.available_height();
-        let wide = w >= FILTER_W + PREVIEW_W + 420.0 + 2.0 * GAP;
+        let wide = w >= FILTER_W + PREVIEW_W + RESULTS_W + 2.0 * GAP;
         let res = match result {
             None => {
                 ui.spinner();
@@ -515,7 +633,10 @@ impl Discover {
             for (e, n) in ecos {
                 let mut on = self.ecos.is_empty() || self.ecos.contains(&e);
                 ui.horizontal(|ui| {
-                    if ui.checkbox(&mut on, e.label()).changed() {
+                    let r = beside(ui, 40.0, |ui| {
+                        Field::new(e.label()).salt("eco").check(ui, &mut on)
+                    });
+                    if r.changed() {
                         if self.ecos.is_empty() {
                             // From "all" to "all but this one".
                             self.ecos = res.facets.ecosystems.keys().copied().collect();
@@ -537,17 +658,12 @@ impl Discover {
             for s in status.sources.iter().filter(|s| s.on) {
                 let mut on = !self.off_sources.contains(&s.id);
                 ui.horizontal(|ui| {
-                    let icon = if s.id.starts_with("gh:") {
-                        icons::GITHUB_LOGO
-                    } else if s.types == [ItemType::Mcp] {
-                        icons::PLUG
-                    } else {
-                        icons::GLOBE
-                    };
-                    if ui
-                        .checkbox(&mut on, format!("{icon} {}", s.label))
-                        .changed()
-                    {
+                    // A no-break space keeps the icon on the name's first line.
+                    let label = format!("{}\u{a0}{}", source_icon(s), s.label);
+                    let r = beside(ui, 66.0, |ui| {
+                        Field::new(&label).salt(&s.id).check(ui, &mut on)
+                    });
+                    if r.changed() {
                         if on {
                             self.off_sources.remove(&s.id);
                         } else {
@@ -561,23 +677,20 @@ impl Discover {
                 });
             }
             ui.add_space(8.0);
-            ui.label(kit::caps("Licence", pal.muted));
-            ui.horizontal_wrapped(|ui| {
-                for (p, l) in [
-                    (LicencePolicy::Any, "Any"),
-                    (LicencePolicy::Permissive, "Permissive"),
-                    (LicencePolicy::KnownOnly, "Known"),
-                ] {
-                    if ui.radio_value(&mut self.licence, p, l).changed() {
-                        changed = true;
-                    }
-                }
-            });
+            let policies = [
+                (LicencePolicy::Any, "Any"),
+                (LicencePolicy::Permissive, "Permissive"),
+                (LicencePolicy::KnownOnly, "Known"),
+            ];
+            changed |= Field::new("Licence")
+                .select(ui, &mut self.licence, &policies)
+                .changed();
+            ui.add_space(8.0);
             ui.label(kit::caps("Trust", pal.muted));
-            ui.horizontal_wrapped(|ui| {
+            ui.vertical(|ui| {
                 for t in Trust::ALL {
                     let mut on = self.trust.is_empty() || self.trust.contains(&t);
-                    if ui.checkbox(&mut on, trust_label(t)).changed() {
+                    if Field::new(trust_label(t)).check(ui, &mut on).changed() {
                         if self.trust.is_empty() {
                             self.trust = Trust::ALL.into_iter().collect();
                         }
@@ -593,17 +706,12 @@ impl Discover {
                     }
                 }
             });
-            if ui
-                .checkbox(
-                    &mut self.hide_flagged,
-                    icons::label(icons::PROHIBIT, "Hide flagged"),
-                )
-                .changed()
-            {
-                changed = true;
-            }
             ui.add_space(8.0);
-            budget_line(ui, status, now);
+            changed |= Field::new("Hide flagged")
+                .switch(ui, &mut self.hide_flagged)
+                .changed();
+            ui.add_space(8.0);
+            field::help_line(ui, &budget_text(status, now), pal.muted);
             if changed {
                 self.mark_dirty();
             }
@@ -637,14 +745,14 @@ impl Discover {
                 .resizable(true)
                 .sense(egui::Sense::click())
                 .max_scroll_height(max_h)
-                .column(Column::remainder().at_least(140.0).clip(true))
-                .column(Column::initial(40.0))
+                .column(Column::remainder().at_least(120.0).clip(true))
+                .column(Column::initial(34.0))
+                .column(Column::initial(80.0).clip(true))
                 .column(Column::initial(90.0).clip(true))
-                .column(Column::initial(110.0).clip(true))
-                .column(Column::initial(70.0).clip(true))
+                .column(Column::initial(66.0).clip(true))
+                .column(Column::initial(40.0))
                 .column(Column::initial(50.0))
-                .column(Column::initial(50.0))
-                .column(Column::initial(36.0))
+                .column(Column::initial(26.0))
                 .header(30.0, |mut h| {
                     for t in ["Name", "Type", "Eco", "Source", "Lic", "★", "Upd", ""] {
                         h.col(|ui| {
@@ -700,13 +808,13 @@ impl Discover {
                         row.col(|ui| {
                             kit::rule(ui);
                             ui.label(
-                                RichText::new(h.popularity.map(compact).unwrap_or("—".into()))
+                                RichText::new(h.popularity.map(compact).unwrap_or("-".into()))
                                     .color(pal.muted),
                             );
                         });
                         row.col(|ui| {
                             kit::rule(ui);
-                            let t = h.updated_at.map(|u| fmt::ago(now, u)).unwrap_or("—".into());
+                            let t = h.updated_at.map(|u| fmt::ago(now, u)).unwrap_or("-".into());
                             ui.label(RichText::new(t).color(pal.muted));
                         });
                         row.col(|ui| {
@@ -912,17 +1020,12 @@ impl Discover {
                 }
             }),
             Tab::Converted => {
-                let mut changed = false;
-                mono_frame(ui, &mut |ui: &mut Ui| {
-                    changed = ui
-                        .add(
-                            egui::TextEdit::multiline(&mut self.edit)
-                                .font(egui::TextStyle::Monospace)
-                                .frame(egui::Frame::NONE)
-                                .desired_width(f32::INFINITY),
-                        )
-                        .changed();
-                });
+                // Another item's text must not be one undo away.
+                let changed = Field::bare("Converted text")
+                    .salt(&self.preview_key)
+                    .mono()
+                    .area(ui, &mut self.edit, 12)
+                    .changed();
                 if changed {
                     self.edit_dirty = true;
                     let mut q = p.clone();
@@ -1014,36 +1117,7 @@ impl Discover {
                     .size(12.0),
             );
         }
-        let dropped: Vec<&str> = c
-            .notes
-            .iter()
-            .filter(|n| n.kind == NoteKind::Dropped)
-            .map(|n| n.field.as_str())
-            .take(8)
-            .collect();
-        if !dropped.is_empty() {
-            ui.label(
-                RichText::new(icons::label(
-                    icons::INFO,
-                    &format!("dropped: {}", dropped.join(", ")),
-                ))
-                .color(pal.muted)
-                .size(12.0),
-            );
-        }
-        if let Some(n) = c.flags.iter().find_map(|f| match f {
-            Flag::FilesNotCarried(n) => Some(*n),
-            _ => None,
-        }) {
-            ui.label(
-                RichText::new(icons::label(
-                    icons::INFO,
-                    &format!("files not carried: {n}"),
-                ))
-                .color(pal.muted)
-                .size(12.0),
-            );
-        }
+        not_carried_ui(ui, c);
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
             let can = !stopped && self.edit_error.is_none();
@@ -1063,9 +1137,8 @@ impl Discover {
                 .clicked()
             {
                 self.review = Some(Review {
-                    ticks: BTreeSet::new(),
-                    licence: false,
                     rename: p.converted.name.clone(),
+                    ..Default::default()
                 });
             }
             // Formats only belai reads: convert on a node, then review.
@@ -1116,368 +1189,208 @@ impl Discover {
         let pal = theme::palette(ctx);
         let c = &p.converted;
         let t = ItemType::parse(c.target.kind()).unwrap_or(p.hit.item_type);
-        let mut close = false;
-        let title = if p.update_of.is_some() {
-            icons::label(
-                icons::ARROWS_CLOCKWISE,
-                &format!("Update {} {}", type_icon(t), c.name),
-            )
+        let update = p.update_of.is_some();
+        let (verb, icon) = if update {
+            ("Update", icons::ARROWS_CLOCKWISE)
         } else {
-            icons::label(
-                icons::DOWNLOAD_SIMPLE,
-                &format!("Import {} {}", type_icon(t), c.name),
-            )
+            ("Import", icons::DOWNLOAD_SIMPLE)
         };
-        egui::Window::new(title)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(440.0)
-            .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    let at = c
-                        .upstream
-                        .commit
-                        .as_deref()
-                        .map(short_sha)
-                        .or(c.upstream.version.clone())
-                        .unwrap_or_default();
-                    ui.label(icons::label(
-                        icons::GITHUB_LOGO,
-                        &format!("{} @ {at}", p.hit.locator.short()),
-                    ));
-                    ui.label(
-                        RichText::new(icons::label(icons::FINGERPRINT, &short_sha(&c.sha256)))
-                            .monospace(),
-                    )
-                    .on_hover_text(&c.sha256);
-                    licence_chip(ui, &c.licence.spdx, c.licence.class);
-                });
-                if let Some(r) = c.refused() {
-                    ui.add_space(8.0);
-                    ui.colored_label(pal.red, icons::label(icons::PROHIBIT, &r));
-                    ui.add_space(8.0);
-                    if kit::ghost_button(ui, &icons::label(icons::X, "Close")).clicked() {
-                        close = true;
+        let title = format!("{verb} {}", type_word(t));
+        let act = Dialog::new("lib_review", icon, &title)
+            .width(600.0)
+            .show(ctx, |d| {
+                let refused = c.refused();
+                d.body(|ui| {
+                    review_facts(ui, &p, rv.rename.trim() != c.name, t);
+                    if let Some(r) = &refused {
+                        ui.label(
+                            RichText::new(icons::label(
+                                icons::PROHIBIT,
+                                &format!("It cannot be imported: {r}"),
+                            ))
+                            .color(pal.red),
+                        );
+                        return;
                     }
-                    return;
-                }
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    kit::field_label(ui, "Name");
-                    ui.add(egui::TextEdit::singleline(&mut rv.rename).desired_width(200.0));
-                    let target = match &p.existing {
-                        Some((_, v, _)) => format!("v{} of existing", v + 1),
-                        None => "New".to_string(),
-                    };
-                    ui.label(RichText::new(target).color(pal.muted));
-                });
-                if t == ItemType::Hook {
-                    ui.label(
-                        RichText::new(icons::label(
-                            icons::LIGHTNING,
-                            "RunsCode · stored, not installed",
-                        ))
-                        .color(pal.amber),
-                    );
-                }
-                if t == ItemType::Mcp
-                    && let Some(argv) = mcp_argv(&c.doc)
-                {
-                    ui.label(
-                        RichText::new(icons::label(icons::PLUG, &argv))
-                            .monospace()
-                            .size(12.0),
-                    );
-                }
-                let review = c.review_flags();
-                if !review.is_empty() || c.licence.needs_ack() {
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(icons::label(icons::SHIELD_WARNING, "Review")).strong());
-                }
-                for f in &review {
-                    let key = f.key();
-                    let mut on = rv.ticks.contains(&key);
-                    if ui
-                        .checkbox(&mut on, icons::label(flag_icon(f), &flag_text(f)))
-                        .changed()
-                    {
-                        if on {
-                            rv.ticks.insert(key);
-                        } else {
-                            rv.ticks.remove(&key);
-                        }
-                    }
-                }
-                if c.licence.needs_ack() {
-                    let l = if c.licence.spdx.is_empty() {
-                        "Licence: unknown".to_string()
-                    } else {
-                        format!("Licence: {}", c.licence.spdx)
-                    };
-                    ui.checkbox(&mut rv.licence, icons::label(icons::LOCK_SIMPLE, &l));
-                }
-                let dropped: Vec<&str> = c
-                    .notes
-                    .iter()
-                    .filter(|n| n.kind == NoteKind::Dropped)
-                    .map(|n| n.field.as_str())
-                    .take(8)
-                    .collect();
-                if !dropped.is_empty() {
-                    ui.label(
-                        RichText::new(icons::label(
-                            icons::INFO,
-                            &format!("dropped: {}", dropped.join(", ")),
-                        ))
-                        .color(pal.muted)
-                        .size(12.0),
-                    );
-                }
-                ui.add_space(8.0);
-                let all = review.iter().all(|f| rv.ticks.contains(&f.key()))
-                    && (!c.licence.needs_ack() || rv.licence)
-                    && !stopped;
-                ui.horizontal(|ui| {
-                    let label = if p.update_of.is_some() {
-                        icons::label(icons::ARROWS_CLOCKWISE, "Update")
-                    } else {
-                        icons::label(icons::DOWNLOAD_SIMPLE, "Import")
-                    };
-                    if ui
-                        .add_enabled_ui(all, |ui| theme::primary_button(ui, &label))
-                        .inner
-                        .clicked()
-                    {
-                        let ack = Ack {
-                            flags: review.iter().map(|f| (*f).clone()).collect(),
-                            licence: rv.licence,
-                            rename: Some(rv.rename.trim().to_string()).filter(|n| *n != c.name),
-                        };
-                        let p = p.clone();
-                        model.act(move |m| async move {
-                            let (_, v) = ls::import(m.core(), &p, &ack).await?;
-                            Ok(Some(Notice::Info(format!(
-                                "Imported {} v{v}",
-                                ack.rename.as_deref().unwrap_or(&p.converted.name)
-                            ))))
+                    Field::new("Name")
+                        .mono()
+                        .error(super::library::name_error(&rv.rename))
+                        .text(ui, &mut rv.rename);
+                    if t == ItemType::Hook || c.flags.contains(&Flag::RunsCode) {
+                        kit::inset(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(icons::WARNING).color(pal.amber));
+                                ui.label(weight("This item runs code", 600.0).color(pal.text));
+                            });
+                            field::help_line(
+                                ui,
+                                "Importing stores it. Nothing runs until you install it on a node.",
+                                pal.muted,
+                            );
                         });
-                        close = true;
                     }
-                    if kit::ghost_button(ui, &icons::label(icons::X, "Cancel")).clicked() {
-                        close = true;
-                    }
+                    review_checks(ui, rv, c);
+                    not_carried_ui(ui, c);
                 });
+                if refused.is_some() {
+                    return d.foot(Foot::new("").cancel("Close"));
+                }
+                let (say, ready) = rv.say(c, update, stopped);
+                d.foot(Foot::new(verb).icon(icon).say(say).ready(ready))
             });
-        if close {
+        if act == Act::Go {
+            let (mut p, ack) = (p.clone(), rv.ack(c));
+            model.act(move |m| async move {
+                if let Some(text) = ack
+                    .rename
+                    .as_deref()
+                    .and_then(|n| renamed_doc(&p.converted, n))
+                {
+                    ls::edit_converted(&mut p, &text)?;
+                }
+                let (_, v) = ls::import(m.core(), &p, &ack).await?;
+                Ok(Some(Notice::Info(format!(
+                    "Imported {} v{v}",
+                    ack.rename.as_deref().unwrap_or(&p.converted.name)
+                ))))
+            });
+        }
+        if matches!(act, Act::Go | Act::Close) {
             self.review = None;
         }
     }
 
-    fn sources_ui(&mut self, ctx: &egui::Context, model: &Model, status: &Status) {
-        let pal = theme::palette(ctx);
-        let now = kls_store::now_ms();
-        let mut open = true;
-        egui::Window::new(icons::label(icons::GLOBE, "Sources"))
-            .open(&mut open)
-            .default_width(720.0)
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height(420.0)
-                    .show(ui, |ui| {
-                        egui::Grid::new("ls_sources")
-                            .num_columns(8)
-                            .spacing([12.0, 6.0])
-                            .striped(true)
-                            .show(ui, |ui| {
-                                for h in [
-                                    "On", "Source", "Types", "Mode", "Last", "Items", "Status", "",
-                                ] {
-                                    ui.label(kit::caps(h, pal.muted));
-                                }
-                                ui.end_row();
-                                for s in &status.sources {
-                                    let mut on = s.on;
-                                    if ui.checkbox(&mut on, "").changed() {
-                                        let id = s.id.clone();
-                                        model.act(move |m| async move {
-                                            ls::set_source(m.core(), &id, on).await?;
-                                            Ok(None)
-                                        });
-                                    }
-                                    let icon = if s.id.starts_with("gh:") {
-                                        icons::GITHUB_LOGO
-                                    } else if s.types == [ItemType::Mcp] {
-                                        icons::PLUG
-                                    } else {
-                                        icons::GLOBE
-                                    };
-                                    let mut label = format!("{icon} {}", s.label);
-                                    if s.needs_gh {
-                                        label.push_str(" · gh");
-                                    }
-                                    ui.label(label);
-                                    ui.label(
-                                        s.types.iter().map(|t| type_icon(*t)).collect::<String>(),
-                                    );
-                                    ui.label(RichText::new(s.mode.label()).monospace());
-                                    let last = match (&s.state, s.mode.indexed()) {
-                                        (_, false) => "live".to_string(),
-                                        (Some(st), true) => {
-                                            let mut t = st
-                                                .refreshed_at
-                                                .map(|r| fmt::ago(now, r))
-                                                .unwrap_or("—".into());
-                                            if let Some(c) = &st.commit {
-                                                t.push_str(&format!(
-                                                    "@{}",
-                                                    c.chars().take(4).collect::<String>()
-                                                ));
-                                            }
-                                            t
-                                        }
-                                        (None, true) => "—".into(),
-                                    };
-                                    ui.label(RichText::new(last).color(pal.muted));
-                                    let items = s
-                                        .state
-                                        .as_ref()
-                                        .map(|st| compact(st.items.max(0) as u64))
-                                        .unwrap_or("—".into());
-                                    ui.label(RichText::new(items).monospace());
-                                    source_state_chip(ui, s, now);
-                                    if matches!(s.kind.as_str(), "tap" | "well_known") {
-                                        if kit::ghost_button(ui, icons::TRASH)
-                                            .on_hover_text("Remove")
-                                            .clicked()
-                                        {
-                                            let id = s.id.clone();
-                                            model.act(move |m| async move {
-                                                ls::remove_source(m.core(), &id).await?;
-                                                Ok(None)
-                                            });
-                                        }
-                                    } else {
-                                        ui.label("");
-                                    }
-                                    ui.end_row();
-                                }
-                            });
-                    });
-                ui.separator();
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(icons::GITHUB_LOGO);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.tap_spec)
-                            .hint_text("owner/repo@ref")
-                            .desired_width(180.0),
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.tap_globs)
-                            .hint_text("globs")
-                            .desired_width(140.0),
-                    );
-                    egui::ComboBox::from_id_salt("ls_tap_type")
-                        .selected_text(self.tap_type.map(|t| t.label()).unwrap_or("type"))
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.tap_type, None, "Any");
-                            for t in ItemType::ALL {
-                                ui.selectable_value(&mut self.tap_type, Some(t), t.label());
-                            }
-                        });
-                    egui::ComboBox::from_id_salt("ls_tap_eco")
-                        .selected_text(self.tap_eco.map(|e| e.label()).unwrap_or("eco"))
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.tap_eco, None, "Detect");
-                            for e in Ecosystem::ALL {
-                                ui.selectable_value(&mut self.tap_eco, Some(e), e.label());
-                            }
-                        });
-                    if kit::ghost_button(ui, &icons::label(icons::PLUS, "Add")).clicked()
-                        && !self.tap_spec.trim().is_empty()
-                    {
-                        let spec = self.tap_spec.trim().to_string();
-                        let globs: Vec<String> = self
-                            .tap_globs
-                            .split([',', ' '])
-                            .map(str::trim)
-                            .filter(|g| !g.is_empty())
-                            .map(str::to_string)
-                            .collect();
-                        let (ty, eco) = (self.tap_type, self.tap_eco);
-                        model.act(move |m| async move {
-                            let id = ls::add_tap(m.core(), &spec, &globs, ty, eco).await?;
-                            Ok(Some(Notice::Info(format!("Added {id}"))))
-                        });
-                        self.tap_spec.clear();
-                        self.tap_globs.clear();
-                    }
+    /// The form under the sources table: a GitHub repository or a website.
+    fn add_source_ui(&mut self, ui: &mut Ui, model: &Model) {
+        let pal = theme::palette(ui.ctx());
+        ui.spacing_mut().item_spacing.y = field::GAP;
+        ui.label(weight("Add a source", 600.0).size(15.0).color(pal.text));
+        let from = [(false, "GitHub repository"), (true, "Website index")];
+        Field::new("From").segments(ui, &mut self.add_site, &from);
+        let add = icons::label(icons::PLUS, "Add source");
+        if self.add_site {
+            let url = self.well_known.trim().to_string();
+            let bad = !url.is_empty() && fetch::https_host(&url).is_err();
+            Field::new("Index address")
+                .icon(icons::GLOBE)
+                .mono()
+                .hint("https://site/.well-known/skills/index.json")
+                .error(if bad {
+                    "Use an address that starts with https:// and has no port or user name."
+                } else {
+                    ""
+                })
+                .text(ui, &mut self.well_known);
+            if dialog::plain_button(ui, &add, !url.is_empty() && !bad).clicked() {
+                model.act(move |m| async move {
+                    let id = ls::add_well_known(m.core(), &url).await?;
+                    Ok(Some(Notice::Info(format!("Added {id}"))))
                 });
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(icons::GLOBE);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.well_known)
-                            .hint_text("https://site/.well-known/skills/index.json")
-                            .desired_width(320.0),
-                    );
-                    if kit::ghost_button(ui, &icons::label(icons::PLUS, "Add")).clicked()
-                        && !self.well_known.trim().is_empty()
-                    {
-                        let url = self.well_known.trim().to_string();
-                        model.act(move |m| async move {
-                            let id = ls::add_well_known(m.core(), &url).await?;
-                            Ok(Some(Notice::Info(format!("Added {id}"))))
-                        });
-                        self.well_known.clear();
-                    }
-                });
-                ui.separator();
-                ui.horizontal_wrapped(|ui| {
-                    budget_line(ui, status, now);
-                    let mut gh = status.gh_on;
-                    let label = if status.gh_signed_in {
-                        icons::label(icons::GITHUB_LOGO, "Use gh  ✓")
-                    } else {
-                        icons::label(icons::GITHUB_LOGO, "Use gh")
-                    };
-                    if ui
-                        .add_enabled(status.gh_signed_in, egui::Checkbox::new(&mut gh, label))
-                        .on_disabled_hover_text("gh not signed in")
-                        .changed()
-                    {
-                        model.act(move |m| async move {
-                            ls::set_setting(m.core(), "gh", gh).await?;
-                            Ok(None)
-                        });
-                    }
-                    // WP8: a node's gh when this process has no path (off by default).
-                    let mut node_gh = status.node_gh;
-                    if ui
-                        .checkbox(
-                            &mut node_gh,
-                            icons::label(icons::PLUGS_CONNECTED, "Node gh"),
-                        )
-                        .on_hover_text("Offline: fetch GitHub through a node's gh")
-                        .changed()
-                    {
-                        model.act(move |m| async move {
-                            ls::set_setting(m.core(), "node_gh", node_gh).await?;
-                            Ok(None)
-                        });
-                    }
-                    let mut s4 = status.skills_sh;
-                    if ui
-                        .checkbox(&mut s4, icons::label(icons::FLAG, "skills.sh"))
-                        .on_hover_text("Undocumented API")
-                        .changed()
-                    {
-                        model.act(move |m| async move {
-                            ls::set_setting(m.core(), "skills_sh", s4).await?;
-                            Ok(None)
-                        });
-                    }
-                });
+                self.well_known.clear();
+            }
+            return;
+        }
+        let (spec, globs) = tap_request(&self.tap_spec, &self.tap_globs);
+        let (bad_spec, bad_globs) = tap_errors(&spec, &globs);
+        field::row(ui, 240.0, 2, |ui, i| {
+            if i == 0 {
+                Field::new("Repository")
+                    .icon(icons::GITHUB_LOGO)
+                    .mono()
+                    .hint("owner/repo@ref")
+                    .error(bad_spec)
+                    .text(ui, &mut self.tap_spec);
+            } else {
+                Field::new("Only these paths")
+                    .hint("All paths")
+                    .error(bad_globs)
+                    .tags_str(ui, &mut self.tap_globs, Sep::Space);
+            }
+        });
+        let mut types = vec![(None, "Any")];
+        types.extend(ItemType::ALL.map(|t| (Some(t), t.label())));
+        let mut ecos = vec![(None, "Detect")];
+        ecos.extend(Ecosystem::ALL.map(|e| (Some(e), e.label())));
+        field::row(ui, 240.0, 2, |ui, i| {
+            if i == 0 {
+                Field::new("Type").select(ui, &mut self.tap_type, &types);
+            } else {
+                Field::new("Made for").select(ui, &mut self.tap_eco, &ecos);
+            }
+        });
+        let ready = !spec.is_empty() && bad_spec.is_empty() && bad_globs.is_empty();
+        if dialog::plain_button(ui, &add, ready).clicked() {
+            // Read again: leaving the paths box this frame may have added one.
+            let (spec, globs) = tap_request(&self.tap_spec, &self.tap_globs);
+            let (ty, eco) = (self.tap_type, self.tap_eco);
+            model.act(move |m| async move {
+                let id = ls::add_tap(m.core(), &spec, &globs, ty, eco).await?;
+                Ok(Some(Notice::Info(format!("Added {id}"))))
             });
-        if !open {
+            self.tap_spec.clear();
+            self.tap_globs.clear();
+        }
+    }
+
+    fn sources_ui(&mut self, ctx: &egui::Context, model: &Model, status: &Status) {
+        let now = kls_store::now_ms();
+        let act = Dialog::new("ls_sources", icons::GLOBE, "Sources")
+            .width(860.0)
+            .show(ctx, |d| {
+                d.body(|ui| {
+                    sources_table(ui, model, &status.sources, now);
+                    kit::inset(ui, |ui| self.add_source_ui(ui, model));
+                    let set = |key: &'static str, on: bool| {
+                        model.act(move |m| async move {
+                            ls::set_setting(m.core(), key, on).await?;
+                            Ok(None)
+                        });
+                    };
+                    let mut gh = status.gh_on;
+                    if Field::new("Use gh for GitHub reads")
+                        .help(format!(
+                            "Uses the account gh is signed in to. {}",
+                            budget_text(status, now)
+                        ))
+                        .disabled_if(
+                            !status.gh_signed_in,
+                            format!("gh is not signed in here. {}", budget_text(status, now)),
+                        )
+                        .switch(ui, &mut gh)
+                        .changed()
+                    {
+                        set("gh", gh);
+                    }
+                    let (mut node_gh, mut skills) = (status.node_gh, status.skills_sh);
+                    field::disclosure(
+                        ui,
+                        "ls_more",
+                        ("More options", "Fewer options"),
+                        node_gh || skills,
+                        |ui| {
+                            // WP8: a node's gh when this process has no path.
+                            if Field::new("Use a node's gh when offline")
+                                .help("Reads GitHub through a node when this computer cannot.")
+                                .switch(ui, &mut node_gh)
+                                .changed()
+                            {
+                                set("node_gh", node_gh);
+                            }
+                            if Field::new("Search skills.sh")
+                                .help("Its API is not documented, so it may stop working.")
+                                .switch(ui, &mut skills)
+                                .changed()
+                            {
+                                set("skills_sh", skills);
+                            }
+                        },
+                    );
+                });
+                let on = status.sources.iter().filter(|s| s.on).count();
+                let say = format!("{on} of {} sources on", status.sources.len());
+                d.foot(Foot::new("").say(say).cancel("Close"))
+            });
+        if act == Act::Close {
             self.show_sources = false;
         }
     }
@@ -1624,7 +1537,7 @@ impl Discover {
                                     ui.label(RichText::new(icons::WARNING).color(pal.amber));
                                 }
                                 _ => {
-                                    ui.label(RichText::new("—").color(pal.muted));
+                                    ui.label(RichText::new("-").color(pal.muted));
                                 }
                             }
                         });
@@ -1716,6 +1629,311 @@ impl Discover {
     }
 }
 
+/// A row's first part, leaving `right` for what sits at its end.
+fn beside<R>(ui: &mut Ui, right: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.scope(|ui| {
+        ui.set_max_width((ui.available_width() - right).max(60.0));
+        add(ui)
+    })
+    .inner
+}
+
+fn source_icon(s: &ls::SourceView) -> &'static str {
+    if s.id.starts_with("gh:") {
+        icons::GITHUB_LOGO
+    } else if s.types == [ItemType::Mcp] {
+        icons::PLUG
+    } else {
+        icons::GLOBE
+    }
+}
+
+fn type_word(t: ItemType) -> String {
+    match t {
+        ItemType::Mcp => "MCP server".into(),
+        t => t.label().to_lowercase(),
+    }
+}
+
+/// "12 min", for a time still to come.
+fn wait_text(ms: i64) -> String {
+    match (ms.max(0) + 59_999) / 60_000 {
+        0 | 1 => "1 min".into(),
+        m if m < 120 => format!("{m} min"),
+        m => format!("{} h", m / 60),
+    }
+}
+
+fn mode_word(m: Mode) -> &'static str {
+    match m {
+        Mode::Indexed => "Indexed",
+        Mode::Remote => "Live",
+        Mode::Both => "Indexed and live",
+    }
+}
+
+fn types_word(types: &[ItemType]) -> String {
+    if types.is_empty() || ItemType::ALL.iter().all(|t| types.contains(t)) {
+        return "Any".into();
+    }
+    let l: Vec<&str> = types.iter().map(|t| t.label()).collect();
+    l.join(", ")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tone {
+    Good,
+    Warn,
+    Idle,
+}
+
+/// A source's state in words.
+fn source_status(s: &ls::SourceView, now: i64) -> (Tone, String) {
+    let Some(st) = s.state.as_ref().filter(|_| s.mode.indexed()) else {
+        return if s.mode.indexed() {
+            (Tone::Idle, "Never refreshed".into())
+        } else if s.offline_at.is_some() {
+            (Tone::Warn, "Offline".into())
+        } else if !s.on {
+            (Tone::Idle, "Off".into())
+        } else {
+            (Tone::Good, "Asked on each search".into())
+        };
+    };
+    if let Some(p) = st.parked_until.filter(|p| *p > now) {
+        let text = format!("Rate limited, retries in {}", wait_text(p - now));
+        return (Tone::Warn, text);
+    }
+    if let Some(e) = &st.error {
+        let kept = match st.ok_at.filter(|_| st.items > 0) {
+            Some(at) => format!("Using a copy from {}. ", fmt::ago(now, at)),
+            None => String::new(),
+        };
+        return (Tone::Warn, format!("{kept}Last refresh failed: {e}"));
+    }
+    let Some(at) = st.refreshed_at else {
+        return (Tone::Idle, "Never refreshed".into());
+    };
+    let commit = st
+        .commit
+        .as_deref()
+        .map(|c| format!(" at {}", short_sha(c)))
+        .unwrap_or_default();
+    (
+        Tone::Good,
+        format!("Refreshed {}{commit}", fmt::ago(now, at)),
+    )
+}
+
+fn sources_table(ui: &mut Ui, model: &Model, sources: &[ls::SourceView], now: i64) {
+    let pal = theme::palette(ui.ctx());
+    let cell = |ui: &mut Ui, text: RichText| {
+        kit::rule(ui);
+        ui.add(egui::Label::new(text).truncate());
+    };
+    kit::table_frame(ui)
+        .inner_margin(Margin::symmetric(12, 4))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+            TableBuilder::new(ui)
+                .id_salt("ls_sources")
+                .striped(false)
+                .max_scroll_height(280.0)
+                .column(Column::initial(190.0).clip(true))
+                .column(Column::initial(110.0).clip(true))
+                .column(Column::initial(130.0).clip(true))
+                .column(Column::initial(50.0).clip(true))
+                .column(Column::remainder().at_least(120.0).clip(true))
+                .column(Column::exact(44.0))
+                .column(Column::exact(36.0))
+                .header(30.0, |mut h| {
+                    for t in ["Source", "Types", "Mode", "Items", "Status", "On", ""] {
+                        h.col(|ui| {
+                            kit::rule(ui);
+                            kit::th(ui, t);
+                        });
+                    }
+                })
+                .body(|body| {
+                    body.rows(40.0, sources.len(), |mut row| {
+                        let s = &sources[row.index()];
+                        row.col(|ui| {
+                            let gh = if s.needs_gh { " (needs gh)" } else { "" };
+                            let t = format!("{} {}{gh}", source_icon(s), s.label);
+                            cell(ui, RichText::new(t).color(pal.text));
+                        });
+                        row.col(|ui| cell(ui, RichText::new(types_word(&s.types))));
+                        row.col(|ui| cell(ui, RichText::new(mode_word(s.mode))));
+                        row.col(|ui| {
+                            let n = s.state.as_ref().map(|st| compact(st.items.max(0) as u64));
+                            cell(ui, RichText::new(n.unwrap_or_default()).monospace());
+                        });
+                        row.col(|ui| {
+                            let (tone, text) = source_status(s, now);
+                            let (icon, c) = match tone {
+                                Tone::Good => (icons::CHECK_CIRCLE, pal.green),
+                                Tone::Warn => (icons::WARNING, pal.amber),
+                                Tone::Idle => (icons::MINUS, pal.muted),
+                            };
+                            cell(ui, RichText::new(format!("{icon} {text}")).color(c));
+                        });
+                        row.col(|ui| {
+                            kit::rule(ui);
+                            let mut on = s.on;
+                            if Field::bare(format!("Use {}", s.label))
+                                .salt(&s.id)
+                                .width(36.0)
+                                .switch(ui, &mut on)
+                                .changed()
+                            {
+                                let id = s.id.clone();
+                                model.act(move |m| async move {
+                                    ls::set_source(m.core(), &id, on).await?;
+                                    Ok(None)
+                                });
+                            }
+                        });
+                        row.col(|ui| {
+                            kit::rule(ui);
+                            if matches!(s.kind.as_str(), "tap" | "well_known")
+                                && kit::ghost_button(ui, icons::TRASH)
+                                    .on_hover_text("Remove")
+                                    .clicked()
+                            {
+                                let id = s.id.clone();
+                                model.act(move |m| async move {
+                                    ls::remove_source(m.core(), &id).await?;
+                                    Ok(None)
+                                });
+                            }
+                        });
+                    });
+                });
+        });
+}
+
+/// What `ls::add_tap` is given: the repository and its path globs.
+fn tap_request(spec: &str, globs: &str) -> (String, Vec<String>) {
+    (spec.trim().to_string(), Sep::Space.split(globs))
+}
+
+/// What is wrong with the repository and with the paths, each empty when
+/// nothing is. `Tap::parse` decides, as it does when the source is saved.
+fn tap_errors(spec: &str, globs: &[String]) -> (&'static str, &'static str) {
+    let bad_spec = !spec.is_empty() && Tap::parse(spec, &[]).is_err();
+    let bad_globs = Tap::parse("owner/repo", globs).is_err();
+    (
+        if bad_spec {
+            "Use owner/repo, owner/repo@ref or a https://github.com address."
+        } else {
+            ""
+        },
+        if bad_globs {
+            "A path cannot start with / or contain .. and must be a valid pattern."
+        } else {
+            ""
+        },
+    )
+}
+
+/// The converter's leftovers, under a preview and in the review.
+fn not_carried_ui(ui: &mut Ui, c: &Converted) {
+    let pal = theme::palette(ui.ctx());
+    let files = c
+        .flags
+        .iter()
+        .find(|f| matches!(f, Flag::FilesNotCarried(_)))
+        .map(flag_text);
+    for t in dropped_text(c).into_iter().chain(files) {
+        field::help_line(ui, &t, pal.muted);
+    }
+}
+
+fn review_facts(ui: &mut Ui, p: &Preview, renamed: bool, t: ItemType) {
+    let c = &p.converted;
+    let at = c
+        .upstream
+        .commit
+        .as_deref()
+        .map(short_sha)
+        .or(c.upstream.version.clone())
+        .unwrap_or_default();
+    let from = if at.is_empty() {
+        p.hit.locator.short()
+    } else {
+        format!("{} @ {at}", p.hit.locator.short())
+    };
+    let licence = if c.licence.spdx.is_empty() {
+        "Unknown"
+    } else {
+        &c.licence.spdx
+    };
+    let saved = saved_as(p.existing.as_ref().map(|(_, v, _)| *v), renamed);
+    let argv = (t == ItemType::Mcp).then(|| mcp_argv(&c.doc)).flatten();
+    let mut rows = vec![
+        ("From", from.as_str(), true),
+        ("Licence", licence, false),
+        ("Content SHA-256", c.sha256.as_str(), true),
+    ];
+    if let Some(a) = &argv {
+        rows.push(("Command", a, true));
+    }
+    if c.refused().is_none() {
+        rows.push(("Saved as", &saved, false));
+    }
+    field::facts(ui, &rows);
+}
+
+/// One box for each flag to check; the licence has one for both its values.
+fn review_checks(ui: &mut Ui, rv: &mut Review, c: &Converted) {
+    let flags: Vec<&Flag> = c
+        .review_flags()
+        .into_iter()
+        .filter(|f| !licence_flag(f))
+        .collect();
+    let licence = Review::needs_licence(c);
+    if flags.is_empty() && !licence {
+        return;
+    }
+    let pal = theme::palette(ui.ctx());
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 10.0;
+        ui.label(
+            weight("Check before importing", 500.0)
+                .size(13.0)
+                .color(pal.text),
+        );
+        for f in flags {
+            let key = f.key();
+            let mut on = rv.ticks.contains(&key);
+            let text = flag_text(f);
+            if Field::new(&text).salt(&key).check(ui, &mut on).changed() {
+                if on {
+                    rv.ticks.insert(key);
+                } else {
+                    rv.ticks.remove(&key);
+                }
+            }
+        }
+        if licence {
+            let text = c
+                .flags
+                .iter()
+                .find(|f| licence_flag(f))
+                .map(flag_text)
+                .unwrap_or_else(|| {
+                    flag_text(&if c.licence.spdx.is_empty() {
+                        Flag::LicenceUnknown
+                    } else {
+                        Flag::LicenceRestricted(c.licence.spdx.clone())
+                    })
+                });
+            Field::new(&text).salt("licence").check(ui, &mut rv.licence);
+        }
+    });
+}
+
 fn source_state_chip(ui: &mut Ui, s: &ls::SourceView, now: i64) {
     let pal = theme::palette(ui.ctx());
     let (color, text, hover): (Color32, String, String) = match (&s.state, s.mode.indexed()) {
@@ -1730,7 +1948,7 @@ fn source_state_chip(ui: &mut Ui, s: &ls::SourceView, now: i64) {
             if let Some(p) = st.parked_until.filter(|p| *p > now) {
                 (
                     pal.amber,
-                    format!("{} {}", icons::CLOCK, fmt::ago(p, now)),
+                    format!("{} {}", icons::CLOCK, wait_text(p - now)),
                     "Rate limited".into(),
                 )
             } else if let Some(e) = &st.error {
@@ -1769,31 +1987,24 @@ fn source_state_chip(ui: &mut Ui, s: &ls::SourceView, now: i64) {
     });
 }
 
-/// `⎇ anon 41/60 ⏲ 38m` or `⎇ gh ✓ 4980/5000`.
-fn budget_line(ui: &mut Ui, st: &Status, now: i64) {
-    let pal = theme::palette(ui.ctx());
+/// How many GitHub reads are left, with gh or without an account.
+fn budget_text(st: &Status, now: i64) -> String {
     if st.gh_on && st.gh_signed_in {
-        let q = st
-            .gh_quota
-            .map(|(r, l)| format!(" {r}/{l}"))
-            .unwrap_or_default();
-        ui.label(
-            RichText::new(format!("{} gh ✓{q}", icons::GITHUB_LOGO))
-                .color(pal.muted)
-                .size(12.0),
-        );
-        return;
+        return match st.gh_quota {
+            Some((left, all)) => format!("{left} of {all} GitHub reads left with gh."),
+            None => "GitHub is read with gh.".into(),
+        };
     }
     let b = st.budgets.iter().find(|b| b.key == "api.github.com");
     let (rem, cap, reset) = b
         .map(|b| (b.remaining, b.capacity, b.reset_at))
         .unwrap_or((55, 55, now));
-    let mut s = format!("{} anon {rem}/{cap}", icons::GITHUB_LOGO);
+    let mut s = format!("{rem} of {cap} GitHub reads left without an account");
     if rem < cap && reset > now {
-        s.push_str(&format!(" {} {}", icons::CLOCK, fmt::ago(reset, now)));
+        s.push_str(&format!(", resets in {}", wait_text(reset - now)));
     }
-    ui.label(RichText::new(s).color(pal.muted).size(12.0))
-        .on_hover_text("api.github.com without credentials · search 9/min");
+    s.push('.');
+    s
 }
 
 fn licence_color(class: LicenceClass, ui: &Ui) -> Color32 {
@@ -1864,6 +2075,7 @@ fn diff_ui(ui: &mut Ui, old: &str, new: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kls_core::libsearch::kls_libsearch::{Licence, Target};
 
     #[test]
     fn labels_and_helpers() {
@@ -1882,9 +2094,210 @@ mod tests {
         assert!(mcp_argv(br#"{"name":"x","transport":"http","url":"https://x"}"#).is_none());
         assert_eq!(
             flag_text(&Flag::RemoteUrl("example.com".into())),
-            "RemoteUrl  example.com"
+            "It contacts example.com"
         );
         assert_eq!(flag_icon(&Flag::Refused("x".into())), icons::PROHIBIT);
+    }
+
+    fn converted(flags: Vec<Flag>, licence: &str) -> Converted {
+        Converted {
+            target: Target::Library { kind: "hook" },
+            name: "format-on-save".into(),
+            description: String::new(),
+            doc: Vec::new(),
+            sha256: "ab".into(),
+            files: Vec::new(),
+            profile: None,
+            extra_skills: Vec::new(),
+            notes: Vec::new(),
+            flags,
+            licence: if licence.is_empty() {
+                Licence::unknown()
+            } else {
+                Licence::from_id(licence, "index")
+            },
+            upstream: Default::default(),
+            source_files: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn an_import_acknowledges_every_flag_once_all_are_ticked() {
+        let c = converted(
+            vec![
+                Flag::RunsCode,
+                Flag::RemoteUrl("example.com".into()),
+                Flag::LicenceUnknown,
+                Flag::FilesNotCarried(2),
+            ],
+            "",
+        );
+        let mut rv = Review {
+            rename: c.name.clone(),
+            ..Default::default()
+        };
+        // Three boxes: the licence flag and the licence share one.
+        assert_eq!(rv.say(&c, false, false), ("3 left to check".into(), false));
+        rv.ticks.insert(Flag::RunsCode.key());
+        rv.ticks.insert(Flag::RemoteUrl("example.com".into()).key());
+        assert_eq!(rv.say(&c, false, false), ("1 left to check".into(), false));
+        rv.licence = true;
+        assert_eq!(rv.say(&c, false, false), ("Ready to import".into(), true));
+        assert_eq!(rv.say(&c, true, false).0, "Ready to update");
+        assert!(!rv.say(&c, false, true).1, "the factory is stopped");
+        let ack = rv.ack(&c);
+        assert_eq!(ack.flags.len(), 3);
+        assert!(ack.licence);
+        assert_eq!(ack.rename, None, "the same name is not a rename");
+        rv.rename = " other ".into();
+        assert_eq!(rv.ack(&c).rename.as_deref(), Some("other"));
+        rv.rename = "Bad Name".into();
+        assert!(!rv.say(&c, false, false).1);
+        rv.rename.clear();
+        assert_eq!(rv.say(&c, false, false).0, "Give it a name");
+        // Nothing to check, nothing to tick.
+        let ok = converted(Vec::new(), "MIT");
+        rv.rename = ok.name.clone();
+        assert!(rv.say(&ok, false, false).1);
+        assert!(!rv.ack(&ok).licence);
+    }
+
+    #[test]
+    fn a_rename_reaches_the_document() {
+        use kls_core::libsearch::kls_libsearch::convert::from_edited;
+        let mut c = converted(vec![], "MIT");
+        c.target = Target::Library { kind: "skill" };
+        c.doc = b"---\nname: pdf\ndescription: Reads a name: here.\n---\n\nname: body\n".to_vec();
+        let t = renamed_doc(&c, "pdf-2").unwrap();
+        let d = from_edited(&c, &t).unwrap();
+        assert_eq!(d.name, "pdf-2");
+        assert!(d.doc_text().contains("name: body"));
+        assert_eq!(d.description, "Reads a name: here.");
+
+        c.target = Target::Library { kind: "mcp" };
+        c.doc = br#"{"name":"x","transport":"stdio","command":"npx"}"#.to_vec();
+        let d = from_edited(&c, &renamed_doc(&c, "y").unwrap()).unwrap();
+        assert_eq!(d.name, "y");
+        assert!(d.doc_text().contains("npx"));
+
+        c.target = Target::Library { kind: "prompt" };
+        c.doc = b"Plain text".to_vec();
+        assert_eq!(renamed_doc(&c, "y"), None);
+    }
+
+    #[test]
+    fn every_flag_is_a_plain_sentence() {
+        for f in [
+            Flag::RunsCode,
+            Flag::ShellExpansion,
+            Flag::FileInclude,
+            Flag::PipeToShell,
+            Flag::RemoteUrl("h".into()),
+            Flag::HiddenText,
+            Flag::SecretLike,
+            Flag::PromptInjection,
+            Flag::LongBase64,
+            Flag::Upstream("w".into()),
+            Flag::ProtocolMismatch,
+            Flag::FilesNotCarried(1),
+            Flag::NeedsProgram("jq".into()),
+            Flag::LicenceUnknown,
+            Flag::LicenceRestricted("GPL-3.0".into()),
+            Flag::Refused("too big".into()),
+        ] {
+            let t = flag_text(&f);
+            assert!(
+                t.contains(' ') && !t.contains(f.name()) || f.refused(),
+                "{t}"
+            );
+        }
+    }
+
+    #[test]
+    fn saved_as_names_the_next_version() {
+        assert_eq!(saved_as(None, false), "New item, version 1");
+        assert_eq!(saved_as(Some(3), false), "Existing item, version 4");
+        assert!(saved_as(Some(3), true).contains("if that name exists"));
+    }
+
+    #[test]
+    fn a_tap_is_sent_trimmed_and_checked_by_the_parser() {
+        let (spec, globs) = tap_request(" acme/skills@main ", "skills/** agents/*");
+        assert_eq!(spec, "acme/skills@main");
+        assert_eq!(globs, ["skills/**", "agents/*"]);
+        assert_eq!(tap_errors(&spec, &globs), ("", ""));
+        assert_eq!(tap_errors("", &[]), ("", ""), "blank is not an error yet");
+        assert!(!tap_errors("acme", &[]).0.is_empty());
+        assert!(!tap_errors("acme/x", &["../x".into()]).1.is_empty());
+    }
+
+    #[test]
+    fn a_source_says_its_state_in_words() {
+        let now = 10_000_000_000;
+        let mut s = ls::SourceView {
+            id: "gh:a/b".into(),
+            label: "a/b".into(),
+            types: vec![ItemType::Skill],
+            mode: Mode::Remote,
+            on: true,
+            needs_gh: false,
+            kind: "tap".into(),
+            state: None,
+            offline_at: None,
+        };
+        assert_eq!(source_status(&s, now).1, "Asked on each search");
+        s.on = false;
+        assert_eq!(source_status(&s, now), (Tone::Idle, "Off".into()));
+        s.on = true;
+        s.offline_at = Some(now);
+        assert_eq!(source_status(&s, now), (Tone::Warn, "Offline".into()));
+        s.mode = Mode::Indexed;
+        assert_eq!(source_status(&s, now).1, "Never refreshed");
+        let mut st = kls_core::libsearch::kls_libsearch::SourceState {
+            refreshed_at: Some(now - 7_200_000),
+            ok_at: Some(now - 7_200_000),
+            items: 4,
+            ..Default::default()
+        };
+        s.state = Some(st.clone());
+        assert_eq!(
+            source_status(&s, now),
+            (Tone::Good, "Refreshed 2h ago".into())
+        );
+        st.error = Some("404".into());
+        s.state = Some(st.clone());
+        let t = source_status(&s, now).1;
+        assert!(t.contains("copy from 2h ago") && t.contains("404"), "{t}");
+        // A time still to come was shown as "12m ago".
+        st.parked_until = Some(now + 12 * 60_000);
+        s.state = Some(st);
+        assert_eq!(source_status(&s, now).1, "Rate limited, retries in 12 min");
+    }
+
+    #[test]
+    fn the_budget_says_when_it_resets() {
+        let now = 1_000;
+        let mut st = Status::default();
+        assert_eq!(
+            budget_text(&st, now),
+            "55 of 55 GitHub reads left without an account."
+        );
+        st.budgets = vec![fetch::BudgetView {
+            key: "api.github.com".into(),
+            remaining: 41,
+            capacity: 60,
+            reset_at: now + 38 * 60_000,
+            parked_until: 0,
+        }];
+        assert_eq!(
+            budget_text(&st, now),
+            "41 of 60 GitHub reads left without an account, resets in 38 min."
+        );
+        (st.gh_on, st.gh_signed_in, st.gh_quota) = (true, true, Some((4980, 5000)));
+        assert_eq!(
+            budget_text(&st, now),
+            "4980 of 5000 GitHub reads left with gh."
+        );
     }
 }
 

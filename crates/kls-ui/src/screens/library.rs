@@ -7,18 +7,23 @@
 use crate::fmt;
 use crate::icons;
 use crate::kit;
+use crate::kit::dialog::{self, Act, Dialog, Foot};
+use crate::kit::field::{self, Field};
 use crate::loader::Loader;
 use crate::model::{Model, Notice};
 use crate::theme;
-use egui::{Align, Layout, Margin, RichText, Stroke, Ui, vec2};
+use egui::{Align, Layout, Margin, RichText, Ui, vec2};
 use egui_extras::{Column, TableBuilder};
 use kls_core::vault::{self as v, LIBRARY_KINDS, LibraryItem, LibraryVersion};
+use kls_store::libsearch::BundleEntry;
 use std::path::PathBuf;
 
 pub const READY: bool = true;
 
 /// Space between panels.
 const GAP: f32 = 16.0;
+/// The width of the items table; a narrower list pushed the editor off the page.
+const LIST_W: f32 = 738.0;
 
 #[derive(Default)]
 struct Editor {
@@ -83,7 +88,9 @@ pub(crate) struct Install {
     node: String,
     /// 0 idle, 1 armed (runs code), 2 the files window is open.
     step: u8,
-    files: Option<(BundleKey, Loader<Vec<kls_store::libsearch::BundleEntry>>)>,
+    /// The files were ticked as checked for this node.
+    checked: bool,
+    files: Option<(BundleKey, Loader<Vec<BundleEntry>>)>,
 }
 
 /// The library item and version whose bundle files are being confirmed.
@@ -103,12 +110,15 @@ pub(crate) fn install_next(kind: &str, files: usize, step: u8) -> Option<u8> {
 
 /// The second confirmation for a hook's bundle files, shared by the Host
 /// screen's Library tab and the Fleet Library row: the files (path, size,
-/// hash) are listed, and "Confirm files" records
+/// hash) are listed, and Install, once they are ticked as checked, records
 /// `Core::confirm_bundle_files` before `hosts::library_dispatch`.
 pub(crate) struct FilesConfirm {
     pub(crate) node: String,
     pub(crate) item: LibraryItem,
-    files: Loader<Vec<kls_store::libsearch::BundleEntry>>,
+    /// The nodes it may go to, (id, name). One fixes the node.
+    nodes: Vec<(String, String)>,
+    checked: bool,
+    files: Loader<Vec<BundleEntry>>,
 }
 
 /// What a [`FilesConfirm`] window decided this frame.
@@ -135,7 +145,12 @@ pub(crate) fn files_step(loaded: Option<usize>, answer: Option<bool>) -> FilesSt
 }
 
 impl FilesConfirm {
-    pub(crate) fn open(model: &Model, node: &str, item: LibraryItem) -> Self {
+    pub(crate) fn open(
+        model: &Model,
+        node: &str,
+        nodes: Vec<(String, String)>,
+        item: LibraryItem,
+    ) -> Self {
         let (id, v) = (item.id.clone(), item.latest_version);
         let files = Loader::new(model, &["library."], move |core| {
             let id = id.clone();
@@ -144,48 +159,37 @@ impl FilesConfirm {
         FilesConfirm {
             node: node.to_string(),
             item,
+            nodes,
+            checked: false,
             files,
         }
     }
 
     /// Shows the window (when the hook has files) and returns the decision.
     pub(crate) fn show(&mut self, ctx: &egui::Context) -> FilesStep {
-        let files = self.files.get().and_then(|r| r.ok());
-        let mut answer = None;
-        if let Some(files) = files.as_ref().filter(|f| !f.is_empty()) {
-            egui::Window::new(icons::label(icons::WARNING, "Confirm files"))
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    ui.label(icons::label(
-                        icons::FOLDER,
-                        &format!("{} v{}", self.item.name, self.item.latest_version),
-                    ));
-                    for f in files {
-                        ui.label(
-                            RichText::new(format!(
-                                "{}  {} B  {}",
-                                f.path,
-                                f.size_bytes,
-                                f.sha256.chars().take(12).collect::<String>()
-                            ))
-                            .monospace()
-                            .size(11.0),
-                        )
-                        .on_hover_text(&f.sha256);
-                    }
-                    ui.horizontal(|ui| {
-                        if kit::danger_button(ui, &icons::label(icons::CHECK, "Confirm files"))
-                            .clicked()
-                        {
-                            answer = Some(true);
-                        }
-                        if kit::ghost_button(ui, &icons::label(icons::X, "Cancel")).clicked() {
-                            answer = Some(false);
-                        }
+        let files = match self.files.get() {
+            Some(Err(e)) => {
+                let title = format!("Install {}", self.item.name);
+                let act =
+                    Dialog::new("lib_files_error", icons::DOWNLOAD_SIMPLE, &title).show(ctx, |d| {
+                        d.body(|ui| ui.label("Its files could not be read."));
+                        d.foot(Foot::new("").error(e).cancel("Close"))
                     });
-                });
-        }
+                return files_step(None, (act == Act::Close).then_some(false));
+            }
+            Some(Ok(f)) => Some(f),
+            None => None,
+        };
+        let answer = files.as_ref().filter(|f| !f.is_empty()).and_then(|files| {
+            files_dialog(
+                ctx,
+                (&self.item.name, self.item.latest_version),
+                files,
+                &self.nodes,
+                &mut self.node,
+                &mut self.checked,
+            )
+        });
         files_step(files.map(|f| f.len()), answer)
     }
 
@@ -204,35 +208,148 @@ pub(crate) fn send_install(
     confirm: bool,
     origin: kls_core::hosts::Origin,
 ) {
-    let (node, it) = (node.to_string(), it.clone());
+    let r = install_ref(&it.kind, &it.id, &it.name, it.latest_version);
+    send_ref(model, node, &it.kind, r, confirm, origin);
+}
+
+/// What an install names. A library agent is a profile on the host.
+fn install_ref(kind: &str, id: &str, name: &str, version: i64) -> kls_core::gateway::LibraryRef {
+    kls_core::gateway::LibraryRef {
+        kind: if kind == v::AGENT_KIND {
+            "profile".to_string()
+        } else {
+            kind.to_string()
+        },
+        id: id.to_string(),
+        name: name.to_string(),
+        version,
+        ..Default::default()
+    }
+}
+
+/// The confirmation is recorded for `node`, the one the install goes to.
+fn send_ref(
+    model: &Model,
+    node: &str,
+    kind: &str,
+    item: kls_core::gateway::LibraryRef,
+    confirm: bool,
+    origin: kls_core::hosts::Origin,
+) {
+    let (node, kind) = (node.to_string(), kind.to_string());
     model.act(move |m| async move {
         if confirm {
             m.core()
-                .confirm_bundle_files(&node, &it.id, it.latest_version, &origin.label())
+                .confirm_bundle_files(&node, &item.id, item.version, &origin.label())
                 .await?;
         }
-        let kind = if it.kind == v::AGENT_KIND {
-            "profile".to_string()
-        } else {
-            it.kind.clone()
-        };
+        let sent = format!("Sent {kind} {}", item.name);
         kls_core::hosts::library_dispatch(
             m.core(),
             &node,
             "library_install",
-            vec![kls_core::gateway::LibraryRef {
-                kind,
-                id: it.id.clone(),
-                name: it.name.clone(),
-                version: it.latest_version,
-                ..Default::default()
-            }],
-            matches!(it.kind.as_str(), "hook" | "mcp"),
+            vec![item],
+            matches!(kind.as_str(), "hook" | "mcp"),
             origin,
         )
         .await?;
-        Ok(Some(Notice::Info(format!("Sent {} {}", it.kind, it.name))))
+        Ok(Some(Notice::Info(sent)))
     });
+}
+
+fn n_files(n: usize) -> String {
+    format!("{n} file{}", if n == 1 { "" } else { "s" })
+}
+
+/// The files window's footer.
+fn files_say(n: usize, node: &str, checked: bool) -> String {
+    if checked {
+        format!("Writes {} on {node}", n_files(n))
+    } else if n == 1 {
+        format!("This file runs code on {node}")
+    } else {
+        format!("These files run code on {node}")
+    }
+}
+
+/// A hook's files, read before they go to a node: `Some(true)` to install,
+/// `Some(false)` to leave. Another node needs its own tick.
+fn files_dialog(
+    ctx: &egui::Context,
+    (name, version): (&str, i64),
+    files: &[BundleEntry],
+    nodes: &[(String, String)],
+    node: &mut String,
+    checked: &mut bool,
+) -> Option<bool> {
+    let title = format!("Install {name}");
+    let act = Dialog::new("lib_files", icons::DOWNLOAD_SIMPLE, &title)
+        .width(600.0)
+        .show(ctx, |d| {
+            d.body(|ui| {
+                let pal = theme::palette(ui.ctx());
+                match nodes {
+                    [(_, only)] => {
+                        Field::new("Node").read_only(ui, only);
+                    }
+                    _ => {
+                        if Field::new("Node").select(ui, node, nodes).changed() {
+                            *checked = false;
+                        }
+                    }
+                }
+                field::facts(ui, &[("Version", &format!("v{version}"), true)]);
+                kit::table_frame(ui)
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let w = (ui.available_width() - 230.0).max(80.0);
+                        egui::Grid::new("lib_files_table")
+                            .num_columns(3)
+                            .spacing([16.0, 8.0])
+                            .show(ui, |ui| {
+                                for h in ["File", "Size", "SHA-256"] {
+                                    kit::th(ui, h);
+                                }
+                                ui.end_row();
+                                for f in files {
+                                    kit::fixed(
+                                        ui,
+                                        w,
+                                        egui::Label::new(kit::mono(&f.path, 12.5, pal.text))
+                                            .truncate(),
+                                    )
+                                    .on_hover_text(&f.path);
+                                    ui.label(format!("{} B", f.size_bytes));
+                                    let sha: String = f.sha256.chars().take(12).collect();
+                                    ui.label(kit::mono(&sha, 12.5, pal.muted))
+                                        .on_hover_text(&f.sha256);
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                let tick = match files.len() {
+                    1 => "I have checked this file".to_string(),
+                    n => format!("I have checked these {n} files"),
+                };
+                Field::new(&tick).salt("lib_files_ok").check(ui, checked);
+            });
+            let to = nodes
+                .iter()
+                .find(|(id, _)| id == node)
+                .map_or("the node", |(_, n)| n.as_str());
+            d.foot(
+                Foot::new("Install")
+                    .icon(icons::DOWNLOAD_SIMPLE)
+                    .say(files_say(files.len(), to, *checked))
+                    .ready(*checked),
+            )
+        });
+    match act {
+        Act::Go => Some(true),
+        Act::Close => Some(false),
+        _ => None,
+    }
 }
 
 impl Screen {
@@ -309,12 +426,20 @@ impl Screen {
         }
     }
 
+    fn tab_actions(&mut self, ui: &mut Ui, model: &Model) {
+        match self.tab {
+            Tab::Discover => self.discover.header_actions(ui, model),
+            Tab::Files => self.files.header_actions(ui, model),
+            _ => {}
+        }
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui, model: &Model) {
+        // The title and every action need this much on one line.
+        let wide = ui.available_width() >= 1100.0;
         kit::page_header(ui, icons::BOOKS, "Library", |ui| {
-            match self.tab {
-                Tab::Discover => self.discover.header_actions(ui, model),
-                Tab::Files => self.files.header_actions(ui, model),
-                _ => {}
+            if wide {
+                self.tab_actions(ui, model);
             }
             for (t, icon, name) in [
                 (Tab::Discover, icons::MAGNIFYING_GLASS, "Discover"),
@@ -340,8 +465,20 @@ impl Screen {
                     ..Default::default()
                 });
             }
-            self.io_bar(ui, model);
+            if wide {
+                self.io_bar(ui, model);
+            }
         });
+        if !wide && self.tab != Tab::Map {
+            let size = vec2(ui.available_width(), field::HEIGHT);
+            ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+                if self.tab == Tab::Items {
+                    self.io_bar(ui, model);
+                }
+                self.tab_actions(ui, model);
+            });
+            ui.add_space(10.0);
+        }
         match self.tab {
             Tab::Discover => return self.discover.ui(ui, model),
             Tab::Files => return self.files.ui(ui, model),
@@ -383,11 +520,9 @@ impl Screen {
                 }
             }
             ui.add_space(8.0);
-            ui.add(
-                egui::TextEdit::singleline(&mut self.filter)
-                    .hint_text(icons::label(icons::FUNNEL, "Filter"))
-                    .desired_width(180.0),
-            );
+            Field::search("Search items")
+                .width(190.0)
+                .text(ui, &mut self.filter);
         });
         ui.add_space(14.0);
 
@@ -421,8 +556,8 @@ impl Screen {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let w = ui.available_width();
-                if w >= 460.0 + GAP + 380.0 {
-                    let wa = (w - GAP) * 0.5;
+                if w >= LIST_W + GAP + 380.0 {
+                    let wa = ((w - GAP) * 0.5).max(LIST_W);
                     let wb = w - GAP - wa;
                     let h = ui.available_height();
                     ui.horizontal_top(|ui| {
@@ -446,7 +581,9 @@ impl Screen {
                         );
                     });
                 } else {
-                    self.list_ui(ui, &items);
+                    egui::ScrollArea::horizontal()
+                        .id_salt("library_list")
+                        .show(ui, |ui| self.list_ui(ui, &items));
                     ui.add_space(GAP);
                     self.aside_ui(ui, model, &versions);
                 }
@@ -623,12 +760,11 @@ impl Screen {
                 Ok(Some(Notice::Info(format!("Imported {n} item(s)"))))
             });
         }
-        ui.add(
-            egui::TextEdit::singleline(&mut self.io_path)
-                .hint_text(icons::label(icons::FOLDER, ".md file or folder"))
-                .desired_width(260.0),
-        )
-        .on_hover_text("Files");
+        Field::bare("A .md file or a folder")
+            .icon(icons::FOLDER)
+            .mono()
+            .width(260.0)
+            .text(ui, &mut self.io_path);
     }
 
     /// The selected item in a glowing panel, or a placeholder.
@@ -674,134 +810,86 @@ impl Screen {
             });
             self.install.files = Some((key, l));
         }
+        // `None` while a hook's files are not known: it must not be sent as
+        // if it had none.
         let files = match kind.as_str() {
             "hook" => self
                 .install
                 .files
                 .as_ref()
                 .and_then(|(_, l)| l.get())
-                .and_then(|r| r.ok())
-                .unwrap_or_default(),
-            _ => Vec::new(),
+                .and_then(|r| r.ok()),
+            _ => Some(Vec::new()),
         };
         let pal = theme::palette(ui.ctx());
-        ui.add_space(10.0);
+        ui.add_space(14.0);
+        let nodes: Vec<(String, String)> = nodes.into_iter().map(|n| (n.id, n.name)).collect();
         let mut send = false;
+        let say = match &files {
+            None => "Reading its files".to_string(),
+            Some(f) if !f.is_empty() => format!("{} to check first", n_files(f.len())),
+            _ => String::new(),
+        };
+        if Field::new("Install on")
+            .hint("Choose a node")
+            .help(say)
+            .select(ui, &mut self.install.node, &nodes)
+            .changed()
+        {
+            self.install.step = 0;
+            self.install.checked = false;
+        }
+        ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            let chosen = nodes.iter().find(|n| n.id == self.install.node);
-            egui::ComboBox::from_id_salt("lib_install_node")
-                .selected_text(icons::label(
-                    icons::HARD_DRIVES,
-                    chosen.map(|n| n.name.as_str()).unwrap_or("Host"),
-                ))
-                .show_ui(ui, |ui| {
-                    for n in &nodes {
-                        if ui
-                            .selectable_value(&mut self.install.node, n.id.clone(), &n.name)
-                            .changed()
-                        {
-                            self.install.step = 0;
-                        }
-                    }
-                });
+            let chosen = nodes.iter().any(|(id, _)| *id == self.install.node);
             let label = match self.install.step {
                 1 => icons::label(icons::WARNING, "Install (runs code)"),
                 _ => icons::label(icons::DOWNLOAD_SIMPLE, "Install"),
             };
-            if ui
-                .add_enabled_ui(chosen.is_some(), |ui| theme::primary_button(ui, &label))
-                .inner
-                .clicked()
-            {
-                match install_next(&kind, files.len(), self.install.step) {
-                    Some(s) => self.install.step = s,
+            if dialog::plain_button(ui, &label, chosen && files.is_some()).clicked() {
+                let n = files.as_ref().map_or(0, Vec::len);
+                match install_next(&kind, n, self.install.step) {
+                    Some(s) => {
+                        self.install.step = s;
+                        self.install.checked = false;
+                    }
                     None => send = true,
                 }
             }
-            if self.install.step > 0
-                && kit::ghost_button(ui, &icons::label(icons::X, "Cancel")).clicked()
-            {
-                self.install.step = 0;
-            }
-            if kind == "hook" && !files.is_empty() {
-                ui.label(
-                    RichText::new(icons::label(icons::FOLDER, &files.len().to_string()))
-                        .color(pal.muted),
-                )
-                .on_hover_text("Files to confirm");
+            if self.install.step > 0 {
+                if dialog::plain_button(ui, "Cancel", true).clicked() {
+                    self.install.step = 0;
+                }
+                ui.label(RichText::new("It runs code on the node").color(pal.muted));
             }
         });
+        let files = files.unwrap_or_default();
         if self.install.step == 2 {
-            let mut close = false;
-            egui::Window::new(icons::label(icons::WARNING, "Confirm files"))
-                .collapsible(false)
-                .resizable(false)
-                .show(ui.ctx(), |ui| {
-                    ui.label(icons::label(icons::FOLDER, &format!("{name} v{version}")));
-                    for f in &files {
-                        ui.label(
-                            RichText::new(format!(
-                                "{}  {} B  {}",
-                                f.path,
-                                f.size_bytes,
-                                f.sha256.chars().take(12).collect::<String>()
-                            ))
-                            .monospace()
-                            .size(11.0),
-                        )
-                        .on_hover_text(&f.sha256);
-                    }
-                    ui.horizontal(|ui| {
-                        if kit::danger_button(ui, &icons::label(icons::CHECK, "Confirm files"))
-                            .clicked()
-                        {
-                            send = true;
-                            close = true;
-                        }
-                        if kit::ghost_button(ui, &icons::label(icons::X, "Cancel")).clicked() {
-                            close = true;
-                        }
-                    });
-                });
-            if close {
-                self.install.step = 0;
+            match files_dialog(
+                ui.ctx(),
+                (&name, version),
+                &files,
+                &nodes,
+                &mut self.install.node,
+                &mut self.install.checked,
+            ) {
+                Some(true) => send = true,
+                Some(false) => self.install.step = 0,
+                None => {}
             }
         }
         if !send {
             return;
         }
         self.install.step = 0;
-        let node = self.install.node.clone();
-        let confirm_files = kind == "hook" && !files.is_empty();
-        model.act(move |m| async move {
-            let origin = kls_core::hosts::Origin::fleet("library");
-            if confirm_files {
-                m.core()
-                    .confirm_bundle_files(&node, &id, version, &origin.label())
-                    .await?;
-            }
-            let ref_kind = if kind == v::AGENT_KIND {
-                "profile".to_string()
-            } else {
-                kind.clone()
-            };
-            kls_core::hosts::library_dispatch(
-                m.core(),
-                &node,
-                "library_install",
-                vec![kls_core::gateway::LibraryRef {
-                    kind: ref_kind,
-                    id: id.clone(),
-                    name: name.clone(),
-                    version,
-                    ..Default::default()
-                }],
-                matches!(kind.as_str(), "hook" | "mcp"),
-                origin,
-            )
-            .await?;
-            Ok(Some(Notice::Info(format!("Sent {kind} {name}"))))
-        });
+        send_ref(
+            model,
+            &self.install.node,
+            &kind,
+            install_ref(&kind, &id, &name, version),
+            kind == "hook" && !files.is_empty(),
+            kls_core::hosts::Origin::fleet("library"),
+        );
     }
 
     fn editor_ui(&mut self, ui: &mut egui::Ui, model: &Model, versions: &[LibraryVersion]) {
@@ -829,45 +917,35 @@ impl Screen {
             .strong(),
         );
         ui.add_space(8.0);
-        egui::Grid::new("lib_form")
-            .num_columns(2)
-            .spacing([10.0, 8.0])
-            .show(ui, |ui| {
-                ui.label(RichText::new("Kind").size(12.0).color(pal.muted));
-                egui::ComboBox::from_id_salt("lib_kind")
-                    .selected_text(cap(&e.kind))
-                    .show_ui(ui, |ui| {
-                        for k in LIBRARY_KINDS {
-                            ui.selectable_value(&mut e.kind, k.to_string(), cap(k));
-                        }
-                    });
-                ui.end_row();
-                ui.label(RichText::new("Name").size(12.0).color(pal.muted));
-                ui.add(
-                    egui::TextEdit::singleline(&mut e.name)
-                        .hint_text("review-pr")
-                        .desired_width(f32::INFINITY),
-                );
-                ui.end_row();
-                ui.label(RichText::new("Description").size(12.0).color(pal.muted));
-                ui.add(egui::TextEdit::singleline(&mut e.description).desired_width(f32::INFINITY));
-                ui.end_row();
+        // The item's own id keeps one item's undo history out of another's.
+        let salt = e.id.clone();
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = field::GAP;
+            let kinds = LIBRARY_KINDS.map(|k| (k, kind_one(k)));
+            field::row(ui, 180.0, 2, |ui, i| {
+                if i == 0 {
+                    let other = cap(&e.kind);
+                    Field::new("Kind")
+                        .fallback(other)
+                        .select(ui, &mut e.kind, &kinds);
+                } else {
+                    Field::new("Name")
+                        .salt(&salt)
+                        .mono()
+                        .hint("review-pr")
+                        .error(name_error(&e.name))
+                        .text(ui, &mut e.name);
+                }
             });
-        ui.add_space(8.0);
-        egui::Frame::new()
-            .fill(pal.bg)
-            .stroke(Stroke::new(1.0, pal.line))
-            .inner_margin(Margin::same(4))
-            .show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut e.body)
-                        .font(egui::TextStyle::Monospace)
-                        .frame(egui::Frame::NONE)
-                        .background_color(pal.bg)
-                        .desired_rows(16)
-                        .desired_width(f32::INFINITY),
-                );
-            });
+            Field::new("Description")
+                .salt(&salt)
+                .optional()
+                .text(ui, &mut e.description);
+            Field::new("Text")
+                .salt(&salt)
+                .mono()
+                .area(ui, &mut e.body, 16);
+        });
         if e.kind == "hook" {
             self.discover.bundle_ui(ui, model, &e.id, e.loaded);
         }
@@ -912,16 +990,16 @@ impl Screen {
             e.loaded = ver.version;
             e.note = format!("restored from v{}", ver.version);
         }
+        ui.add_space(14.0);
+        Field::new("Version note")
+            .salt(&e.id)
+            .optional()
+            .text(ui, &mut e.note);
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
             let valid = v::valid_name(e.name.trim());
-            if ui
-                .add_enabled_ui(valid, |ui| {
-                    theme::primary_button(ui, &icons::label(icons::FLOPPY_DISK, "Save"))
-                })
-                .inner
-                .clicked()
-            {
+            let save = icons::label(icons::FLOPPY_DISK, "Save");
+            if dialog::go_button(ui, &save, valid).clicked() {
                 let (id, kind, name, desc, body, note) = (
                     e.id.clone(),
                     e.kind.clone(),
@@ -941,17 +1019,7 @@ impl Screen {
                     self.pending_name = Some((e.kind.clone(), e.name.trim().to_string()));
                 }
             }
-            ui.add(
-                egui::TextEdit::singleline(&mut e.note)
-                    .hint_text(icons::label(icons::NOTE, "Note"))
-                    .desired_width(200.0),
-            );
-            if !valid && !e.name.is_empty() {
-                ui.colored_label(
-                    ui.visuals().warn_fg_color,
-                    icons::label(icons::WARNING, "a-z 0-9 - _ : ."),
-                );
-            }
+            ui.spacing_mut().interact_size.y = field::HEIGHT;
             if !e.id.is_empty()
                 && kit::danger_button(ui, &icons::label(icons::TRASH, "Delete")).clicked()
             {
@@ -967,31 +1035,51 @@ impl Screen {
         let Some((id, name)) = self.confirm_delete.clone() else {
             return;
         };
-        let mut done = false;
-        egui::Window::new(icons::label(icons::TRASH, "Delete item"))
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.label(icons::label(icons::WARNING, &format!("Delete {name}?")))
-                    .on_hover_text("Removes all versions");
-                ui.horizontal(|ui| {
-                    if kit::danger_button(ui, &icons::label(icons::TRASH, "Delete")).clicked() {
-                        model.act(move |m| async move {
-                            v::delete_library(m.core(), &id).await?;
-                            Ok(None)
-                        });
-                        self.editor = None;
-                        self.selected = None;
-                        done = true;
-                    }
-                    if kit::ghost_button(ui, &icons::label(icons::X, "Cancel")).clicked() {
-                        done = true;
-                    }
+        let title = format!("Delete {name}?");
+        let act = dialog::confirm(
+            ctx,
+            "lib_delete",
+            icons::TRASH,
+            &title,
+            "Delete item",
+            |ui| {
+                ui.label("Every version of it is removed from the library.");
+            },
+        );
+        match act {
+            Act::Go => {
+                model.act(move |m| async move {
+                    v::delete_library(m.core(), &id).await?;
+                    Ok(None)
                 });
-            });
-        if done {
-            self.confirm_delete = None;
+                self.editor = None;
+                self.selected = None;
+                self.confirm_delete = None;
+            }
+            Act::Close => self.confirm_delete = None,
+            _ => {}
         }
+    }
+}
+
+/// What is wrong with a library name; a blank one is not said until saving
+/// is tried.
+pub(crate) fn name_error(name: &str) -> &'static str {
+    let n = name.trim();
+    if n.is_empty() || v::valid_name(n) {
+        ""
+    } else if n.len() > 64 {
+        "Use at most 64 characters."
+    } else {
+        "Use lower case letters, digits and - _ : . only."
+    }
+}
+
+/// One library kind, as a choice ("MCP server").
+fn kind_one(kind: &str) -> String {
+    match kind {
+        "mcp" => "MCP server".into(),
+        k => cap(k),
     }
 }
 
@@ -1020,7 +1108,41 @@ fn default_dir() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{FilesStep, files_step, install_next};
+    use super::{FilesStep, files_say, files_step, install_next, install_ref, name_error};
+
+    #[test]
+    fn an_install_names_the_version_it_was_given() {
+        let r = install_ref("hook", "i1", "format-on-save", 3);
+        assert_eq!(
+            (r.kind.as_str(), r.id.as_str(), r.name.as_str(), r.version),
+            ("hook", "i1", "format-on-save", 3)
+        );
+        assert!(r.sha256.is_empty());
+        let agent = install_ref(kls_core::vault::AGENT_KIND, "a", "builder", 1);
+        assert_eq!(agent.kind, "profile");
+    }
+
+    #[test]
+    fn the_files_window_says_where_they_go() {
+        assert_eq!(
+            files_say(2, "gpu-01", false),
+            "These files run code on gpu-01"
+        );
+        assert_eq!(
+            files_say(1, "gpu-01", false),
+            "This file runs code on gpu-01"
+        );
+        assert_eq!(files_say(2, "gpu-01", true), "Writes 2 files on gpu-01");
+        assert_eq!(files_say(1, "gpu-01", true), "Writes 1 file on gpu-01");
+    }
+
+    #[test]
+    fn names_are_checked_in_words() {
+        assert_eq!(name_error(""), "");
+        assert_eq!(name_error("review-pr"), "");
+        assert!(name_error("Review PR").contains("lower case"));
+        assert!(name_error(&"a".repeat(65)).contains("64"));
+    }
 
     /// The Host and Fleet hook windows (P5 item 1): nothing is sent while the
     /// file list loads or the person has not answered; a hook with files is

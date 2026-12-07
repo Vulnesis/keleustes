@@ -404,7 +404,9 @@ impl<'a> Field<'a> {
             .width
             .unwrap_or(f32::INFINITY)
             .min(ui.available_width());
-        ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
+        // With no label the box is the whole field, and a row centres it.
+        let h = if self.label.is_empty() { HEIGHT } else { 0.0 };
+        ui.allocate_ui_with_layout(vec2(width, h), Layout::top_down(Align::Min), |ui| {
             ui.set_width(width);
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
             let mut undo = false;
@@ -943,8 +945,9 @@ impl<'a> Field<'a> {
         let enabled = self.disabled.is_none();
         let mut undo = false;
         let row =
-            ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.allocate_ui_with_layout(vec2(width, 20.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(width);
+                ui.set_min_height(20.0);
                 ui.spacing_mut().item_spacing = vec2(8.0, 3.0);
                 ui.scope(|ui| {
                     ui.set_max_width((width - 52.0).max(40.0));
@@ -1003,7 +1006,8 @@ impl<'a> Field<'a> {
             *on = !*on;
             r.mark_changed();
         }
-        r.widget_info(|| WidgetInfo::selected(Role::Switch, enabled, *on, self.label));
+        let name = self.name();
+        r.widget_info(|| WidgetInfo::selected(Role::Switch, enabled, *on, &name));
         let track =
             Rect::from_center_size(pos2(rect.right() - 18.0, rect.center().y), vec2(36.0, 20.0));
         paint_switch(ui, track, *on, enabled, r.hovered(), r.has_focus());
@@ -1264,6 +1268,32 @@ pub fn disclosure(
     if on {
         add(ui);
     }
+}
+
+/// Facts above a form: the name on the left, the value on the right and a
+/// line under each. `true` marks a mono value.
+pub fn facts(ui: &mut Ui, rows: &[(&str, &str, bool)]) {
+    let p = palette(ui.ctx());
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for (name, value, mono) in rows {
+            let value = if *mono {
+                mono_text(value, 13.0, p.text)
+            } else {
+                RichText::new(*value).size(13.5).color(p.text)
+            };
+            ui.add_space(8.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                ui.label(RichText::new(*name).size(13.5).color(p.muted));
+                ui.with_layout(Layout::top_down(Align::Max), |ui| {
+                    ui.add(egui::Label::new(value).wrap().selectable(true));
+                });
+            });
+            ui.add_space(8.0);
+            super::hline_full(ui, p.line);
+        }
+    });
 }
 
 /// The small muted line under a field.
@@ -1809,6 +1839,24 @@ mod tests {
     }
 
     #[test]
+    fn a_disclosure_starts_open_only_when_told_and_stays() {
+        let ctx = egui::Context::default();
+        let seen = |open: bool, salt: &str| {
+            let mut shown = false;
+            frame(&ctx, vec![], |ui| {
+                disclosure(ui, salt, ("More", "Fewer"), open, |_| shown = true);
+            });
+            shown
+        };
+        assert!(!seen(false, "a"));
+        assert!(seen(true, "b"));
+        assert!(
+            seen(false, "b"),
+            "clearing a value inside does not close it"
+        );
+    }
+
+    #[test]
     fn numbers_are_checked_and_said_in_words() {
         let n = Num::whole(1, 1440);
         assert_eq!(n.read("30"), Ok(Some(30.0)));
@@ -1999,23 +2047,5 @@ mod tests {
         // Text that is not a number changes nothing and is not lost.
         assert_eq!(show(vec![Event::Text("-".into())], false), (None, false));
         assert_eq!(show(vec![Event::Text("2".into())], false), (Some(-2), true));
-    }
-
-    #[test]
-    fn a_disclosure_starts_open_only_when_told_and_stays() {
-        let ctx = egui::Context::default();
-        let seen = |open: bool, salt: &str| {
-            let mut shown = false;
-            frame(&ctx, vec![], |ui| {
-                disclosure(ui, salt, ("More", "Fewer"), open, |_| shown = true);
-            });
-            shown
-        };
-        assert!(!seen(false, "a"));
-        assert!(seen(true, "b"));
-        assert!(
-            seen(false, "b"),
-            "clearing a value inside does not close it"
-        );
     }
 }
