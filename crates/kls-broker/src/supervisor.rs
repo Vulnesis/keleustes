@@ -1542,10 +1542,36 @@ mod tests {
         }
     }
 
-    /// Whether any process is left in the group the broker made for `pid`.
+    /// Whether any process still runs in the group the broker made for `pid`.
+    /// A killed worker is a zombie until PID 1 reaps it, and in a container
+    /// PID 1 may never do so. It holds no memory, so it does not count.
     fn group_lives(pid: u32) -> bool {
         // SAFETY: signal 0 only checks for existence.
-        unsafe { libc::kill(-(pid as i32), 0) == 0 }
+        let exists = unsafe { libc::kill(-(pid as i32), 0) == 0 };
+        if !exists || !cfg!(target_os = "linux") {
+            return exists;
+        }
+        std::fs::read_dir("/proc").unwrap().flatten().any(|e| {
+            let stat = std::fs::read_to_string(e.path().join("stat")).unwrap_or_default();
+            // "pid (name) state ppid pgrp …"; the name may hold spaces.
+            let Some((_, rest)) = stat.rsplit_once(") ") else {
+                return false;
+            };
+            let mut f = rest.split(' ');
+            let state = f.next().unwrap_or_default();
+            f.nth(1) == Some(pid.to_string().as_str()) && !matches!(state, "Z" | "X")
+        })
+    }
+
+    /// Waits a moment for killed processes to be gone.
+    async fn group_ends(pid: u32) -> bool {
+        for _ in 0..40 {
+            if !group_lives(pid) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
     }
 
     async fn pid_of(s: &Server) -> u32 {
@@ -1579,14 +1605,9 @@ mod tests {
         stopped.sort();
         assert_eq!(stopped, ["orphaning", "polite", "stubborn"]);
         assert!(left.is_empty());
-        // Killed workers are reaped by init a moment later.
-        for _ in 0..40 {
-            if !pids.iter().any(|p| group_lives(*p)) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        for p in pids {
+            assert!(group_ends(p).await, "no process is left");
         }
-        assert!(!pids.iter().any(|p| group_lives(*p)), "no process is left");
         assert!(sup.all().is_empty());
         assert!(sup.start(spec("late", "sleep 300")).await.is_err());
     }
@@ -1596,10 +1617,10 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let sup = supervisor(d.path());
         assert_eq!(sup.stop("x").await, None);
-        let s = sup.start(spec("x", "sleep 300")).await.unwrap();
+        let s = sup.start(spec("x", "sleep 300 & wait")).await.unwrap();
         let pid = pid_of(&s).await;
         assert_eq!(sup.stop("x").await, Some(true));
-        assert!(!group_lives(pid));
+        assert!(group_ends(pid).await);
         assert_eq!(sup.stop("x").await, None);
     }
 }
