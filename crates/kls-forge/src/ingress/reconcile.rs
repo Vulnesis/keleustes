@@ -402,6 +402,51 @@ async fn explain(svc: &Service, h: &Hook, e: anyhow::Error) -> anyhow::Error {
     .into()
 }
 
+async fn list(client: &Client, key: &str, caller: &str) -> Result<Vec<Remote>> {
+    let d = client.conn().dialect();
+    let size = if d == Dialect::Gitea {
+        "limit=50"
+    } else {
+        "per_page=100"
+    };
+    let path = format!("{}?{size}", collection(client.conn(), key));
+    let p = client.get_all(&path, caller).await?;
+    Ok(p.items.iter().filter_map(|v| parse(d, v)).collect())
+}
+
+/// A webhook a repository has, whoever added it. Only the host of its
+/// address: the rest can be a credential (chat services put one there).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Existing {
+    pub host: String,
+    pub events: Vec<String>,
+    pub active: bool,
+    /// The forge says its deliveries fail.
+    pub failing: bool,
+    /// It has the path Keleustes gives this repository.
+    pub keleustes: bool,
+}
+
+/// The webhooks `key` has. Needs an administrator's sign-in.
+pub async fn existing(client: &Client, key: &str, caller: &str) -> Result<Vec<Existing>> {
+    let ours = super::address::hook_path(client.conn(), key);
+    Ok(list(client, key, caller)
+        .await?
+        .into_iter()
+        .map(|r| Existing {
+            host: reqwest::Url::parse(&r.shape.url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string))
+                .unwrap_or_default(),
+            keleustes: path_of(&r.shape.url).as_deref() == Some(ours.as_str()),
+            events: r.shape.events,
+            active: r.shape.active,
+            failing: r.failing,
+        })
+        .collect())
+}
+
 async fn look(svc: &Service, key: &str, caller: &str) -> Result<Look> {
     let hook = Hook::of(svc, key).await?;
     let d = hook.conn.dialect();
@@ -411,14 +456,8 @@ async fn look(svc: &Service, key: &str, caller: &str) -> Result<Look> {
         );
     }
     let client = svc.client_conn(&hook.conn).await?;
-    let size = if d == Dialect::Gitea {
-        "limit=50"
-    } else {
-        "per_page=100"
-    };
-    let list = format!("{}?{size}", collection(&hook.conn, &hook.repo));
-    let have = match client.get_all(&list, caller).await {
-        Ok(p) => p.items.iter().filter_map(|v| parse(d, v)).collect(),
+    let have = match list(&client, &hook.repo, caller).await {
+        Ok(have) => have,
         Err(e) => return Err(explain(svc, &hook, e).await),
     };
     let secret = hook.secret(svc.core()).await?;

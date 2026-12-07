@@ -301,7 +301,7 @@ impl SpecForm {
             ui,
             "Knowledge paths",
             &mut self.knowledge,
-            ".vulnetix",
+            ".vulnesis",
             full,
         );
         if !s.extra.is_empty() {

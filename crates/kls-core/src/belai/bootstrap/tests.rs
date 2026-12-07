@@ -737,3 +737,17 @@ async fn the_real_install_is_atomic_and_executable() {
     let log = std::fs::read_to_string(dir.path().join("belai-bootstrap.log")).unwrap();
     assert!(log.contains("--version"));
 }
+
+#[test]
+fn belai_home_follows_the_rename() {
+    let d = tempfile::tempdir().unwrap();
+    let (old, new) = (
+        d.path().join(".vulnetix/belai"),
+        d.path().join(".vulnesis/belai"),
+    );
+    assert_eq!(belai_dir(d.path()), new);
+    std::fs::create_dir_all(&old).unwrap();
+    assert_eq!(belai_dir(d.path()), old);
+    std::fs::create_dir_all(&new).unwrap();
+    assert_eq!(belai_dir(d.path()), new);
+}

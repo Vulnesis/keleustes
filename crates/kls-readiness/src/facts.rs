@@ -36,6 +36,9 @@ pub struct Remote {
     /// Whether the signed-in account may push, when last looked up.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub can_push: Option<bool>,
+    /// Its webhooks, when the signed-in account administers it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub webhooks: Option<Vec<kls_forge::ingress::reconcile::Existing>>,
     /// When main last asked the forge about it (Unix ms; 0 never).
     pub looked_up_at: i64,
     /// Why the forge could not be asked.

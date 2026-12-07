@@ -62,6 +62,15 @@ one stored for that repository.
 | AI Firewall | AI client config the CLI's `ai-firewall` command writes (Claude Code, Codex, Continue, Aider, shell rc files) that names the gateway. Kept as client names. |
 | Clouds | CLI config present: `~/.aws/config`, gcloud configurations, Azure profile, `~/.kube/config`, Wrangler, doctl, fly, hcloud, OCI, Pulumi, Terraform Cloud. Kept as cloud names; never profiles, accounts or keys. |
 | Coding harnesses | A harness's folder in your home (`~/.claude`, `~/.codex`, ...; belai's table, vendored as `crates/kls-scan/src/harnesses.json`). Kept as its name and the names of your agents and skills there, never their text. |
+| Products | The Vulnesis CLI, Package Firewall, AI Firewall and sensor, from the inventory a belai host on the machine sends: state, version, and the ecosystems or clients each is on for. |
+
+## Forge facts
+
+Keleustes asks the forge about up to 25 remotes per run: open pull requests
+and issues, whether the default branch is protected, and whether you may
+push. Where you are an administrator it also lists the repository's
+webhooks. It keeps each one's host, events and state, never the full
+address, because some services put a credential in it.
 
 ## What is read
 
@@ -77,8 +86,8 @@ named markers are kept:
 - the first 4 KiB of YAML files up to 64 KiB: whether top-level
   `apiVersion` and `kind`, `services:` or `AWSTemplateFormatVersion` appear;
 - the registry and AI client config files listed above: whether they name
-  the Package Firewall (`packages.vulnetix.com`) or the AI Firewall
-  (`guardrails.vulnetix.com`).
+  the Package Firewall (`packages.vulnes.is`) or the AI Firewall
+  (`guardrails.vulnes.is`), or their older `vulnetix.com` names.
 
 ## Rules
 

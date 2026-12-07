@@ -30,6 +30,8 @@ pub struct RemoteLookup {
     pub default_branch: Option<String>,
     /// Whether the signed-in account may push (its own or a team's repository).
     pub can_push: Option<bool>,
+    /// Its webhooks; only asked for as an administrator.
+    pub webhooks: Option<Vec<ingress::reconcile::Existing>>,
     pub error: String,
 }
 
@@ -256,6 +258,7 @@ async fn remote(c: &Client, full: String) -> RemoteLookup {
     let mut r = RemoteLookup::default();
     let k = key(c, &full);
     let api = c.api();
+    let mut admin = false;
     match api.repo(c, &k, CALLER).await {
         Ok((v, _)) => {
             r.default_branch = v
@@ -264,6 +267,7 @@ async fn remote(c: &Client, full: String) -> RemoteLookup {
                 .map(str::to_string);
             let p = &v["permissions"];
             if p.is_object() {
+                admin = p["admin"].as_bool().unwrap_or(false);
                 r.can_push = Some(
                     p["push"].as_bool().unwrap_or(false)
                         || p["admin"].as_bool().unwrap_or(false)
@@ -290,6 +294,10 @@ async fn remote(c: &Client, full: String) -> RemoteLookup {
     }
     if let Some(b) = &r.default_branch {
         r.protected = api.branch_protected(c, &k, b, CALLER).await.ok().flatten();
+    }
+    // Anyone else is refused, and a sign-in without the scope is not a fault.
+    if admin {
+        r.webhooks = ingress::reconcile::existing(c, &k, CALLER).await.ok();
     }
     r
 }

@@ -290,7 +290,7 @@ pub struct Env {
     pub scoop: Option<PathBuf>,
     /// `scoop bucket list` names the vulnesis bucket.
     pub scoop_bucket: bool,
-    /// belai's home: `$BELAI_HOME`, else `~/.vulnetix/belai`.
+    /// belai's home: `$BELAI_HOME`, else [`belai_dir`].
     pub belai_home: Option<PathBuf>,
 }
 
@@ -1324,6 +1324,18 @@ fn dir_writable(d: &Path) -> bool {
     }
 }
 
+/// `~/.vulnesis/belai`, or `~/.vulnetix/belai` where a belai from before the
+/// rename (v0.3.0) has not moved it.
+fn belai_dir(home: &Path) -> PathBuf {
+    let old = home.join(".vulnetix").join("belai");
+    let new = home.join(".vulnesis").join("belai");
+    if old.is_dir() && !new.is_dir() {
+        old
+    } else {
+        new
+    }
+}
+
 #[async_trait]
 impl Sys for RealSys {
     fn env(&self) -> Env {
@@ -1336,7 +1348,7 @@ impl Sys for RealSys {
         let belai_home = std::env::var_os("BELAI_HOME")
             .map(PathBuf::from)
             .filter(|p| !p.as_os_str().is_empty())
-            .or_else(|| home.as_ref().map(|h| h.join(".vulnetix").join("belai")));
+            .or_else(|| home.as_deref().map(belai_dir));
         Env {
             os: std::env::consts::OS.into(),
             arch: std::env::consts::ARCH.into(),
