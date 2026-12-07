@@ -282,10 +282,10 @@ impl Hub {
         Ok(changed)
     }
 
-    /// Serves the node port until `shutdown` resolves.
-    pub async fn serve(
+    /// Serves nodes on `listener` until `shutdown` resolves.
+    async fn serve(
         self,
-        addr: std::net::SocketAddr,
+        listener: tokio::net::TcpListener,
         shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> Result<()> {
         let tls = ServerTlsConfig::new()
@@ -296,9 +296,7 @@ impl Hub {
             .client_ca_root(Certificate::from_pem(self.pki.ca_cert_pem()))
             // Join runs before the node has a certificate; Link checks it.
             .client_auth_optional(true);
-        let listener = tokio::net::TcpListener::bind(addr)
-            .await
-            .with_context(|| format!("listen on {addr} (another Keleustes running?)"))?;
+        let addr = listener.local_addr().context("listen address")?;
         tracing::info!(%addr, "node server listening");
         crate::lost::start(&self);
         crate::attention::start(&self);
@@ -357,12 +355,25 @@ pub async fn run(
     let addr: std::net::SocketAddr = listen
         .parse()
         .with_context(|| format!("listen address {listen:?}"))?;
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("listen on {addr} (another Keleustes running?)"))?;
+    run_on(hub, listener, shutdown).await
+}
+
+/// `run` on a port that is already bound. Tests use it: a free port that is
+/// let go and bound again can go to another test in between.
+pub async fn run_on(
+    hub: Hub,
+    listener: tokio::net::TcpListener,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> Result<()> {
     // Only the serving process pushes FactoryControl. It sees every change
     // (its own and, through the event tail, a CLI's) and sends the state as
     // it is then; a short-lived CLI process broadcasting too could append a
     // state read before a later change, leaving the node on a stale one.
     crate::board::start_control_broadcast(hub.clone());
-    hub.serve(addr, shutdown).await
+    hub.serve(listener, shutdown).await
 }
 
 /// Authenticates a belai node RPC by its client certificate: known node,

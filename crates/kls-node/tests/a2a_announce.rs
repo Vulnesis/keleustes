@@ -8,7 +8,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use kls_core::Core;
 use kls_core::harness::OWNER_AGENT;
 use kls_core::harness::announce::{self, status};
-use kls_node::{Hub, hub, pki, run, token};
+use kls_node::{Hub, hub, pki, run_on, token};
 use kls_proto::v1::board_client::BoardClient;
 use kls_proto::v1::node_client::NodeClient;
 use kls_proto::v1::sessions_client::SessionsClient;
@@ -35,12 +35,8 @@ impl Harness {
 async fn start() -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let core = Core::open(dir.path(), None).await.unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let listen = format!("127.0.0.1:{port}");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listen = listener.local_addr().unwrap().to_string();
     core.store()
         .set_setting(kls_core::settings::LISTEN_ADDR, &listen)
         .await
@@ -49,7 +45,7 @@ async fn start() -> Harness {
     let (stop, rx) = tokio::sync::oneshot::channel();
     let h2 = hub.clone();
     tokio::spawn(async move {
-        run(h2, async {
+        run_on(h2, listener, async {
             let _ = rx.await;
         })
         .await
