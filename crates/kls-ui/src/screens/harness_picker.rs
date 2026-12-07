@@ -2,10 +2,13 @@
 //! chosen node), the harness options (mode, model, keys, resume), and the
 //! key-mode setting (global, per harness, per vault key).
 
+use crate::kit::dialog::{Act, Foot, Parts, go_button};
+use crate::kit::field::{self, Field, help_line, note_edit, weight};
 use crate::model::{Model, Notice};
 use crate::theme::palette;
 use crate::{icons, kit};
-use egui::RichText;
+use egui::{RichText, pos2, vec2};
+use kls_core::belai::bootstrap::{self, Phase};
 use kls_core::harness::{HarnessInfo, HarnessRequest, KeyMode, KeyPolicy};
 use kls_store::Node;
 use kls_store::vault::SecretMeta;
@@ -22,7 +25,8 @@ pub struct AgentPicker {
 }
 
 /// What the dialog shows when no node offers a harness.
-pub const NO_HARNESSES: &str = "No harnesses · run belai rc here";
+pub const NO_HARNESSES: &str =
+    "No other agent was found on this node. belai rc looks for them when it starts.";
 
 fn state_note(h: &HarnessInfo) -> String {
     match h.state.as_str() {
@@ -48,10 +52,6 @@ pub fn offered_keys<'a>(
 }
 
 impl AgentPicker {
-    pub fn is_harness(&self) -> bool {
-        self.harness.is_some()
-    }
-
     /// The request for the chosen harness.
     pub fn request(&self, node_id: &str, cwd: &str, prompt: &str) -> Option<HarnessRequest> {
         let harness = self.harness.clone()?;
@@ -69,67 +69,52 @@ impl AgentPicker {
         })
     }
 
-    /// The Agent row. `belai_version` labels the belai entry.
+    /// The Agent tiles: belai, what the node can start, then what it only
+    /// detected. `belai_version` labels the belai tile.
     pub fn agent_ui(&mut self, ui: &mut egui::Ui, belai_version: &str, list: &[HarnessInfo]) {
         let p = palette(ui.ctx());
         let (ready, detected) = kls_core::harness::picker(list);
-        let current = match &self.harness {
-            None => format!("belai {belai_version}"),
-            Some(id) => list
-                .iter()
-                .find(|h| &h.id == id)
-                .map(|h| h.name.clone())
-                .unwrap_or_else(|| id.clone()),
-        };
-        egui::ComboBox::from_id_salt("harness-agent")
-            .selected_text(icons::label(icons::ROBOT, &current))
-            .width(320.0)
-            .show_ui(ui, |ui| {
-                if ui
-                    .selectable_label(self.harness.is_none(), format!("belai  {belai_version}"))
-                    .clicked()
-                {
-                    *self = Self::default();
-                }
-                for h in &ready {
-                    let mut text = format!("{}  {}", h.name, h.version);
-                    if h.logged_in {
-                        text.push_str("  ✓ login");
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.label(weight("Agent", 500.0).size(13.0).color(p.text));
+            let n = 1 + ready.len() + detected.len();
+            let grid = kit::Grid::new(190.0).gap(8.0).keep_width().tight_rows();
+            grid.show(ui, n, |ui, i, _| {
+                if i == 0 {
+                    let on = self.harness.is_none();
+                    let note = format!("{belai_version} belai sandbox");
+                    if tile(ui, icons::ROBOT, "belai", note.trim(), Some(on)).clicked() && !on {
+                        *self = Self::default();
+                        note_edit(ui.ctx());
                     }
-                    if let Some(b) = a2a_badge(h) {
-                        text.push_str("  ");
-                        text.push_str(b);
-                    }
-                    if let Some(s) = startup_text(h) {
-                        text.push_str("  ");
-                        text.push_str(&s);
-                    }
-                    if ui
-                        .selectable_label(self.harness.as_deref() == Some(&h.id), text)
-                        .on_hover_text(caveats_text(h))
-                        .clicked()
-                    {
+                } else if let Some(h) = ready.get(i - 1) {
+                    let on = self.harness.as_deref() == Some(&h.id);
+                    let r = tile(
+                        ui,
+                        icons::TERMINAL_WINDOW,
+                        &h.name,
+                        &ready_note(h),
+                        Some(on),
+                    );
+                    if r.clicked() && !on {
                         *self = Self {
                             harness: Some(h.id.clone()),
                             ..Default::default()
                         };
+                        note_edit(ui.ctx());
                     }
-                }
-                if !detected.is_empty() {
-                    ui.separator();
-                    ui.label(RichText::new("detected").small().color(p.muted));
-                    for h in &detected {
-                        ui.add_enabled(
-                            false,
-                            egui::Button::new(format!("{}  {}", h.name, state_note(h))),
-                        )
-                        .on_disabled_hover_text(h.detail.clone());
+                } else if let Some(h) = detected.get(i - 1 - ready.len()) {
+                    let note = format!("detected · {}", state_note(h));
+                    let r = tile(ui, icons::PROHIBIT, &h.name, &note, None);
+                    if !h.detail.is_empty() {
+                        r.on_hover_text(&h.detail);
                     }
-                }
-                if ready.is_empty() && detected.is_empty() {
-                    ui.label(RichText::new(NO_HARNESSES).small().color(p.muted));
                 }
             });
+            if list.is_empty() {
+                help_line(ui, NO_HARNESSES, p.muted);
+            }
+        });
     }
 
     /// Mode, model, keys and resume for the chosen harness.
@@ -139,7 +124,7 @@ impl AgentPicker {
         list: &[HarnessInfo],
         policy: &KeyPolicy,
         keys: &[SecretMeta],
-        resumable: &[(String, String)],
+        resumable: &[Resumable],
     ) {
         let Some(h) = self
             .harness
@@ -149,107 +134,232 @@ impl AgentPicker {
             return;
         };
         let p = palette(ui.ctx());
-        if !h.modes.is_empty() {
-            ui.horizontal(|ui| {
-                kit::field_label(ui, &icons::label(icons::SLIDERS, "Mode"));
-                for m in &h.modes {
-                    let on = self.mode == *m || (self.mode.is_empty() && m == "default");
-                    if kit::pill(ui, &m.replace('_', " "), on).clicked() {
-                        self.mode = if m == "default" {
-                            String::new()
-                        } else {
-                            m.clone()
-                        };
-                    }
+        let mut adopts = false;
+        if h.resume && !resumable.is_empty() {
+            let mut all = vec![("", "None, start fresh")];
+            all.extend(resumable.iter().map(|r| (r.id.as_str(), r.title.as_str())));
+            let gone = resumable.iter().all(|r| r.id != self.resume);
+            if gone {
+                // Picked in another directory; it is not sent either.
+                self.resume.clear();
+            }
+            let native = |id: &str| {
+                let r = resumable.iter().find(|r| r.id == id);
+                r.is_some_and(|r| r.native_key.is_some())
+            };
+            let help = if native(&self.resume) {
+                "It goes on as it is: no task, mode, model or key is sent with it."
+            } else {
+                ""
+            };
+            Field::new("Resume")
+                .help(help)
+                .select(ui, &mut self.resume, &all);
+            adopts = native(&self.resume);
+        }
+        if !adopts {
+            if !h.modes.is_empty() {
+                Field::new("Mode").segments(ui, &mut self.mode, &modes(h));
+            }
+            field::row(ui, 260.0, 2, |ui, i| {
+                if i == 0 {
+                    Field::new("Model")
+                        .mono()
+                        .hint("Harness default")
+                        .text(ui, &mut self.model);
+                } else {
+                    self.key_ui(ui, h, policy, keys);
                 }
             });
         }
-        ui.horizontal(|ui| {
-            kit::field_label(ui, &icons::label(icons::BRAIN, "Model"));
-            ui.add(egui::TextEdit::singleline(&mut self.model).hint_text("harness default"));
-        });
-        let offered = offered_keys(h, policy, keys);
-        ui.horizontal(|ui| {
-            kit::field_label(ui, &icons::label(icons::KEY, "Keys"));
-            if kit::pill(ui, "Own login", self.key_id.is_none()).clicked() {
-                self.key_id = None;
-            }
-            if offered.is_empty() {
-                ui.label(RichText::new("no vault key allowed").small().color(p.muted));
-            } else {
-                let sel = self
-                    .key_id
-                    .as_ref()
-                    .and_then(|id| offered.iter().find(|k| &k.id == id))
-                    .map(|k| format!("{} · {}", k.provider, k.env))
-                    .unwrap_or_else(|| "Vault key".into());
-                egui::ComboBox::from_id_salt("harness-key")
-                    .selected_text(sel)
-                    .show_ui(ui, |ui| {
-                        for k in &offered {
-                            let mode = policy.resolve(&h.id, Some(&k.id));
-                            let text = format!("{} · {} · {}", k.provider, k.env, mode.as_str());
-                            if ui
-                                .selectable_label(self.key_id.as_ref() == Some(&k.id), text)
-                                .clicked()
-                            {
-                                self.key_id = Some(k.id.clone());
-                            }
-                        }
-                    });
-            }
-        });
-        if self.key_id.is_some() {
-            ui.label(
-                RichText::new(icons::label(
-                    icons::WARNING,
-                    "The harness, its tools and this user can read the key",
-                ))
-                .small()
-                .color(p.amber),
+        kit::inset(ui, |ui| {
+            let rules = format!(
+                "{} runs under its own permission rules, not belai's sandbox.",
+                h.name
             );
-        }
-        if h.resume && !resumable.is_empty() {
-            ui.horizontal(|ui| {
-                kit::field_label(ui, &icons::label(icons::ARROW_COUNTER_CLOCKWISE, "Resume"));
-                let sel = resumable
-                    .iter()
-                    .find(|(id, _)| *id == self.resume)
-                    .map(|(_, t)| t.clone())
-                    .unwrap_or_else(|| "none".into());
-                egui::ComboBox::from_id_salt("harness-resume")
-                    .selected_text(sel)
-                    .show_ui(ui, |ui| {
-                        if ui
-                            .selectable_label(self.resume.is_empty(), "none")
-                            .clicked()
-                        {
-                            self.resume.clear();
-                        }
-                        for (id, title) in resumable {
-                            if ui.selectable_label(self.resume == *id, title).clicked() {
-                                self.resume = id.clone();
-                            }
-                        }
-                    });
+            ui.horizontal_top(|ui| {
+                ui.label(
+                    RichText::new(icons::SHIELD_WARNING)
+                        .size(16.0)
+                        .color(p.amber),
+                );
+                ui.add(egui::Label::new(RichText::new(rules).size(13.0)).wrap());
             });
-        }
-        ui.label(
-            RichText::new(icons::label(
-                icons::SHIELD_CHECK,
-                &format!("{} rules", h.name),
-            ))
-            .small()
-            .color(p.muted),
-        );
-        for c in &h.caveats {
-            ui.label(
-                RichText::new(icons::label(icons::INFO, &c.note))
-                    .small()
-                    .color(p.muted),
+            for l in facts(h) {
+                help_line(ui, &l, p.muted);
+            }
+        });
+    }
+
+    fn key_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        h: &HarnessInfo,
+        policy: &KeyPolicy,
+        keys: &[SecretMeta],
+    ) {
+        let offered = offered_keys(h, policy, keys);
+        let auto = policy_key(h, policy, keys);
+        let own = match auto {
+            Some(k) => format!("Always · {} · {}", k.provider, k.env),
+            None => "Its own login".into(),
+        };
+        let mut all = vec![(None, own)];
+        all.extend(offered.iter().map(|k| {
+            let mode = mode_word(policy.resolve(&h.id, Some(&k.id)));
+            let text = format!("Vault key · {} · {} · {mode}", k.provider, k.env);
+            (Some(k.id.clone()), text)
+        }));
+        let help = if self.key_id.is_some() || auto.is_some() {
+            icons::label(
+                icons::WARNING,
+                "The harness, its tools and this user can read the key.",
             )
-            .on_hover_text(c.code.clone());
-        }
+        } else if offered.is_empty() {
+            "No vault key is allowed for it. Settings, Harness keys decides that.".into()
+        } else {
+            String::new()
+        };
+        Field::new("Sign in with")
+            .fallback("A key that is no longer allowed")
+            .help(help)
+            .select(ui, &mut self.key_id, &all);
+    }
+}
+
+/// A session of the chosen harness that can go on.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Resumable {
+    pub id: String,
+    pub title: String,
+    /// Set for a native session: it is adopted, not resumed.
+    pub native_key: Option<String>,
+}
+
+/// `s` with a capital first letter.
+pub(super) fn sentence(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
+}
+
+/// The modes a harness takes; "default" is stored as "".
+fn modes(h: &HarnessInfo) -> Vec<(String, String)> {
+    h.modes
+        .iter()
+        .map(|m| {
+            let v = if m == "default" { "" } else { m };
+            (v.to_string(), sentence(&m.replace('_', " ")))
+        })
+        .collect()
+}
+
+/// The key that goes along without being picked: the policy says always.
+fn policy_key<'a>(
+    h: &HarnessInfo,
+    policy: &KeyPolicy,
+    keys: &'a [SecretMeta],
+) -> Option<&'a SecretMeta> {
+    if policy.resolve(&h.id, None) != KeyMode::Always {
+        return None;
+    }
+    keys.iter()
+        .filter(|k| h.grant_env.contains(&k.env))
+        .find(|k| policy.resolve(&h.id, Some(&k.id)) == KeyMode::Always)
+}
+
+/// "2.1 · signed in · A2A via MCP".
+fn ready_note(h: &HarnessInfo) -> String {
+    let login = if h.logged_in { "signed in" } else { "" };
+    [h.version.as_str(), login, a2a_badge(h).unwrap_or_default()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// What is known of a harness on this node: startup, resume, caveats.
+fn facts(h: &HarnessInfo) -> Vec<String> {
+    let mut out: Vec<String> = startup_text(h).into_iter().collect();
+    if h.resume && !h.continuity.is_empty() {
+        out.push(format!("Resume is checked by {}", h.continuity.join(", ")));
+    }
+    out.extend(h.caveats.iter().map(|c| format!("{} ({})", c.note, c.code)));
+    out
+}
+
+/// One choice of the Agent row; `on` is None for one that cannot be taken.
+fn tile(ui: &mut egui::Ui, icon: &str, name: &str, note: &str, on: Option<bool>) -> egui::Response {
+    let p = palette(ui.ctx());
+    let sense = match on {
+        Some(_) => egui::Sense::click(),
+        None => egui::Sense::hover(),
+    };
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), sense);
+    let sel = on == Some(true);
+    let said = format!("{name}, {note}");
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, on.is_some(), sel, &said));
+    let (fill, edge) = if sel {
+        (p.gold_wash, p.gold_text)
+    } else if on.is_some() && r.hovered() {
+        (p.bg, p.gold_edge)
+    } else {
+        (
+            p.bg,
+            if on.is_some() {
+                p.line_strong()
+            } else {
+                p.line
+            },
+        )
+    };
+    let w = if r.has_focus() { 2.0 } else { 1.0 };
+    let edge = if r.has_focus() { p.gold_text } else { edge };
+    let round = egui::CornerRadius::same(10);
+    let inside = egui::StrokeKind::Inside;
+    ui.painter().rect_filled(rect, round, p.bg);
+    ui.painter()
+        .rect(rect, round, fill, egui::Stroke::new(w, edge), inside);
+    let color = if on.is_some() { p.text } else { p.muted };
+    ui.painter().text(
+        pos2(rect.left() + 22.0, rect.center().y),
+        egui::Align2::CENTER_CENTER,
+        icon,
+        egui::FontId::proportional(20.0),
+        if sel { p.gold_text } else { color },
+    );
+    let room = rect.width() - 52.0 - if sel { 20.0 } else { 0.0 };
+    let line = |text: RichText| {
+        egui::WidgetText::from(text).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            room,
+            egui::TextStyle::Body,
+        )
+    };
+    let name = line(weight(name, 600.0).size(14.0).color(color));
+    let note = line(RichText::new(note).size(12.5).color(p.muted));
+    let x = rect.left() + 42.0;
+    let top = rect.center().y - (name.size().y + note.size().y) / 2.0;
+    let below = top + name.size().y;
+    ui.painter().galley(pos2(x, top), name, color);
+    ui.painter().galley(pos2(x, below), note, p.muted);
+    if sel {
+        // The tick says it without colour.
+        ui.painter().text(
+            pos2(rect.right() - 16.0, rect.center().y),
+            egui::Align2::CENTER_CENTER,
+            icons::CHECK,
+            egui::FontId::proportional(14.0),
+            p.gold_text,
+        );
+    }
+    if on.is_some() {
+        r.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        r
     }
 }
 
@@ -307,112 +417,162 @@ pub fn node_rows(nodes: &[Node], online: &[String], now: i64) -> Vec<NodeRow> {
     rows
 }
 
-/// The New session dialog's empty state: each node and why it is unusable,
-/// then where the belai bootstrap stands, with the button that runs it.
-pub fn no_node_ui(ui: &mut egui::Ui, model: &Model, rows: &[NodeRow]) {
-    use kls_core::belai::bootstrap::{self, Phase};
-    let p = palette(ui.ctx());
-    ui.weak(icons::label(icons::HARD_DRIVES, "No rc nodes online"))
-        .on_hover_text("Run `belai rc` on a joined host");
-    for r in rows {
-        ui.label(
-            RichText::new(format!(
-                "{}  {}",
-                r.name,
-                r.reason.as_deref().unwrap_or("ready")
-            ))
-            .small()
-            .color(p.muted),
-        );
-    }
+/// The New session dialog while no node can take a session: each node and
+/// why, where the belai setup stands, and the button that runs it. `Go` is
+/// [`set_up`], `Also` queues the work for the first free host.
+pub fn no_node_ui(d: &mut Parts<'_>, rows: &[NodeRow]) -> Act {
     let st = bootstrap::status();
-    ui.separator();
-    match st.phase {
-        _ if st.busy() => {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(&st.message);
-            });
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(500));
-        }
-        Phase::Failed => {
-            ui.colored_label(
-                ui.visuals().error_fg_color,
-                icons::label(icons::WARNING, &st.message),
+    d.body(|ui| {
+        let p = palette(ui.ctx());
+        ui.spacing_mut().item_spacing.y = 12.0;
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let title = "No node can take a session";
+            ui.label(weight(title, 600.0).size(15.0).color(p.text));
+            ui.label(
+                RichText::new("A node needs to be online and running belai rc.").color(p.muted),
             );
-        }
-        _ if !st.message.is_empty() => {
-            ui.label(RichText::new(&st.message).small().color(p.muted));
-        }
-        _ => {}
-    }
-    for c in &st.manual {
-        ui.label(RichText::new(c).monospace().small());
-    }
-    for n in &st.notes {
-        ui.label(
-            RichText::new(icons::label(icons::INFO, n))
-                .small()
-                .color(p.amber),
-        );
-    }
-    if st.busy() {
-        return;
-    }
-    let (icon, text) = match st.phase {
-        Phase::Idle | Phase::Disabled => (icons::PLAY, "Set up belai"),
-        _ if st.belai.is_empty() => (icons::DOWNLOAD_SIMPLE, "Install belai"),
-        _ => (icons::PLAY, "Start belai rc"),
+        });
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for r in rows {
+                kit::hline_full(ui, p.line);
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(icons::HARD_DRIVES).size(16.0).color(p.muted));
+                    ui.label(&r.name);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let why = r.reason.as_deref().unwrap_or("ready");
+                        ui.label(RichText::new(why).size(12.5).color(p.muted));
+                    });
+                });
+                ui.add_space(10.0);
+            }
+            if !rows.is_empty() {
+                kit::hline_full(ui, p.line);
+            }
+        });
+        setup_ui(ui, &st);
+    });
+    let verb = match st.phase {
+        Phase::Idle | Phase::Disabled => "Set up belai",
+        _ if st.belai.is_empty() => "Install belai",
+        _ => "Start belai rc",
     };
-    if ui
-        .button(icons::label(icon, text))
-        .on_hover_text("Install what is missing, join this machine and start belai rc; audited")
-        .clicked()
-    {
-        model.act(|m| async move {
-            bootstrap::run(m.core(), &m.hub, bootstrap::Trigger::Owner).await;
-            Ok(None)
+    // Not `busy`: the work can still be queued while the setup runs.
+    d.foot(
+        Foot::new(verb)
+            .icon(icons::PLAY)
+            .ready(!st.busy())
+            .also("Queue it for the first free host"),
+    )
+}
+
+fn setup_ui(ui: &mut egui::Ui, st: &bootstrap::BootstrapStatus) {
+    let p = palette(ui.ctx());
+    if st.busy() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(&st.message);
+        });
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(500));
+    } else if st.phase == Phase::Failed {
+        let text = icons::label(icons::WARNING, &st.message);
+        ui.add(egui::Label::new(RichText::new(text).color(p.red)).wrap());
+    } else {
+        help_line(ui, &st.message, p.muted);
+    }
+    if !st.manual.is_empty() {
+        kit::inset(ui, |ui| {
+            ui.label(kit::caps("Or run it yourself", p.muted));
+            for c in &st.manual {
+                let text = kit::mono(c, 12.5, p.text);
+                ui.add(egui::Label::new(text).wrap().selectable(true));
+            }
         });
     }
+    for n in &st.notes {
+        help_line(ui, &icons::label(icons::INFO, n), p.amber);
+    }
+    help_line(
+        ui,
+        "Setting up belai installs what is missing, joins this machine and starts belai rc. The run is audited. Queued work waits in Routing and starts when a host can take it.",
+        p.muted,
+    );
+}
+
+/// Runs the belai setup on this machine.
+pub fn set_up(model: &Model) {
+    model.act(|m| async move {
+        bootstrap::run(m.core(), &m.hub, bootstrap::Trigger::Owner).await;
+        Ok(None)
+    });
 }
 
 /// The key-mode setting: global, per harness, per vault key. Saving is
 /// audited with who set it (`Core::set_harness_key_policy`).
 #[derive(Default)]
 pub struct KeyPolicyEditor {
-    pub draft: Option<KeyPolicy>,
-    pub new_harness: String,
+    draft: Option<KeyPolicy>,
+    /// What the draft started from.
+    base: KeyPolicy,
+    new_harness: String,
 }
 
-fn mode_pills(ui: &mut egui::Ui, m: &mut KeyMode) {
-    for k in [KeyMode::OwnLogin, KeyMode::Handoff, KeyMode::Always] {
-        let word = match k {
-            KeyMode::OwnLogin => "Own login",
-            KeyMode::Handoff => "Hand-off",
-            KeyMode::Always => "Always",
-        };
-        if kit::pill(ui, word, *m == k).clicked() {
-            *m = k;
-        }
+fn mode_word(m: KeyMode) -> &'static str {
+    match m {
+        KeyMode::OwnLogin => "Own login",
+        KeyMode::Handoff => "Hand-off",
+        KeyMode::Always => "Always",
     }
 }
 
+/// The same modes, whoever set them and when.
+fn same(a: &KeyPolicy, b: &KeyPolicy) -> bool {
+    a.global == b.global && a.harnesses == b.harnesses && a.keys == b.keys
+}
+
+const MODES: [KeyMode; 3] = [KeyMode::OwnLogin, KeyMode::Handoff, KeyMode::Always];
+
 impl KeyPolicyEditor {
+    /// A draft without edits, or one that was saved, follows what is stored.
+    fn sync(&mut self, saved: &KeyPolicy) {
+        let follow = |d: &KeyPolicy| same(d, &self.base) || same(d, saved);
+        if self.draft.as_ref().is_none_or(follow) {
+            self.base = saved.clone();
+            self.draft = Some(saved.clone());
+        }
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui, model: &Model, saved: &KeyPolicy, keys: &[SecretMeta]) {
         let p = palette(ui.ctx());
-        let draft = self.draft.get_or_insert_with(|| saved.clone());
-        ui.label(kit::caps("Harness keys", p.muted));
-        ui.horizontal(|ui| {
-            kit::field_label(ui, "All harnesses");
-            mode_pills(ui, &mut draft.global);
-        });
+        self.sync(saved);
+        let Self {
+            draft: Some(draft),
+            base,
+            new_harness,
+        } = self
+        else {
+            return;
+        };
+        ui.spacing_mut().item_spacing.y = field::GAP;
+        let modes = MODES.map(|m| (m, mode_word(m)));
+        Field::new("All harnesses")
+            .help("Own login hands over no key. Hand-off lets you pick one when a session starts. Always gives every session the key.")
+            .segments(ui, &mut draft.global, &modes);
         let mut drop_h = None;
         for (id, m) in draft.harnesses.iter_mut() {
-            ui.horizontal(|ui| {
-                kit::field_label(ui, &icons::label(icons::ROBOT, id));
-                mode_pills(ui, m);
-                if kit::ghost_button(ui, icons::X).clicked() {
+            field::bar(ui, |ui| {
+                field::in_bar(ui, 160.0, |ui| {
+                    field::level(ui, vec2(160.0, 18.0), |ui| {
+                        ui.add(egui::Label::new(kit::mono(id, 13.0, p.text)).truncate())
+                    });
+                });
+                field::in_bar(ui, 290.0, |ui| {
+                    Field::bare(format!("Keys of {id}")).segments(ui, m, &modes)
+                });
+                if kit::ghost_button(ui, "Remove").clicked() {
                     drop_h = Some(id.clone());
                 }
             });
@@ -420,62 +580,40 @@ impl KeyPolicyEditor {
         if let Some(id) = drop_h {
             draft.harnesses.remove(&id);
         }
-        ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.new_harness).hint_text("harness id"));
-            if kit::ghost_button(ui, &icons::label(icons::PLUS, "Harness")).clicked() {
-                let id = self.new_harness.trim().to_string();
-                if !id.is_empty() {
-                    draft.harnesses.entry(id).or_insert(draft.global);
-                }
-                self.new_harness.clear();
-            }
-        });
+        let ready = !new_harness.trim().is_empty();
+        let (r, add) = Field::new("Set one harness apart")
+            .optional()
+            .mono()
+            .hint("claude-code")
+            .width(460.0)
+            .text_with(ui, new_harness, "Add", ready);
+        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if ready && (add || enter) {
+            let id = std::mem::take(new_harness).trim().to_string();
+            draft.harnesses.entry(id).or_insert(draft.global);
+        }
+        let mut own = vec![(None, "Inherit")];
+        own.extend(MODES.map(|m| (Some(m), mode_word(m))));
         for k in keys {
-            ui.horizontal(|ui| {
-                kit::field_label(
-                    ui,
-                    &icons::label(icons::KEY, &format!("{} · {}", k.provider, k.env)),
-                );
-                let mut m = draft.keys.get(&k.id).copied();
-                if kit::pill(ui, "Inherit", m.is_none()).clicked() {
-                    m = None;
-                }
-                let mut cur = m.unwrap_or(draft.global);
-                let before = cur;
-                mode_pills(ui, &mut cur);
-                if cur != before || m.is_some() {
-                    m = Some(cur);
-                }
+            let label = format!("{} · {}", k.provider, k.env);
+            let mut m = draft.keys.get(&k.id).copied();
+            let r = Field::new(&label).salt(&k.id).segments(ui, &mut m, &own);
+            if r.changed() {
                 match m {
-                    Some(v) => {
-                        draft.keys.insert(k.id.clone(), v);
-                    }
-                    None => {
-                        draft.keys.remove(&k.id);
-                    }
-                }
-            });
+                    Some(v) => draft.keys.insert(k.id.clone(), v),
+                    None => draft.keys.remove(&k.id),
+                };
+            }
         }
         if !saved.updated_by.is_empty() {
-            ui.label(
-                RichText::new(format!("set by {}", saved.updated_by))
-                    .small()
-                    .color(p.muted),
-            );
+            help_line(ui, &format!("Set by {}", saved.updated_by), p.muted);
         }
-        let changed = *draft != *saved;
-        if ui
-            .add_enabled(
-                changed,
-                egui::Button::new(icons::label(icons::FLOPPY_DISK, "Save")),
-            )
-            .clicked()
-        {
+        let save = icons::label(icons::FLOPPY_DISK, "Save key modes");
+        if go_button(ui, &save, !same(draft, base)).clicked() {
             let d = draft.clone();
-            self.draft = None;
             model.act(move |m| async move {
                 m.core().set_harness_key_policy(d, "owner").await?;
-                Ok(Some(Notice::Info("harness key modes saved".into())))
+                Ok(Some(Notice::Info("Harness key modes saved".into())))
             });
         }
     }
@@ -488,7 +626,7 @@ pub fn a2a_badge(h: &HarnessInfo) -> Option<&'static str> {
     match h.a2a_via.as_str() {
         "mcp" => Some("A2A via MCP"),
         "cli" => Some("A2A via CLI"),
-        _ if !h.a2a => Some("⚠ no A2A"),
+        _ if !h.a2a => Some("No A2A"),
         _ => None,
     }
 }
@@ -505,22 +643,6 @@ pub fn startup_text(h: &HarnessInfo) -> Option<String> {
         s(h.startup_p95_ms),
         h.startup_samples
     ))
-}
-
-/// The caveat codes and notes, one per line, for a hover.
-pub fn caveats_text(h: &HarnessInfo) -> String {
-    let mut out: Vec<String> = h
-        .caveats
-        .iter()
-        .map(|c| format!("{}: {}", c.code, c.note))
-        .collect();
-    if h.resume {
-        out.push(format!("resume: verified by {}", h.continuity.join(", ")));
-    }
-    if out.is_empty() {
-        out.push("no known caveats".into());
-    }
-    out.join("\n")
 }
 
 #[cfg(test)]
@@ -552,7 +674,7 @@ mod tests {
             code: "posix_only".into(),
             note: "POSIX only".into(),
         });
-        assert!(caveats_text(&x).contains("posix_only: POSIX only"));
+        assert!(facts(&x).contains(&"POSIX only (posix_only)".to_string()));
     }
 
     #[test]
@@ -610,7 +732,7 @@ mod tests {
     #[test]
     fn a2a_badge_names_the_route() {
         let mut x = h();
-        assert_eq!(a2a_badge(&x), Some("⚠ no A2A"));
+        assert_eq!(a2a_badge(&x), Some("No A2A"));
         x.a2a_via = "cli".into();
         assert_eq!(
             a2a_badge(&x),
@@ -641,6 +763,44 @@ mod tests {
             ("claude-code", "/w", "hi", "plan")
         );
         assert!(r.key_id.is_none(), "own login by default");
+    }
+
+    #[test]
+    fn the_key_modes_open_unchanged_and_follow_a_save() {
+        let mut saved = KeyPolicy {
+            global: KeyMode::Handoff,
+            updated_by: "owner".into(),
+            ..Default::default()
+        };
+        // Set apart, with the same mode as all the others.
+        saved.harnesses.insert("codex".into(), KeyMode::Handoff);
+        let mut e = KeyPolicyEditor::default();
+        e.sync(&saved);
+        assert_eq!(e.draft.as_ref(), Some(&saved), "nothing is converted");
+        assert!(same(e.draft.as_ref().unwrap(), &e.base));
+
+        e.draft.as_mut().unwrap().global = KeyMode::Always;
+        e.sync(&saved);
+        let d = e.draft.clone().unwrap();
+        assert_eq!(d.global, KeyMode::Always, "an edit is kept");
+        assert!(!same(&d, &e.base));
+
+        // Saving stamps it; the editor then shows no change.
+        let stored = KeyPolicy { updated_at: 5, ..d };
+        e.sync(&stored);
+        assert!(same(e.draft.as_ref().unwrap(), &e.base));
+        assert_eq!(e.draft, Some(stored));
+    }
+
+    #[test]
+    fn the_default_mode_is_stored_blank() {
+        let mut x = h();
+        x.modes = vec!["default".into(), "accept_edits".into()];
+        let s = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(
+            modes(&x),
+            [s("", "Default"), s("accept_edits", "Accept edits")]
+        );
     }
 
     #[test]

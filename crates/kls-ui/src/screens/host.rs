@@ -561,39 +561,16 @@ impl ConfigEdit {
     }
 }
 
-/// §3.2 Dispatch, from the header or a repo row (cwd preset).
-#[derive(Default)]
-struct DispatchForm {
-    kind: String,
-    cwd: String,
-    agent: String,
-    prompt: String,
-}
-
-impl DispatchForm {
-    fn say(&self, host: &str) -> (String, bool) {
-        if self.kind == "worker" && self.agent.is_empty() {
-            ("Choose an agent for a worker".into(), false)
-        } else if self.cwd.trim().is_empty() {
-            ("Choose a directory".into(), false)
-        } else {
-            (format!("Starts a {} on {host}", self.kind), true)
-        }
-    }
-
-    fn spec(&self, surface: String) -> kls_core::gateway::DispatchSpec {
-        kls_core::gateway::DispatchSpec {
-            kind: self.kind.clone(),
-            cwd: self.cwd.trim().to_string(),
-            agent: self.agent.trim().to_string(),
-            prompt: self.prompt.trim().to_string(),
-            trigger: Some(kls_core::gateway::Trigger {
-                source: "console".into(),
-                subject: surface,
-                ..Default::default()
-            }),
-            ..Default::default()
-        }
+/// Why a session cannot be dispatched to the node now.
+fn dispatch_off(host: &kls_store::HostInfo, revoked: bool, g: &Gates) -> Option<&'static str> {
+    if revoked || !host.capabilities.remote_control {
+        Some("No rc on host")
+    } else if !g.online {
+        Some("Offline")
+    } else if g.stopped {
+        Some("Factory stopped")
+    } else {
+        None
     }
 }
 
@@ -885,7 +862,8 @@ pub struct HostScreen {
     lib_armed: Option<String>,
     /// A hook install waiting on its files' confirmation (P5 item 1).
     lib_files: Option<crate::screens::library::FilesConfirm>,
-    dispatch: Option<DispatchForm>,
+    /// A dispatch just asked for, with its directory ("" = not chosen).
+    dispatch: Option<String>,
     rename: Option<String>,
     revoke_armed: bool,
     trust_dir: String,
@@ -1097,76 +1075,20 @@ impl HostScreen {
         self.install_dialog(ui.ctx(), model, &inv, &node.name);
         self.uninstall_dialog(ui.ctx(), model, &node.name);
         self.clone_dialog(ui.ctx(), model);
-        self.dispatch_dialog(ui.ctx(), model, &view, &node);
+        if let Some(cwd) = self.dispatch.take() {
+            let preset = crate::screens::sessions::Preset {
+                node_id: self.node_id.clone(),
+                cwd,
+                dirs: inv.repos.iter().map(|r| r.path.clone()).collect(),
+                origin: self.origin(),
+            };
+            crate::screens::sessions::open_on_host(model, preset);
+        }
         self.rename_dialog(ui.ctx(), model, &node);
         if self.revoke_dialog(ui.ctx(), model, &node) {
             keep = false;
         }
         keep
-    }
-
-    /// §3.2 Dispatch: a session or worker on this node, through the gateway
-    /// (kill switch, node checks and the dispatch row's provenance there).
-    fn dispatch_dialog(
-        &mut self,
-        ctx: &egui::Context,
-        model: &Model,
-        view: &HostView,
-        node: &kls_store::Node,
-    ) {
-        let Some(mut f) = self.dispatch.take() else {
-            return;
-        };
-        let mut dirs: Vec<(String, String)> = Vec::new();
-        for d in view
-            .inventory
-            .as_ref()
-            .map(|(_, i)| i.repos.iter().map(|r| r.path.clone()).collect::<Vec<_>>())
-            .unwrap_or_default()
-            .into_iter()
-            .chain(node.host.trusted_dirs.iter().cloned())
-        {
-            if !dirs.iter().any(|(x, _)| *x == d) {
-                dirs.push((d.clone(), d));
-            }
-        }
-        let title = format!("Dispatch to {}", node.name);
-        let act = Dialog::new("host_dispatch", icons::PLAY, &title).show(ctx, |d| {
-            d.body(|ui| {
-                let kinds = [("session", "Session"), ("worker", "Worker")];
-                Field::new("Kind").segments(ui, &mut f.kind, &kinds);
-                let cwd = f.cwd.clone();
-                Field::new("Directory")
-                    .mono()
-                    .hint("Choose a directory")
-                    .fallback(cwd)
-                    .select(ui, &mut f.cwd, &dirs);
-                let mut agents = vec![(String::new(), "Default".to_string())];
-                agents.extend(node.host.agents.iter().map(|a| (a.clone(), a.clone())));
-                Field::new("Agent").select(ui, &mut f.agent, &agents);
-                Field::new("Prompt").optional().area(ui, &mut f.prompt, 3);
-            });
-            let (say, ready) = if !view.online {
-                (format!("{} is offline", node.name), false)
-            } else if !view.control.mode.running() {
-                ("The factory is stopped".into(), false)
-            } else {
-                f.say(&node.name)
-            };
-            d.foot(Foot::new("Start").icon(icons::PLAY).say(say).ready(ready))
-        });
-        if act == Act::Go {
-            let spec = f.spec(self.origin().surface);
-            let node_id = self.node_id.clone();
-            model.act(move |m| async move {
-                let id = m.core().gateway()?.dispatch(&node_id, spec).await?;
-                Ok(Some(Notice::Info(format!("Dispatched {}", short(&id)))))
-            });
-            return;
-        }
-        if act != Act::Close {
-            self.dispatch = Some(f);
-        }
     }
 
     fn rename_dialog(&mut self, ctx: &egui::Context, model: &Model, node: &kls_store::Node) {
@@ -1302,25 +1224,16 @@ impl HostScreen {
                 self.request(model, "inventory_refresh", &[]);
             }
             let live = node.revoked_at.is_none();
-            let can_dispatch = live && node.host.capabilities.remote_control;
+            let off = dispatch_off(&node.host, !live, g);
             if ui
                 .add_enabled(
-                    can_dispatch && g.online && !g.stopped,
+                    off.is_none(),
                     egui::Button::new(icons::label(icons::PLAY, "Dispatch")),
                 )
-                .on_disabled_hover_text(if !can_dispatch {
-                    "No rc on host"
-                } else if !g.online {
-                    "Offline"
-                } else {
-                    "Factory stopped"
-                })
+                .on_disabled_hover_text(off.unwrap_or_default())
                 .clicked()
             {
-                self.dispatch = Some(DispatchForm {
-                    kind: "session".into(),
-                    ..Default::default()
-                });
+                self.dispatch = Some(String::new());
             }
             if ui
                 .add_enabled(
@@ -2112,14 +2025,18 @@ impl HostScreen {
                                 self.tab = Tab::Sessions;
                                 ui.close();
                             }
-                            if kit::ghost_button(ui, &icons::label(icons::PLAY, "Dispatch here"))
+                            let off = view
+                                .node
+                                .as_ref()
+                                .and_then(|n| dispatch_off(&n.host, n.revoked_at.is_some(), g));
+                            let here = icons::label(icons::PLAY, "Dispatch here");
+                            if ui
+                                .add_enabled_ui(off.is_none(), |ui| kit::ghost_button(ui, &here))
+                                .inner
+                                .on_disabled_hover_text(off.unwrap_or_default())
                                 .clicked()
                             {
-                                self.dispatch = Some(DispatchForm {
-                                    kind: "session".into(),
-                                    cwd: r.path.clone(),
-                                    ..Default::default()
-                                });
+                                self.dispatch = Some(r.path.clone());
                                 ui.close();
                             }
                         });
@@ -4941,29 +4858,20 @@ mod tests {
     }
 
     #[test]
-    fn a_dispatch_sends_what_the_window_did() {
-        let mut f = DispatchForm {
-            kind: "session".into(),
+    fn dispatch_says_why_it_is_off() {
+        let mut h = kls_store::HostInfo::default();
+        let mut g = Gates {
+            online: true,
             ..Default::default()
         };
-        assert_eq!(f.say("box"), ("Choose a directory".into(), false));
-        (f.cwd, f.prompt) = ("/w".into(), " go \n".into());
-        assert!(f.say("box").1);
-        f.kind = "worker".into();
-        assert!(!f.say("box").1, "a worker names its agent");
-        f.agent = "belai:scout".into();
-        assert!(f.say("box").1);
-        let s = f.spec("fleet.host/repos".into());
-        assert_eq!(
-            (s.kind.as_str(), s.cwd.as_str(), s.agent.as_str()),
-            ("worker", "/w", "belai:scout")
-        );
-        assert_eq!(s.prompt, "go");
-        let t = s.trigger.unwrap();
-        assert_eq!(
-            (t.source.as_str(), t.subject.as_str()),
-            ("console", "fleet.host/repos")
-        );
+        assert_eq!(dispatch_off(&h, false, &g), Some("No rc on host"));
+        h.capabilities.remote_control = true;
+        assert_eq!(dispatch_off(&h, false, &g), None);
+        g.stopped = true;
+        assert_eq!(dispatch_off(&h, false, &g), Some("Factory stopped"));
+        g.online = false;
+        assert_eq!(dispatch_off(&h, false, &g), Some("Offline"));
+        assert_eq!(dispatch_off(&h, true, &g), Some("No rc on host"));
     }
 
     #[test]

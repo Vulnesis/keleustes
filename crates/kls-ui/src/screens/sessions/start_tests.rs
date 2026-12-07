@@ -1,0 +1,387 @@
+use super::*;
+
+#[derive(Default)]
+struct Gw {
+    sent: Mutex<Vec<(String, DispatchSpec)>>,
+}
+
+#[async_trait::async_trait]
+impl kls_core::NodeGateway for Gw {
+    async fn online(&self) -> Vec<String> {
+        vec!["n1".into()]
+    }
+    async fn dispatch(&self, node_id: &str, spec: DispatchSpec) -> anyhow::Result<String> {
+        let mut s = self.sent.lock().unwrap();
+        s.push((node_id.into(), spec));
+        Ok(format!("d{}", s.len()))
+    }
+    async fn job(
+        &self,
+        _: Option<&str>,
+        _: &str,
+        _: &str,
+        _: kls_core::JobNeeds,
+        _: i64,
+    ) -> anyhow::Result<kls_core::gateway::JobOutcome> {
+        anyhow::bail!("no jobs")
+    }
+}
+
+fn on(node: &str) -> NewSession {
+    NewSession {
+        node_id: node.into(),
+        cwd: " /src ".into(),
+        prompt: " go \n".into(),
+        ..NewSession::open()
+    }
+}
+
+/// What a belai start sends.
+fn started(n: &NewSession) -> (DispatchSpec, StartFields, Origin) {
+    match n.outgoing(&HarnessCtx::default()).unwrap() {
+        Outgoing::Start {
+            node_id,
+            spec,
+            fields,
+            origin,
+        } => {
+            assert_eq!(node_id, n.node_id);
+            (*spec, *fields, origin)
+        }
+        o => panic!("not a belai start: {o:?}"),
+    }
+}
+
+fn dispatch(id: &str, status: &str) -> Dispatch {
+    Dispatch {
+        id: id.into(),
+        status: status.into(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn an_untouched_dialog_sends_the_defaults() {
+    let (spec, fields, origin) = started(&on("n1"));
+    let want = DispatchSpec {
+        kind: "session".into(),
+        cwd: "/src".into(),
+        prompt: "go".into(),
+        mode: "agent".into(),
+        ..Default::default()
+    };
+    assert_eq!(spec, want);
+    assert_eq!(fields, StartFields::default());
+    assert_eq!(origin, new_session_origin());
+    assert_eq!(on("n1").changed(), 0);
+}
+
+#[test]
+fn session_worker_and_crew_send_only_what_is_in_view() {
+    let mut n = on("n1");
+    (n.agent, n.crew) = ("belai:builder".into(), "belai:repro".into());
+    // Options of the other kind stay in the form, unsent.
+    (n.stay, n.fill, n.git_sync) = (true, true, Some(false));
+    let sent = |n: &NewSession| {
+        let (s, f, _) = started(n);
+        ((s.kind, s.agent, s.crew), (f.stay, f.fill, f.git_sync))
+    };
+    let ids = |k: &str, a: &str, c: &str| (k.to_string(), a.to_string(), c.to_string());
+    let want = (
+        ids("session", "belai:builder", ""),
+        (false, false, Some(false)),
+    );
+    assert_eq!(sent(&n), want);
+    n.run = RunAs::Worker;
+    let want = (ids("worker", "belai:builder", ""), (true, false, None));
+    assert_eq!(sent(&n), want);
+    n.run = RunAs::Crew;
+    assert_eq!(
+        sent(&n),
+        (ids("crew", "", "belai:repro"), (true, true, None))
+    );
+}
+
+#[test]
+fn answers_gates_and_plan_mode_are_sent() {
+    let mut n = NewSession {
+        answers: r#"[{"choose":0}]"#.into(),
+        mode: "plan".into(),
+        gate_on: vec!["finish_review".into(), "code_mode".into()],
+        commit_mode: "off".into(),
+        ..on("n1")
+    };
+    let (spec, f, _) = started(&n);
+    assert_eq!(spec.mode, "plan");
+    assert_eq!(f.answers_json, r#"[{"choose":0}]"#);
+    assert_eq!(f.gates.get("finish_review").unwrap(), "on");
+    assert_eq!(f.gates.get("code_mode").unwrap(), "off");
+    assert_eq!(f.gates.get("commit_mode").unwrap(), "off");
+    assert_eq!(n.changed(), 4);
+    n.answers = "not json".into();
+    assert!(n.outgoing(&HarnessCtx::default()).is_err());
+}
+
+/// A host's Dispatch sends what its own window sent: no mode, the console
+/// trigger with the host page, and the host page as the audit origin.
+#[test]
+fn a_host_dispatch_sends_what_its_window_did() {
+    let mut origin = Origin::owner("repos");
+    origin.reason = "nightly".into();
+    let mut n = NewSession::on_host(Preset {
+        node_id: "n1".into(),
+        cwd: "/w".into(),
+        dirs: vec!["/w".into()],
+        origin: origin.clone(),
+    });
+    n.prompt = " go \n".into();
+    let want = DispatchSpec {
+        kind: "session".into(),
+        cwd: "/w".into(),
+        prompt: "go".into(),
+        trigger: Some(Trigger {
+            source: "console".into(),
+            subject: origin.surface.clone(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let (spec, fields, by) = started(&n);
+    assert_eq!((&spec, &by), (&want, &origin));
+    assert_eq!(fields, StartFields::default());
+    (n.run, n.agent) = (RunAs::Worker, "belai:scout".into());
+    let want = DispatchSpec {
+        kind: "worker".into(),
+        agent: "belai:scout".into(),
+        ..want
+    };
+    assert_eq!(started(&n).0, want);
+}
+
+#[test]
+fn auto_sends_only_what_the_router_takes() {
+    let mut n = NewSession {
+        clone: "acme/web@main".into(),
+        agent: "reviewer".into(),
+        effort: "high".into(),
+        ..on(AUTO_NODE)
+    };
+    // Chosen before Auto was: not in view, so it does not count.
+    n.picker.harness = Some("codex".into());
+    let Outgoing::Route { request, event } = n.outgoing(&HarnessCtx::default()).unwrap() else {
+        panic!("not routed");
+    };
+    let want = kls_router::request::Request {
+        prompt: "go".into(),
+        repo: "acme/web".into(),
+        cwd: "/src".into(),
+        dispatch: "session".into(),
+        agent: "reviewer".into(),
+        mode: "agent".into(),
+        ..Default::default()
+    };
+    assert_eq!(*request, want);
+    assert_eq!(
+        event,
+        serde_json::json!({"source": "console", "prompt": "go", "cwd": "/src", "repo": "acme/web"})
+    );
+    assert_eq!(n.becomes(), "worker");
+}
+
+#[test]
+fn a_harness_start_resumes_or_adopts_what_is_in_view() {
+    let row = |dir: &str, id: &str| {
+        let s = |x: &str| x.to_string();
+        (s("n1"), s("codex"), s(dir), s(id), s("Title"))
+    };
+    let ctx = HarnessCtx {
+        resumable: vec![
+            row("/src", "own"),
+            row("/src", "native"),
+            row("/other", "far"),
+        ],
+        native_keys: vec![("n1".into(), "codex".into(), "native".into(), "key1".into())],
+        ..Default::default()
+    };
+    let mut n = on("n1");
+    n.picker.harness = Some("codex".into());
+    let want = HarnessRequest {
+        node_id: "n1".into(),
+        harness: "codex".into(),
+        cwd: "/src".into(),
+        prompt: "go".into(),
+        actor: "owner".into(),
+        ..Default::default()
+    };
+    assert_eq!(n.outgoing(&ctx), Ok(Outgoing::Harness(want.clone())));
+    n.picker.resume = "own".into();
+    let own = HarnessRequest {
+        resume: "own".into(),
+        ..want.clone()
+    };
+    assert_eq!(n.outgoing(&ctx), Ok(Outgoing::Harness(own)));
+    n.picker.resume = "far".into();
+    let sent = n.outgoing(&ctx);
+    assert_eq!(sent, Ok(Outgoing::Harness(want)), "of another directory");
+    n.picker.resume = "native".into();
+    let adopt = AdoptRequest {
+        node_id: "n1".into(),
+        key: "key1".into(),
+        action: "resume".into(),
+        actor: "owner".into(),
+        ..Default::default()
+    };
+    assert_eq!(n.outgoing(&ctx), Ok(Outgoing::Adopt(adopt)));
+}
+
+#[test]
+fn retry_sends_the_same_again_once() {
+    let ctx = HarnessCtx::default();
+    let mut n = on("n1");
+    let (first, reply) = n.attempt(&ctx).unwrap();
+    assert!(n.attempt(&ctx).is_none(), "one is under way");
+    *reply.lock().unwrap() = Some(Ok(Reply::Sent("d1".into())));
+    let ds = [dispatch("d1", "failed")];
+    n.settle(&ds);
+    assert!(matches!(n.phase(&ds), Phase::Failed(_)));
+    let (again, _) = n.retry(&ctx).unwrap();
+    assert_eq!(again, first);
+    assert!(n.attempt(&ctx).is_none());
+    // A late answer of the first attempt does not reach the second.
+    *reply.lock().unwrap() = Some(Ok(Reply::Sent("d1".into())));
+    n.settle(&ds);
+    assert_eq!(n.phase(&ds), Phase::Going(0));
+}
+
+#[test]
+fn retry_under_auto_asks_the_router_again() {
+    let ctx = HarnessCtx::default();
+    let mut n = on(AUTO_NODE);
+    let (_, reply) = n.attempt(&ctx).unwrap();
+    assert_eq!(n.phase(&[]), Phase::Going(0));
+    *reply.lock().unwrap() = Some(Ok(Reply::Routed("item-1".into(), None)));
+    let spec = DispatchSpec {
+        origin_json: r#"{"actor":"router","routeItem":"item-1"}"#.into(),
+        ..Default::default()
+    };
+    let ds = [Dispatch {
+        spec_json: serde_json::to_string(&spec).unwrap(),
+        ..dispatch("d1", "failed")
+    }];
+    n.settle(&ds);
+    assert!(matches!(n.phase(&ds), Phase::Failed(_)));
+    assert!(n.retry(&ctx).is_some());
+    n.settle(&ds);
+    assert_eq!(n.phase(&ds), Phase::Going(0), "the old item is let go");
+    n.edit();
+    assert_eq!(n.phase(&ds), Phase::Form);
+    assert_eq!(n.prompt, " go \n", "the form is kept");
+    assert!(dispatch_of_route(&ds, "item-9").is_none());
+}
+
+#[test]
+fn an_attempt_goes_through_its_phases() {
+    let ctx = HarnessCtx::default();
+    let mut n = on("n1");
+    n.attempt(&ctx).unwrap();
+    *n.reply.lock().unwrap() = Some(Err("no gateway".into()));
+    n.settle(&[]);
+    assert_eq!(n.phase(&[]), Phase::Form);
+    assert_eq!(n.error.as_deref(), Some("no gateway"));
+
+    n.sent = Some("d1".into());
+    let at = |status: &str| n.phase(&[dispatch("d1", status)]);
+    assert_eq!(at("queued"), Phase::Going(0));
+    assert_eq!(at("delivered"), Phase::Going(2));
+    assert_eq!(at("started"), Phase::Started, "no session named");
+
+    let mut n = on(AUTO_NODE);
+    n.attempt(&ctx).unwrap();
+    *n.reply.lock().unwrap() = Some(Ok(Reply::Routed("i".into(), Some("all busy".into()))));
+    n.settle(&[]);
+    assert_eq!(n.phase(&[]), Phase::Waiting("all busy".into()));
+}
+
+#[test]
+fn the_failed_title_says_who_and_what() {
+    let mut d = dispatch("d1", "failed");
+    d.error = "refused: untrusted directory".into();
+    assert_eq!(failed_title("box", &d), "box refused the session");
+    (d.kind, d.error) = ("crew".into(), "exit 1".into());
+    assert_eq!(failed_title("box", &d), "box could not start the crew");
+}
+
+/// P3 acceptance: the dialog's dirs, effort and stay reach the gateway
+/// through core (provenance and audit), and the kill switch refuses.
+#[tokio::test]
+async fn dialog_dispatch_carries_dirs_effort_and_stay() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = kls_core::Core::open(dir.path(), None).await.unwrap();
+    let gw = Arc::new(Gw::default());
+    core.set_gateway(gw.clone());
+    let bindings = vec![McpBinding {
+        server: "github".into(),
+        key: "token".into(),
+        secret: "GH_MCP_TOKEN".into(),
+    }];
+    let mut n = NewSession {
+        cwd: "/src/app".into(),
+        dirs: vec!["/src/lib".into(), "/src/app".into()],
+        effort: "high".into(),
+        git_sync: Some(false),
+        // Worker-only: left out of a session.
+        stay: true,
+        mcp: vec![("github".into(), "token".into())],
+        ..on("n1")
+    };
+    let f = n.fields(&bindings).unwrap();
+    assert_eq!(f.dirs, ["/src/lib"], "the primary directory is not extra");
+    assert!(!f.stay);
+    let o = new_session_origin();
+    start::dispatch(&core, "n1", n.spec(), &f, &o)
+        .await
+        .unwrap();
+    // The same dialog as a staying worker.
+    n.agent = "patcher".into();
+    n.run = RunAs::Worker;
+    n.stay_idle_min = "15".into();
+    let f = n.fields(&bindings).unwrap();
+    start::dispatch(&core, "n1", n.spec(), &f, &o)
+        .await
+        .unwrap();
+    {
+        let sent = gw.sent.lock().unwrap();
+        let (node, s) = &sent[0];
+        assert_eq!(node, "n1");
+        assert_eq!(s.kind, "session");
+        assert_eq!(s.dirs, ["/src/lib"]);
+        assert_eq!(s.effort, "high");
+        assert_eq!(s.git_sync, Some(false));
+        assert_eq!(s.mcp, bindings);
+        assert_eq!(s.trigger.as_ref().unwrap().source, "console");
+        let s = &sent[1].1;
+        assert_eq!(s.kind, "worker");
+        assert!(s.stay);
+        assert_eq!(s.stay_idle_max_s, 900);
+        assert_eq!(s.effort, "high");
+        assert!(s.dirs.is_empty());
+    }
+    let audited = core
+        .audit_entries(&Default::default())
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "dispatch" && e.payload["origin"]["surface"] == SURFACE)
+        .count();
+    assert_eq!(audited, 2);
+    // A bad idle wait never leaves the dialog.
+    n.stay_idle_min = "soon".into();
+    assert!(n.fields(&bindings).is_err());
+    n.stay_idle_min.clear();
+
+    kls_core::control::stop(&core, "test").await.unwrap();
+    let f = n.fields(&bindings).unwrap();
+    let r = start::dispatch(&core, "n1", n.spec(), &f, &o).await;
+    assert!(r.is_err());
+    assert_eq!(gw.sent.lock().unwrap().len(), 2);
+}

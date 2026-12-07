@@ -731,12 +731,18 @@ impl Screen {
                     .exact_size(200.0)
                     .show(ui, |ui| palette_ui(ui, ed, false));
             }
-            let inspector_frame = kit::glow(ui).inner_margin(egui::Margin::same(16));
+            let inspector_frame = kit::glow(ui).inner_margin(egui::Margin {
+                left: 16,
+                right: 4,
+                top: 16,
+                bottom: 16,
+            });
             let inspector = |ui: &mut egui::Ui, ed: &mut Editor| {
                 egui::ScrollArea::vertical()
                     .id_salt("wf_inspector_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        ui.set_max_width(ui.available_width() - 12.0);
                         ui.scope(|ui| inspector_ui(ui, ed));
                         ui.add_space(10.0);
                         issues_ui(ui, ed, &issues);

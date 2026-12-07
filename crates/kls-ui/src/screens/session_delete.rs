@@ -3,10 +3,12 @@
 //! be asked leaves one choice, removing the record here, worded so that it
 //! is clear the files stay.
 
+use crate::icons;
+use crate::kit::dialog::{Act, Dialog as Window, Foot};
+use crate::kit::field::{self, Field};
 use crate::model::{Model, Notice};
 use crate::screens::native_sessions::size_text;
 use crate::theme::palette;
-use crate::{icons, kit};
 use egui::RichText;
 use kls_core::hosts::Origin;
 use kls_core::sessions::purge::{self, File, Preview, Target};
@@ -172,90 +174,122 @@ impl Dialog {
         if step == Step::Done {
             return Some(true);
         }
-        let mut open = true;
-        let mut close = false;
-        egui::Window::new("Delete session")
-            .collapsible(false)
-            .resizable(false)
-            .default_width(520.0)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                let p = palette(ui.ctx());
-                ui.label(RichText::new(&self.ask.title).strong());
-                ui.label(
-                    RichText::new(icons::label(icons::HARD_DRIVES, &self.ask.node_name))
-                        .small()
-                        .color(p.muted),
-                );
-                ui.add_space(8.0);
-                match &step {
-                    Step::Ask => {
-                        if let Some(why) = &self.ask.blocked {
-                            ui.label(format!("Its files cannot be deleted now: {why}."));
-                        } else {
-                            ui.checkbox(
-                                &mut self.ended,
-                                "It may still be running: I know it has ended",
-                            );
-                        }
-                    }
-                    Step::Previewing => {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label("Asking the host what would be deleted…");
-                        });
-                    }
-                    Step::Ready(pre) => preview_ui(ui, pre),
-                    Step::Deleting => {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label("Deleting…");
-                        });
-                    }
-                    Step::Failed(why) => {
-                        ui.colored_label(ui.visuals().error_fg_color, why);
-                        ui.label("Nothing was removed from Keleustes.");
-                    }
-                    Step::Done => {}
-                }
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    match &step {
-                        Step::Ask if self.ask.blocked.is_none() => {
-                            let b = egui::Button::new("Show what would be deleted");
-                            if ui.add_enabled(self.ended, b).clicked() {
-                                self.preview(model);
-                            }
-                        }
-                        Step::Ready(pre) => {
-                            let label = icons::label(icons::TRASH, "Delete for good");
-                            if kit::danger_button(ui, &label).clicked() {
-                                self.delete(model, pre.action_id.clone());
-                            }
-                        }
-                        Step::Failed(_)
-                            if self.ask.blocked.is_none() && ui.button("Try again").clicked() =>
-                        {
-                            self.preview(model);
-                        }
-                        _ => {}
-                    }
-                    let stuck = matches!(step, Step::Failed(_)) || self.ask.blocked.is_some();
-                    if stuck
-                        && step != Step::Deleting
-                        && !self.ask.session_id.is_empty()
-                        && kit::danger_button(ui, "Remove from Keleustes only")
-                            .on_hover_text("The session's files stay on the host")
-                            .clicked()
-                    {
-                        self.forget(model);
-                    }
-                    if step != Step::Deleting && kit::ghost_button(ui, "Cancel").clicked() {
-                        close = true;
-                    }
+        let (go, also) = moves(&self.ask, &step);
+        let act = Window::new("session_delete", icons::TRASH, "Delete session")
+            .danger()
+            .locked(step == Step::Deleting)
+            .show(ctx, |d| {
+                d.body(|ui| {
+                    ui.spacing_mut().item_spacing.y = 12.0;
+                    let what = [
+                        ("Session", self.ask.title.as_str(), false),
+                        ("Node", self.ask.node_name.as_str(), false),
+                    ];
+                    field::facts(ui, &what);
+                    self.step_ui(ui, &step);
                 });
+                let removes = [go, also].contains(&Some(Move::Forget));
+                let say = match &step {
+                    _ if removes => "Removing it here leaves its files on the host.",
+                    Step::Ask => "Nothing is deleted yet.",
+                    Step::Ready(_) => "This cannot be undone.",
+                    _ => "",
+                };
+                let mut foot = Foot::new(go.map_or("", Move::verb)).say(say);
+                if matches!(go, Some(Move::Delete | Move::Forget)) {
+                    foot = foot.icon(icons::TRASH).danger();
+                }
+                if go == Some(Move::Preview) && step == Step::Ask {
+                    foot = foot.ready(self.ended);
+                }
+                if let Some(m) = also {
+                    foot = foot.also_danger(m.verb());
+                }
+                if step == Step::Deleting {
+                    foot = foot.cancel("");
+                }
+                d.foot(foot)
             });
-        (!open || close).then_some(false)
+        let asked = match act {
+            Act::Close => return Some(false),
+            Act::Go => go,
+            Act::Also => also,
+            Act::None => None,
+        };
+        match (asked, &step) {
+            (Some(Move::Preview), _) => self.preview(model),
+            (Some(Move::Delete), Step::Ready(pre)) => self.delete(model, pre.action_id.clone()),
+            (Some(Move::Forget), _) => self.forget(model),
+            _ => {}
+        }
+        None
+    }
+
+    fn step_ui(&mut self, ui: &mut egui::Ui, step: &Step) {
+        let p = palette(ui.ctx());
+        let busy = |ui: &mut egui::Ui, text: &str| {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(text);
+            });
+        };
+        match step {
+            Step::Ask => match &self.ask.blocked {
+                Some(why) => {
+                    let text = format!("Its files cannot be deleted now: {why}.");
+                    ui.add(egui::Label::new(text).wrap());
+                }
+                None => {
+                    Field::new("It may still be running: I know it has ended")
+                        .check(ui, &mut self.ended);
+                }
+            },
+            Step::Previewing => busy(ui, "Asking the host what would be deleted"),
+            Step::Ready(pre) => {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    preview_ui(ui, pre)
+                });
+            }
+            Step::Deleting => busy(ui, "Deleting"),
+            Step::Failed(why) => {
+                let text = icons::label(icons::WARNING, why);
+                ui.add(egui::Label::new(RichText::new(text).color(p.red)).wrap());
+                ui.label("Nothing was removed from Keleustes.");
+            }
+            Step::Done => {}
+        }
+    }
+}
+
+/// What a button of the dialog does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Move {
+    Preview,
+    Delete,
+    /// Removes the record here; the files stay on the host.
+    Forget,
+}
+
+impl Move {
+    fn verb(self) -> &'static str {
+        match self {
+            Move::Preview => "Show what would be deleted",
+            Move::Delete => "Delete for good",
+            Move::Forget => "Remove from Keleustes only",
+        }
+    }
+}
+
+/// The main and the second action of a step.
+fn moves(ask: &Ask, step: &Step) -> (Option<Move>, Option<Move>) {
+    let forget = (!ask.session_id.is_empty()).then_some(Move::Forget);
+    match step {
+        Step::Previewing | Step::Deleting | Step::Done => (None, None),
+        Step::Ready(_) => (Some(Move::Delete), None),
+        Step::Ask | Step::Failed(_) if ask.blocked.is_some() => (forget, None),
+        Step::Ask => (Some(Move::Preview), None),
+        Step::Failed(_) => (Some(Move::Preview), forget),
     }
 }
 
@@ -289,6 +323,29 @@ pub(super) fn preview_ui(ui: &mut egui::Ui, pre: &Preview) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_step_offers_what_can_be_done_then() {
+        let mut a = Ask {
+            session_id: "s1".into(),
+            ..Default::default()
+        };
+        let failed = Step::Failed("offline".into());
+        let ready = Step::Ready(Preview::default());
+        assert_eq!(moves(&a, &Step::Ask), (Some(Move::Preview), None));
+        assert_eq!(moves(&a, &ready), (Some(Move::Delete), None));
+        assert_eq!(
+            moves(&a, &failed),
+            (Some(Move::Preview), Some(Move::Forget))
+        );
+        assert_eq!(moves(&a, &Step::Deleting), (None, None));
+        a.blocked = Some("offline".into());
+        assert_eq!(moves(&a, &Step::Ask), (Some(Move::Forget), None));
+        assert_eq!(moves(&a, &failed), (Some(Move::Forget), None));
+        // A native session has no record here to remove.
+        a.session_id.clear();
+        assert_eq!(moves(&a, &Step::Ask), (None, None));
+    }
 
     #[test]
     fn totals_count_files_in_directories() {
