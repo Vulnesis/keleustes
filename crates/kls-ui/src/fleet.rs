@@ -667,14 +667,8 @@ impl Fleet {
             Act::Go => {
                 let n = name.trim().to_string();
                 model.act(move |m| async move {
-                    m.core().store().rename_node(&id, &n).await?;
-                    m.core()
-                        .emit(
-                            kls_core::kinds::NODE_UPDATED,
-                            &id,
-                            &serde_json::json!({ "name": n }),
-                        )
-                        .await?;
+                    let o = kls_core::hosts::Origin::fleet("nodes");
+                    kls_core::hosts::rename_node(m.core(), &id, &n, o).await?;
                     Ok(None)
                 });
             }

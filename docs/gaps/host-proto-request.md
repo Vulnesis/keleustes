@@ -149,9 +149,8 @@ params; any other key is refused:
   `product_uninstall{product}`; `product_configure{product, on, purge,
   remove_credentials, scope, path}`; `product_auth{product=cli}`;
   `belai_upgrade{version}`; `rc_restart{force_after_s}`;
-  `repo_clone{forge_host, owner, name, depth}` (`depth` is accepted and not
-  applied: rc/clone.go makes a full clone into the worktrees directory, not
-  `<workspace_dir>/<name>`)
+  `repo_clone{forge_host, owner, name, depth}` (`depth` is how many
+  commits to fetch; 0 is the full history)
 - shell: `shell_exec{argv_json}`
 
 Every action must carry `class`, equal to the class above. Every provision

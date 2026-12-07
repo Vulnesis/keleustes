@@ -21,6 +21,19 @@ Every form in the desktop app uses the fields in `crates/kls-ui/src/kit/field.rs
 | Something nobody can edit here | `read_only` |
 | A filter above a list | `Field::search` and `filter` |
 
+## Layout
+
+| To | Use |
+|---|---|
+| Put fields side by side, stacking when narrow | `field::row` |
+| Put chips, buttons and fields on one line | `field::bar`, with `field::in_bar` around a field that has a label |
+| Hide less common options | `field::disclosure` ("More options") |
+| List facts nobody can edit | `field::facts` |
+| Ask before deleting, revoking or stopping | `dialog::confirm` |
+| Put a full-height button on a page | `dialog::go_button`, `plain_button`, `danger_button` |
+
+`crates/kls-ui/tests/shared_fields.rs` fails when a screen uses egui's own inputs or windows. Its short list of exceptions holds the whole-file editors.
+
 ## Rules
 
 - The label sits above the field and the unit inside it. Help is written under the field, not in a tooltip.

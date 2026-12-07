@@ -261,6 +261,7 @@ pub struct Field<'a> {
     max_chars: Option<usize>,
     focus: bool,
     masked: bool,
+    off: &'a [String],
 }
 
 impl<'a> Field<'a> {
@@ -349,6 +350,12 @@ impl<'a> Field<'a> {
     /// What to show for a value that is not among the choices.
     pub fn fallback(mut self, text: impl Into<String>) -> Self {
         self.fallback = text.into();
+        self
+    }
+    /// Choices of a `select` that cannot be taken now, listed greyed after
+    /// the others. Each says why.
+    pub fn off(mut self, off: &'a [String]) -> Self {
+        self.off = off;
         self
     }
     /// Counts an `area`'s text against a real limit.
@@ -1530,7 +1537,16 @@ where
                 ui.close();
             }
         }
-        if options.is_empty() {
+        for o in f.off {
+            let font = FontId::proportional(13.5);
+            let g = ui.painter().layout_no_wrap(o.clone(), font, p.muted);
+            let w = ui.available_width().max(g.size().x + 20.0);
+            let (rect, r) = ui.allocate_exact_size(vec2(w, 32.0), Sense::hover());
+            r.widget_info(|| WidgetInfo::selected(Role::ListBoxOption, false, false, o));
+            let at = pos2(rect.left() + 10.0, rect.center().y - g.size().y / 2.0);
+            ui.painter().galley(at, g, p.muted);
+        }
+        if options.is_empty() && f.off.is_empty() {
             ui.label(RichText::new("Nothing to choose").size(13.0).color(p.muted));
         }
     });

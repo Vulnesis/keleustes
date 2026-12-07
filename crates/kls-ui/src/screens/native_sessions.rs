@@ -6,10 +6,11 @@
 //! shown disabled with the reason. The Sessions screen lists them with the
 //! sessions recorded here.
 
+use crate::kit::dialog::{Act, Dialog, Foot};
 use crate::model::{Model, Notice};
 use crate::screens::{session_migrate, session_teleport};
 use crate::theme::{Palette, palette};
-use crate::{fmt, icons, kit, theme};
+use crate::{fmt, icons, kit};
 use egui::RichText;
 use kls_core::native::{AdoptAction, AdoptRequest, UNCERTAIN_REFUSAL, refusal};
 use kls_core::sessions::catalog::Row;
@@ -79,6 +80,20 @@ struct Confirm {
     node_id: String,
     key: String,
     title: String,
+}
+
+impl Confirm {
+    /// Continues it, with the owner's word that it has ended.
+    fn request(&self) -> AdoptRequest {
+        AdoptRequest {
+            node_id: self.node_id.clone(),
+            key: self.key.clone(),
+            action: "resume".into(),
+            actor: "owner".into(),
+            confirm_uncertain: true,
+            ..Default::default()
+        }
+    }
 }
 
 /// "live", "maybe live" or "idle", with its color.
@@ -280,39 +295,26 @@ impl NativeActions {
         let Some(c) = self.confirm.clone() else {
             return;
         };
-        let mut open = true;
-        let mut done = false;
-        egui::Window::new("It may still be running")
-            .collapsible(false)
-            .resizable(false)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.label(format!("“{}” was written in the last minute.", c.title));
-                ui.label(
-                    "Continuing it while its harness still writes to it would make two writers. \
-                     Continue only if you know it has ended (recorded in the audit log).",
-                );
-                ui.horizontal(|ui| {
-                    if theme::primary_button(ui, "It has ended · continue").clicked() {
-                        adopt(
-                            model,
-                            AdoptRequest {
-                                node_id: c.node_id.clone(),
-                                key: c.key.clone(),
-                                action: "resume".into(),
-                                actor: "owner".into(),
-                                confirm_uncertain: true,
-                                ..Default::default()
-                            },
-                        );
-                        done = true;
-                    }
-                    if kit::ghost_button(ui, "Cancel").clicked() {
-                        done = true;
-                    }
+        let title = "It may still be running";
+        let act = Dialog::new("native_uncertain", icons::WARNING, title)
+            .width(480.0)
+            .show(ctx, |d| {
+                d.body(|ui| {
+                    ui.spacing_mut().item_spacing.y = 12.0;
+                    let when = format!("“{}” was written in the last minute.", c.title);
+                    ui.add(egui::Label::new(when).wrap());
+                    ui.label(
+                        "Continuing it while its harness still writes to it would make two \
+                         writers. Continue only if you know it has ended.",
+                    );
                 });
+                let say = "Recorded in the audit log.";
+                d.foot(Foot::new("It has ended, continue").say(say))
             });
-        if !open || done {
+        if act == Act::Go {
+            adopt(model, c.request());
+        }
+        if act != Act::None {
             self.confirm = None;
         }
     }
@@ -331,6 +333,24 @@ mod tests {
             native_id: "0b7e1234abcd".into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_confirmed_session_is_resumed_with_the_owners_word() {
+        let c = Confirm {
+            node_id: "n1".into(),
+            key: "k".into(),
+            title: "t".into(),
+        };
+        let want = AdoptRequest {
+            node_id: "n1".into(),
+            key: "k".into(),
+            action: "resume".into(),
+            actor: "owner".into(),
+            confirm_uncertain: true,
+            ..Default::default()
+        };
+        assert_eq!(c.request(), want);
     }
 
     #[test]

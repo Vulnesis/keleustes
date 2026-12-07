@@ -2,7 +2,15 @@
 //! with its prompt composer, answer box and controls, and starting a new
 //! session on an rc-capable node. Owner: M1 sessions workstream.
 
+mod filters;
+mod reply;
+mod start;
+
+pub use start::{Preset, open_on_host};
+
 use crate::fmt;
+use crate::kit::dialog::plain_button;
+use crate::kit::field::{self, Field};
 use crate::loader::Loader;
 use crate::model::{Model, Notice};
 use crate::screens::native_sessions::{self, Age, NativeActions};
@@ -12,14 +20,14 @@ use crate::theme::palette;
 use crate::{icons, kit, theme};
 use egui::{Align2, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use kls_core::DispatchSpec;
-use kls_core::belai::{Accepts, PendingAsk, SessionExtras};
+use kls_core::belai::{Accepts, SessionExtras};
 use kls_core::gateway::McpBinding;
 use kls_core::sessions::catalog::{self, Row};
-use kls_core::sessions::start::StartFields;
 use kls_core::sessions::{Dispatch, Entry, InboxBody, InboxItem, Session, SessionQuery};
 use kls_core::sessions::{original, purge};
 use kls_store::native::NativeSession;
 use kls_store::{Node, now_ms};
+use start::NewSession;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -151,17 +159,6 @@ impl Source {
             Source::Host
         }
     }
-
-    fn label(self) -> String {
-        let (icon, word) = match self {
-            Source::All => (icons::LIST, "All"),
-            Source::Console => (icons::TERMINAL_WINDOW, "Console"),
-            Source::Run => (icons::FLOW_ARROW, "Runs"),
-            Source::Worker => (icons::ROBOT, "Workers"),
-            Source::Host => (icons::HARD_DRIVES, "Host"),
-        };
-        icons::label(icon, word)
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -202,186 +199,11 @@ enum DetailTab {
     A2a,
 }
 
-#[derive(Default)]
-struct NewSession {
-    node_id: String,
-    cwd: String,
-    prompt: String,
-    provider: String,
-    model: String,
-    agent: String,
-    /// A crew the node advertises; set, the dispatch starts the crew.
-    crew: String,
-    mode: String,
-    /// Dispatch sent; waiting for its outcome ("" until its id is known).
-    sent: Option<String>,
-    /// Why the last attempt could not be sent.
-    error: Option<String>,
-    /// belai or a third-party harness (harnesses.md).
-    picker: super::harness_picker::AgentPicker,
-    /// Start the agent profile as a claiming worker instead of a session.
-    as_worker: bool,
-    /// The start fields (#7, #8): extra trusted directories, workspace,
-    /// effort, git sync, ask, stay, crew fill and clone.
-    dirs: Vec<String>,
-    workspace: String,
-    effort: String,
-    git_sync: Option<bool>,
-    ask: Option<bool>,
-    stay: bool,
-    /// Minutes a staying worker waits for work ("" = host default).
-    stay_idle_min: String,
-    fill: bool,
-    /// `owner/name` or `owner/name@branch` the host clones first.
-    clone: String,
-    /// Stored MCP bindings picked for this dispatch, by (server, key).
-    mcp: Vec<(String, String)>,
-    /// The Options section is open.
-    more: bool,
-    /// #52: scripted answers (belai `-answers` JSON) and plan first.
-    answers: String,
-    plan_first: bool,
-    /// #51: harness gates switched on (tighten only); commit mode "" = host.
-    gate_on: Vec<&'static str>,
-    commit_mode: String,
-    /// #53: files and images on a session's first prompt.
-    attach: super::attach::AttachBox,
-    /// An Auto start's route item ("" while it is being submitted): the
-    /// router picks the host, harness and model.
-    route_item: Option<String>,
-    /// Why an Auto start waits: nothing could take it yet.
-    route_note: Option<String>,
-}
-
-/// An Auto start submitted: its route item, and why it waits when nothing
-/// could take it.
-type Routed = (String, Option<String>);
-
-/// The Node choice that lets the router pick the host (docs/routing.md).
-const AUTO_NODE: &str = "@auto";
-
-impl NewSession {
-    /// The router picks the host.
-    fn auto(&self) -> bool {
-        self.node_id == AUTO_NODE
-    }
-
-    /// What an Auto start asks the router for.
-    fn route_request(&self) -> kls_router::request::Request {
-        let spec = self.spec();
-        let clone = self.clone.trim();
-        kls_router::request::Request {
-            prompt: spec.prompt,
-            repo: clone.split('@').next().unwrap_or_default().to_string(),
-            cwd: spec.cwd,
-            dispatch: spec.kind,
-            agent: spec.agent,
-            crew: spec.crew,
-            mode: spec.mode,
-            provider: spec.provider,
-            model: spec.model,
-            ..Default::default()
-        }
-    }
-
-    /// The dispatch kind: a crew when one is picked, a worker when asked
-    /// for with a profile, else a session.
-    fn kind(&self) -> &'static str {
-        if !self.crew.trim().is_empty() {
-            "crew"
-        } else if self.as_worker && !self.agent.trim().is_empty() {
-            "worker"
-        } else {
-            "session"
-        }
-    }
-
-    /// The dispatch the dialog sends (start fields go on in core).
-    fn spec(&self) -> DispatchSpec {
-        DispatchSpec {
-            kind: self.kind().into(),
-            cwd: self.cwd.trim().to_string(),
-            prompt: self.prompt.trim().to_string(),
-            provider: self.provider.clone(),
-            model: self.model.trim().to_string(),
-            agent: self.agent.trim().to_string(),
-            crew: self.crew.trim().to_string(),
-            mode: if self.plan_first && self.kind() == "session" {
-                "plan".into()
-            } else {
-                self.mode.clone()
-            },
-            ..Default::default()
-        }
-    }
-
-    /// The start fields that fit the kind; the rest are left out.
-    fn fields(&self, bindings: &[McpBinding]) -> Result<StartFields, String> {
-        let kind = self.kind();
-        let session = kind == "session";
-        let mut f = StartFields {
-            effort: self.effort.clone(),
-            ask: self.ask,
-            mcp: bindings
-                .iter()
-                .filter(|b| self.mcp.contains(&(b.server.clone(), b.key.clone())))
-                .cloned()
-                .collect(),
-            ..Default::default()
-        };
-        if session {
-            f.dirs = self
-                .dirs
-                .iter()
-                .map(|d| d.trim().to_string())
-                .filter(|d| !d.is_empty() && d != self.cwd.trim())
-                .collect();
-            f.workspace = self.workspace.trim().to_string();
-            f.git_sync = self.git_sync;
-            f.answers_json = self.answers.trim().to_string();
-            f.attachments = self.attach.list();
-            for (k, v) in GATE_SWITCHES {
-                if self.gate_on.contains(&k) {
-                    f.gates.insert(k.into(), v.into());
-                }
-            }
-            if !self.commit_mode.is_empty() {
-                f.gates
-                    .insert("commit_mode".into(), self.commit_mode.clone());
-            }
-        } else {
-            f.stay = self.stay;
-            if self.stay && !self.stay_idle_min.trim().is_empty() {
-                let m: u32 = self
-                    .stay_idle_min
-                    .trim()
-                    .parse()
-                    .map_err(|_| "idle wait is a number of minutes".to_string())?;
-                f.stay_idle_max_s = m.saturating_mul(60);
-            }
-            f.fill = kind == "crew" && self.fill;
-            let c = self.clone.trim();
-            if !c.is_empty() {
-                let mut cfg = serde_json::Map::new();
-                cfg.insert("clone".into(), c.into());
-                f.clone = StartFields::from_config(&cfg)?.clone;
-            }
-        }
-        f.validate(kind)?;
-        Ok(f)
-    }
-}
-
 pub struct Screen {
     list: Loader<ListData>,
     detail: Loader<Detail>,
     dispatches: Loader<Arc<Vec<Dispatch>>>,
     selected: Arc<Mutex<Option<String>>>,
-    /// Result of the dispatch action just run (set from the async action).
-    dispatched: Arc<Mutex<Option<Result<String, String>>>>,
-    /// Result of an Auto start: the route item, and why it waits when
-    /// nothing could take it.
-    routed: Arc<Mutex<Option<Result<Routed, String>>>>,
     filter: String,
     state_filter: StateFilter,
     node_filter: String,
@@ -690,8 +512,6 @@ impl Screen {
             detail,
             dispatches,
             selected,
-            dispatched: Arc::default(),
-            routed: Arc::default(),
             filter: String::new(),
             state_filter: StateFilter::Open,
             node_filter: String::new(),
@@ -734,10 +554,7 @@ impl Screen {
     /// Opens a session by id; `new` opens the New session dialog (tray).
     pub fn focus(&mut self, id: &str) {
         if id == NEW_FOCUS {
-            self.new = Some(NewSession {
-                mode: "agent".into(),
-                ..Default::default()
-            });
+            self.new = Some(NewSession::open());
             return;
         }
         self.select(Some(id.to_string()));
@@ -774,16 +591,14 @@ impl Screen {
                 return;
             }
         };
-        self.follow_dispatch();
+        self.take_preset(ui.ctx());
+        self.follow_dispatch(&data);
 
         let new = &mut self.new;
         let node = &self.node_filter;
         kit::page_header(ui, icons::TERMINAL_WINDOW, "Sessions", |ui| {
             if theme::primary_button(ui, &icons::label(icons::PLUS, "New session")).clicked() {
-                *new = Some(NewSession {
-                    mode: "agent".into(),
-                    ..Default::default()
-                });
+                *new = Some(NewSession::open());
             }
             let label = icons::label(icons::ARROWS_CLOCKWISE, "Scan now");
             if kit::ghost_button(ui, &label)
@@ -877,88 +692,7 @@ impl Screen {
                     }
                 });
                 ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    for s in [
-                        Source::All,
-                        Source::Console,
-                        Source::Run,
-                        Source::Worker,
-                        Source::Host,
-                    ] {
-                        if kit::tab(ui, &s.label(), self.source == s).clicked() {
-                            self.source = s;
-                        }
-                    }
-                    if kit::toggle_chip(
-                        ui,
-                        &icons::label(icons::USERS_THREE, "By crew"),
-                        self.by_crew,
-                    )
-                    .clicked()
-                    {
-                        self.by_crew = !self.by_crew;
-                    }
-                });
-                ui.add_space(8.0);
-                kit::field_label(ui, "Filter sessions");
-                ui.horizontal(|ui| {
-                    let label = data
-                        .nodes
-                        .iter()
-                        .find(|n| n.id == self.node_filter)
-                        .map(|n| n.name.clone())
-                        .unwrap_or_else(|| "All nodes".into());
-                    let w = (ui.available_width() - 150.0).max(120.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.filter)
-                            .hint_text(icons::label(
-                                icons::MAGNIFYING_GLASS,
-                                "title, directory or repo",
-                            ))
-                            .desired_width(w),
-                    )
-                    .on_hover_text("Title, directory, model, agent");
-                    egui::ComboBox::from_id_salt("sessions_node_filter")
-                        .selected_text(icons::label(icons::HARD_DRIVES, &label))
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.node_filter, String::new(), "All nodes");
-                            for n in data.nodes.iter() {
-                                ui.selectable_value(&mut self.node_filter, n.id.clone(), &n.name);
-                            }
-                        });
-                    let agents = agent_choices(&data.rows);
-                    if agents.len() > 1 {
-                        egui::ComboBox::from_id_salt("sessions_agent_filter")
-                            .selected_text(icons::label(
-                                icons::ROBOT,
-                                if self.agent_filter.is_empty() {
-                                    "Agent"
-                                } else {
-                                    &self.agent_filter
-                                },
-                            ))
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut self.agent_filter,
-                                    String::new(),
-                                    "All agents",
-                                );
-                                for a in &agents {
-                                    ui.selectable_value(&mut self.agent_filter, a.clone(), a);
-                                }
-                            });
-                    }
-                });
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    for a in [Age::Any, Age::Day, Age::Week, Age::Month] {
-                        if kit::pill(ui, a.label(), self.age == a).clicked() {
-                            self.age = a;
-                        }
-                    }
-                });
+                self.filters_ui(ui, data);
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     kit::dot(ui, if live > 0 { p.green } else { p.muted });
@@ -974,6 +708,9 @@ impl Screen {
                             .size(12.0)
                             .color(p.muted),
                     );
+                    ui.add_space(6.0);
+                    let on = self.filters_line();
+                    ui.label(RichText::new(on).size(12.0).color(p.muted));
                 });
             });
         let r = ui.min_rect();
@@ -999,10 +736,7 @@ impl Screen {
                     if theme::primary_button(ui, &icons::label(icons::PLUS, "New session"))
                         .clicked()
                     {
-                        self.new = Some(NewSession {
-                            mode: "agent".into(),
-                            ..Default::default()
-                        });
+                        self.new = Some(NewSession::open());
                     }
                 } else {
                     kit::empty(ui, icons::FUNNEL, "No matches");
@@ -1217,9 +951,16 @@ impl Screen {
         egui::Panel::top("session_header")
             .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 12)))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let (txt, color) = state_label(ui, &s, now);
+                let (txt, color) = state_label(ui, &s, now);
+                // The buttons need the whole line in a narrow panel.
+                let tight = ui.available_width() < 400.0;
+                if tight {
                     kit::chip(ui, &txt, color);
+                }
+                ui.horizontal(|ui| {
+                    if !tight {
+                        kit::chip(ui, &txt, color);
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button(icons::X).on_hover_text("Close").clicked() {
                             self.select(None);
@@ -1438,78 +1179,99 @@ impl Screen {
                 ui.add_space(4.0);
             });
 
+        // A tall question or a small window still leaves some transcript.
+        let room = (ui.available_height() - 110.0).max(120.0);
         egui::Panel::bottom("session_composer")
-            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 12)))
+            .frame(egui::Frame::new().inner_margin(egui::Margin {
+                left: 16,
+                right: 4,
+                top: 12,
+                bottom: 12,
+            }))
             .resizable(false)
             .show(ui, |ui| {
-                self.inbox_ui(ui, &detail.inbox);
-                let accepts = detail.extras.as_ref().and_then(|x| x.accepts.clone());
-                match detail.extras.as_ref().and_then(|x| x.pending_ask.clone()) {
-                    Some(ask) if open && !ask.kind.is_empty() => {
-                        self.ask_ui(ui, model, &s, &ask, accepts.as_ref());
-                        ui.add_space(10.0);
-                    }
-                    _ if open && !s.pending_question_id.is_empty() => {
-                        self.answer_ui(ui, model, &s);
-                        ui.add_space(10.0);
-                    }
-                    _ => {}
-                }
-                let is_harness = kls_core::harness::session_harness(&s).is_some();
-                if detail.read_only {
-                    ui.label(
-                        RichText::new(icons::label(
-                            icons::EYE,
-                            "Following a native session · read-only",
-                        ))
-                        .color(p.muted),
-                    )
-                    .on_hover_text(
-                        "It runs in its own harness on the host; this view only mirrors it",
-                    );
-                } else if open && is_harness && accepts.as_ref().is_some_and(|a| a.controls) {
-                    let allow = super::harness_screen::allowed_keys(&data.nodes, &s);
-                    super::harness_screen::keys_ui(ui, model, &s.id, &allow);
-                    ui.add_space(6.0);
-                } else if open && accepts.as_ref().is_some_and(|a| a.controls) {
-                    self.controls_ui(ui, model, &s.id, accepts.as_ref().unwrap());
-                    let cps = detail
-                        .extras
-                        .as_ref()
-                        .map(|x| x.checkpoints.clone())
-                        .unwrap_or_default();
-                    self.actions_ui(
-                        ui,
-                        model,
-                        &s.id,
-                        accepts.as_ref().unwrap(),
-                        &cps,
-                        &detail.entries,
-                    );
-                    ui.add_space(6.0);
-                }
-                if open {
-                    if !detail.read_only {
-                        self.composer_ui(ui, model, &s.id, accepts.as_ref());
-                    }
-                } else {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(icons::label(icons::STOP, "Ended")).color(p.muted));
-                        let node = data.nodes.iter().find(|n| n.id == s.node_id);
-                        if let (Some(n), Some(node)) = (&row.native, node) {
-                            self.native.actions_ui(ui, model, n, node);
-                        } else {
-                            super::harness_screen::resume_ui(
+                egui::ScrollArea::vertical()
+                    .id_salt("session_foot")
+                    .max_height(room)
+                    .min_scrolled_height(room)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        // The scrollbar keeps clear of the fields.
+                        ui.set_max_width(ui.available_width() - 12.0);
+                        self.inbox_ui(ui, &detail.inbox);
+                        let accepts = detail.extras.as_ref().and_then(|x| x.accepts.clone());
+                        match detail.extras.as_ref().and_then(|x| x.pending_ask.clone()) {
+                            Some(ask) if open && !ask.kind.is_empty() => {
+                                self.ask_ui(ui, model, &s, &ask, accepts.as_ref());
+                                ui.add_space(10.0);
+                            }
+                            _ if open && !s.pending_question_id.is_empty() => {
+                                self.answer_ui(ui, model, &s);
+                                ui.add_space(10.0);
+                            }
+                            _ => {}
+                        }
+                        let is_harness = kls_core::harness::session_harness(&s).is_some();
+                        if detail.read_only {
+                            ui.label(
+                                RichText::new(icons::label(
+                                    icons::EYE,
+                                    "Following a native session · read-only",
+                                ))
+                                .color(p.muted),
+                            )
+                            .on_hover_text(
+                                "It runs in its own harness on the host; this view only mirrors it",
+                            );
+                        } else if open && is_harness && accepts.as_ref().is_some_and(|a| a.controls)
+                        {
+                            let allow = super::harness_screen::allowed_keys(&data.nodes, &s);
+                            super::harness_screen::keys_ui(ui, model, &s.id, &allow);
+                            ui.add_space(6.0);
+                        } else if open && accepts.as_ref().is_some_and(|a| a.controls) {
+                            self.controls_ui(ui, model, &s.id, accepts.as_ref().unwrap());
+                            let cps = detail
+                                .extras
+                                .as_ref()
+                                .map(|x| x.checkpoints.clone())
+                                .unwrap_or_default();
+                            self.actions_ui(
                                 ui,
                                 model,
-                                &data.nodes,
-                                &s,
-                                detail.extras.as_ref().and_then(|x| x.harness.as_ref()),
+                                &s.id,
+                                accepts.as_ref().unwrap(),
+                                &cps,
+                                &detail.entries,
                             );
+                            ui.add_space(6.0);
                         }
-                        self.resume_ui(ui, model, &detail, &s);
+                        if open {
+                            if !detail.read_only {
+                                let node = node_name(data, &s.node_id);
+                                self.composer_ui(ui, model, &s.id, &node, accepts.as_ref());
+                            }
+                        } else {
+                            field::bar(ui, |ui| {
+                                ui.label(
+                                    RichText::new(icons::label(icons::STOP, "Ended"))
+                                        .color(p.muted),
+                                );
+                                let node = data.nodes.iter().find(|n| n.id == s.node_id);
+                                if let (Some(n), Some(node)) = (&row.native, node) {
+                                    self.native.actions_ui(ui, model, n, node);
+                                } else {
+                                    super::harness_screen::resume_ui(
+                                        ui,
+                                        model,
+                                        &data.nodes,
+                                        &s,
+                                        detail.extras.as_ref().and_then(|x| x.harness.as_ref()),
+                                    );
+                                }
+                                self.resume_ui(ui, model, &detail, &s);
+                            });
+                        }
                     });
-                }
             });
 
         if let Some(idx) = self.picked {
@@ -1669,245 +1431,6 @@ impl Screen {
         }
     }
 
-    fn answer_ui(&mut self, ui: &mut egui::Ui, model: &Model, s: &Session) {
-        let p = palette(ui.ctx());
-        kit::glow(ui)
-            .inner_margin(egui::Margin::symmetric(14, 12))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(kit::caps(
-                    &icons::label(icons::QUESTION, "Question"),
-                    p.gold_text,
-                ));
-                ui.label(RichText::new(&s.pending_question).size(14.0).strong());
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    let r = ui.add(
-                        egui::TextEdit::singleline(&mut self.answer)
-                            .hint_text("Answer")
-                            .desired_width(ui.available_width() - 110.0),
-                    );
-                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if (theme::primary_button(ui, &icons::label(icons::CHAT_CIRCLE_DOTS, "Answer"))
-                        .clicked()
-                        || enter)
-                        && !self.answer.trim().is_empty()
-                    {
-                        let (sid, qid, text) = (
-                            s.id.clone(),
-                            s.pending_question_id.clone(),
-                            self.answer.trim().to_string(),
-                        );
-                        model.act(move |m| async move {
-                            m.core().queue_answer(&sid, &qid, &text).await?;
-                            Ok(None)
-                        });
-                        self.answer.clear();
-                    }
-                });
-            });
-    }
-
-    /// A structured ask: one button per option the host listed, or a form
-    /// built from a clarify questionnaire. Every string is the host's or a
-    /// model's text and is shown as plain text only.
-    fn ask_ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        model: &Model,
-        s: &Session,
-        ask: &PendingAsk,
-        accepts: Option<&Accepts>,
-    ) {
-        let p = palette(ui.ctx());
-        let takes = accepts.is_none_or(|a| a.answers);
-        kit::glow(ui)
-            .inner_margin(egui::Margin::symmetric(14, 12))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(kit::caps(
-                        &icons::label(icons::QUESTION, &ask.kind.replace('_', " ")),
-                        p.gold_text,
-                    ));
-                    if !ask.tool.is_empty() {
-                        kit::chip(ui, &icons::label(icons::WRENCH, &ask.tool), p.muted);
-                    }
-                    if !takes {
-                        kit::chip(ui, &icons::label(icons::LOCK_SIMPLE, "Host only"), p.muted)
-                            .on_hover_text("The host does not take remote answers");
-                    }
-                });
-                ui.add(egui::Label::new(RichText::new(&ask.title).size(14.0).strong()).wrap());
-                if !takes {
-                    return;
-                }
-                ui.add_space(4.0);
-                let send = |decision: String, payload: String, note: String| {
-                    let (sid, aid) = (s.id.clone(), ask.id.clone());
-                    model.act(move |m| async move {
-                        m.core()
-                            .queue_ask_answer(&sid, &aid, &decision, &payload, &note)
-                            .await?;
-                        Ok(None)
-                    });
-                };
-                match ask.kind.as_str() {
-                    "clarify" | "mode_choice" => self.clarify_ui(ui, ask, send),
-                    "relay_review" => self.relay_ui(ui, ask, send),
-                    _ => {
-                        if ask.kind == "plan_review" || ask.kind == "question" {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.answer)
-                                    .hint_text(if ask.kind == "question" {
-                                        "Answer"
-                                    } else {
-                                        "Notes"
-                                    })
-                                    .desired_width(ui.available_width()),
-                            );
-                        }
-                        ui.horizontal_wrapped(|ui| {
-                            for o in &ask.options {
-                                let deny = o.id == "deny" || o.id == "stay";
-                                let label = icons::label(
-                                    if deny { icons::X } else { icons::CHECK },
-                                    &o.label,
-                                );
-                                let r = if deny {
-                                    kit::ghost_button(ui, &label)
-                                } else {
-                                    theme::primary_button(ui, &label)
-                                };
-                                if r.clicked() {
-                                    send(o.id.clone(), String::new(), self.answer.trim().into());
-                                    self.answer.clear();
-                                }
-                            }
-                        });
-                    }
-                }
-            });
-    }
-
-    fn clarify_ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        ask: &PendingAsk,
-        send: impl Fn(String, String, String),
-    ) {
-        struct Opt {
-            label: String,
-            description: String,
-        }
-        struct Group {
-            context: String,
-            multi: bool,
-            options: Vec<Opt>,
-        }
-        let s = |v: &serde_json::Value, k: &str| v[k].as_str().unwrap_or_default().to_string();
-        let parsed = serde_json::from_str::<serde_json::Value>(&ask.questions_json)
-            .ok()
-            .and_then(|v| v["groups"].as_array().cloned())
-            .map(|gs| Q {
-                groups: gs
-                    .iter()
-                    .map(|g| Group {
-                        context: s(g, "context"),
-                        multi: g["multi"].as_bool().unwrap_or(false),
-                        options: g["options"]
-                            .as_array()
-                            .map(|os| {
-                                os.iter()
-                                    .map(|o| Opt {
-                                        label: s(o, "label"),
-                                        description: s(o, "description"),
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default(),
-                    })
-                    .collect(),
-            });
-        struct Q {
-            groups: Vec<Group>,
-        }
-        let Some(q) = parsed else {
-            ui.label(icons::label(icons::WARNING, "Unreadable questionnaire"));
-            return;
-        };
-        if self.clarify.0 != ask.id || self.clarify.1.len() != q.groups.len() {
-            self.clarify = (
-                ask.id.clone(),
-                q.groups
-                    .iter()
-                    .map(|g| vec![false; g.options.len()])
-                    .collect(),
-            );
-        }
-        for (gi, g) in q.groups.iter().enumerate() {
-            ui.add_space(4.0);
-            ui.add(egui::Label::new(RichText::new(&g.context).strong()).wrap());
-            for (oi, o) in g.options.iter().enumerate() {
-                let mut on = self.clarify.1[gi][oi];
-                let r = if g.multi {
-                    ui.checkbox(&mut on, &o.label)
-                } else {
-                    ui.radio(on, &o.label)
-                };
-                let r = if o.description.is_empty() {
-                    r
-                } else {
-                    r.on_hover_text(&o.description)
-                };
-                if r.clicked() {
-                    if !g.multi {
-                        self.clarify.1[gi].iter_mut().for_each(|c| *c = false);
-                        on = true;
-                    }
-                    self.clarify.1[gi][oi] = on;
-                }
-            }
-        }
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            if theme::primary_button(ui, &icons::label(icons::PAPER_PLANE_TILT, "Answer")).clicked()
-            {
-                let answers: Vec<serde_json::Value> = self
-                    .clarify
-                    .1
-                    .iter()
-                    .enumerate()
-                    .map(|(gi, picked)| {
-                        let chosen: Vec<usize> = picked
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, on)| **on)
-                            .map(|(i, _)| i)
-                            .collect();
-                        if chosen.is_empty() {
-                            serde_json::json!({ "group": gi, "skipped": true })
-                        } else {
-                            serde_json::json!({ "group": gi, "chosen": chosen })
-                        }
-                    })
-                    .collect();
-                send(
-                    String::new(),
-                    serde_json::json!({ "answers": answers }).to_string(),
-                    String::new(),
-                );
-            }
-            if kit::ghost_button(ui, &icons::label(icons::X, "Decline")).clicked() {
-                send(
-                    String::new(),
-                    serde_json::json!({ "decline": true }).to_string(),
-                    String::new(),
-                );
-            }
-        });
-    }
-
     /// Session controls the host listed (`--web-controls`), with arguments.
     fn controls_ui(&mut self, ui: &mut egui::Ui, model: &Model, session_id: &str, a: &Accepts) {
         let names: Vec<&String> = a
@@ -1920,33 +1443,24 @@ impl Screen {
         if names.is_empty() {
             return;
         }
-        ui.horizontal(|ui| {
-            let current = self.control.clone().unwrap_or_default();
-            egui::ComboBox::from_id_salt("session_control")
-                .selected_text(icons::label(
-                    icons::SLIDERS,
-                    if current.is_empty() {
-                        "Control"
-                    } else {
-                        &current
-                    },
-                ))
-                .show_ui(ui, |ui| {
-                    for n in &names {
-                        if ui.selectable_label(current == **n, n.as_str()).clicked() {
-                            self.control = Some((*n).clone());
-                        }
-                    }
-                });
+        let all: Vec<(Option<String>, &str)> = names
+            .iter()
+            .map(|n| (Some(n.to_string()), n.as_str()))
+            .collect();
+        field::bar(ui, |ui| {
+            let gone = self.control.clone().unwrap_or_default();
+            field::in_bar(ui, 170.0, |ui| {
+                Field::bare("Session control")
+                    .fallback(gone)
+                    .select(ui, &mut self.control, &all)
+            });
             if self.control.is_some() {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.control_args)
-                        .hint_text("Arguments")
-                        .desired_width((ui.available_width() - 90.0).max(80.0)),
-                );
-                if theme::primary_button(ui, &icons::label(icons::PAPER_PLANE_TILT, "Send"))
-                    .clicked()
-                {
+                let w = (ui.available_width() - 100.0).max(120.0);
+                field::in_bar(ui, w, |ui| {
+                    Field::bare("Arguments").text(ui, &mut self.control_args)
+                });
+                let send = icons::label(icons::PAPER_PLANE_TILT, "Send");
+                if plain_button(ui, &send, true).clicked() {
                     let name = self.control.take().unwrap_or_default();
                     let args: Vec<String> = self
                         .control_args
@@ -2049,7 +1563,7 @@ impl Screen {
         let Some(name) = self.action.clone() else {
             return;
         };
-        ui.horizontal(|ui| {
+        field::bar(ui, |ui| {
             let hint = match name.as_str() {
                 "compact" => "Focus (optional)",
                 "relay" => "Direction (optional)",
@@ -2057,20 +1571,14 @@ impl Screen {
                 "btw" => "Question",
                 _ => "Title",
             };
-            ui.add(
-                egui::TextEdit::singleline(&mut self.action_text)
-                    .hint_text(hint)
-                    .desired_width((ui.available_width() - 90.0).max(80.0)),
-            );
+            let w = (ui.available_width() - 100.0).max(120.0);
+            field::in_bar(ui, w, |ui| {
+                Field::bare(hint).text(ui, &mut self.action_text)
+            });
             let needs_text = matches!(name.as_str(), "btw" | "rename");
             let ready = !needs_text || !self.action_text.trim().is_empty();
-            if ui
-                .add_enabled(
-                    ready,
-                    egui::Button::new(icons::label(icons::PAPER_PLANE_TILT, "Send")),
-                )
-                .clicked()
-            {
+            let label = icons::label(icons::PAPER_PLANE_TILT, "Send");
+            if plain_button(ui, &label, ready).clicked() {
                 let text = self.action_text.trim().to_string();
                 let args = if text.is_empty() {
                     Vec::new()
@@ -2094,11 +1602,10 @@ impl Screen {
             .picked
             .and_then(|idx| d.entries.iter().find(|e| e.idx == idx))
             .and_then(entry_belai_id);
-        ui.add(
-            egui::TextEdit::singleline(&mut self.resume_prompt)
-                .hint_text(kls_core::sessions::resume::DEFAULT_PROMPT)
-                .desired_width(220.0),
-        );
+        field::in_bar(ui, 220.0, |ui| {
+            Field::bare(kls_core::sessions::resume::DEFAULT_PROMPT)
+                .text(ui, &mut self.resume_prompt)
+        });
         let go = |fork: String, prompt: String| {
             let sid = s.id.clone();
             model.act(move |m| async move {
@@ -2158,51 +1665,6 @@ impl Screen {
         }
     }
 
-    /// A relay review (#45): the drafted handoff, approved, edited or
-    /// dropped. The draft is a model's text, shown as plain text.
-    fn relay_ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        ask: &PendingAsk,
-        send: impl Fn(String, String, String),
-    ) {
-        let draft = relay_text(&ask.relay_json);
-        if self.relay_edit.0 != ask.id {
-            self.relay_edit = (ask.id.clone(), draft.clone());
-        }
-        egui::ScrollArea::vertical()
-            .id_salt("relay_draft")
-            .max_height(220.0)
-            .show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.relay_edit.1)
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(6),
-                );
-            });
-        let edited = self.relay_edit.1.trim() != draft.trim();
-        ui.horizontal(|ui| {
-            let has = |id: &str| ask.options.iter().any(|o| o.id == id);
-            if has("approve")
-                && !edited
-                && theme::primary_button(ui, &icons::label(icons::CHECK, "Approve")).clicked()
-            {
-                send("approve".into(), String::new(), String::new());
-            }
-            if has("edit")
-                && edited
-                && !self.relay_edit.1.trim().is_empty()
-                && theme::primary_button(ui, &icons::label(icons::PENCIL_SIMPLE, "Send edit"))
-                    .clicked()
-            {
-                send("edit".into(), String::new(), self.relay_edit.1.clone());
-            }
-            if has("drop") && kit::ghost_button(ui, &icons::label(icons::X, "Drop")).clicked() {
-                send("drop".into(), String::new(), String::new());
-            }
-        });
-    }
-
     /// Branch switch, sync toggle and teleport, when the session lists them
     /// (teleport: any other online node). Core checks the kill switch and
     /// audits each.
@@ -2239,13 +1701,14 @@ impl Screen {
                 Ok(Some(Notice::Info("Sent".into())))
             });
         };
-        ui.horizontal_wrapped(|ui| {
+        field::bar(ui, |ui| {
             if branch {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.git_branch)
-                        .hint_text(icons::label(icons::GIT_BRANCH, "branch"))
-                        .desired_width(140.0),
-                );
+                field::in_bar(ui, 170.0, |ui| {
+                    Field::bare("Branch")
+                        .mono()
+                        .icon(icons::GIT_BRANCH)
+                        .text(ui, &mut self.git_branch)
+                });
                 if kit::ghost_button(ui, &icons::label(icons::ARROWS_CLOCKWISE, "Switch")).clicked()
                     && !self.git_branch.trim().is_empty()
                 {
@@ -2261,18 +1724,13 @@ impl Screen {
                 }
             }
             if !peers.is_empty() {
-                let to = peers
+                let all: Vec<(String, &str)> = peers
                     .iter()
-                    .find(|n| n.id == self.teleport_to)
-                    .map(|n| n.name.clone())
-                    .unwrap_or_else(|| "node".into());
-                egui::ComboBox::from_id_salt("teleport_to")
-                    .selected_text(icons::label(icons::HARD_DRIVES, &to))
-                    .show_ui(ui, |ui| {
-                        for n in &peers {
-                            ui.selectable_value(&mut self.teleport_to, n.id.clone(), &n.name);
-                        }
-                    });
+                    .map(|n| (n.id.clone(), n.name.as_str()))
+                    .collect();
+                field::in_bar(ui, 170.0, |ui| {
+                    Field::bare("Another node").select(ui, &mut self.teleport_to, &all)
+                });
                 if ui
                     .add_enabled(
                         peers.iter().any(|n| n.id == self.teleport_to),
@@ -2284,85 +1742,6 @@ impl Screen {
                 }
             }
         });
-    }
-
-    /// The prompt box: `/name args` sends a session command (completed from
-    /// what the session lists), `!cmd` a shell line when the session takes
-    /// shell, anything else a prompt. Core refuses all three under the kill
-    /// switch.
-    fn composer_ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        model: &Model,
-        session_id: &str,
-        accepts: Option<&Accepts>,
-    ) {
-        use kls_core::sessions::{Composed, composer_completions, parse_composer};
-        let p = palette(ui.ctx());
-        let mode = parse_composer(&self.composer);
-        let head = match &mode {
-            Composed::Shell(_) => icons::label(icons::TERMINAL, "Shell"),
-            Composed::Command(..) => icons::label(icons::SLIDERS, "Command"),
-            Composed::Prompt => "Prompt".to_string(),
-        };
-        kit::field_label(ui, &head);
-        if let Composed::Shell(_) = mode
-            && !accepts.is_some_and(|a| a.shell)
-        {
-            ui.label(RichText::new(icons::label(icons::PROHIBIT, "No shell")).color(p.amber));
-        }
-        let typed = self.composer.trim_start();
-        if typed.starts_with('/') && !typed.contains(char::is_whitespace) {
-            let opts = composer_completions(accepts, typed);
-            ui.horizontal_wrapped(|ui| {
-                for o in opts.iter().take(12) {
-                    if kit::pill(ui, &format!("/{o}"), false).clicked() {
-                        self.composer = format!("/{o} ");
-                    }
-                }
-            });
-        }
-        ui.horizontal(|ui| {
-            let r = ui
-                .add(
-                    egui::TextEdit::multiline(&mut self.composer)
-                        .hint_text("Queued until idle · /command · !shell")
-                        .desired_rows(2)
-                        .desired_width(ui.available_width() - 100.0),
-                )
-                .on_hover_text("Ctrl+Enter to send");
-            let send_key = r.has_focus()
-                && ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.command);
-            if (theme::primary_button(ui, &icons::label(icons::PAPER_PLANE_TILT, "Send")).clicked()
-                || send_key)
-                && !self.composer.trim().is_empty()
-            {
-                let (sid, text) = (session_id.to_string(), self.composer.trim().to_string());
-                // #53: a prompt with attachments takes the checked path
-                // (caps, host feature, kill switch, audit with the hashes).
-                let atts = match mode {
-                    Composed::Prompt => self.composer_attach.list(),
-                    _ => Vec::new(),
-                };
-                model.act(move |m| async move {
-                    if atts.is_empty() {
-                        m.core().queue_composer(&sid, &text, "owner").await?;
-                    } else {
-                        kls_core::attachments::queue_prompt(m.core(), &sid, &text, atts, "owner")
-                            .await?;
-                    }
-                    Ok(None)
-                });
-                self.composer.clear();
-                if matches!(mode, Composed::Prompt) {
-                    self.composer_attach.clear();
-                }
-            }
-        });
-        if matches!(mode, Composed::Prompt) {
-            self.composer_attach
-                .ui(ui, model, &format!("sessions/composer/{session_id}"));
-        }
     }
 
     fn entry_ui(&mut self, ui: &mut egui::Ui, e: &Entry) {
@@ -2592,522 +1971,6 @@ impl Screen {
             self.picked = pick;
         }
     }
-
-    // ---- new session ---------------------------------------------------------
-
-    /// Navigates to the session once the awaited dispatch reports it.
-    fn follow_dispatch(&mut self) {
-        if let Some(r) = self.dispatched.lock().unwrap().take()
-            && let Some(n) = self.new.as_mut()
-        {
-            match r {
-                Ok(id) => n.sent = Some(id),
-                Err(e) => {
-                    n.sent = None;
-                    n.error = Some(e);
-                }
-            }
-        }
-        if let Some(r) = self.routed.lock().unwrap().take()
-            && let Some(n) = self.new.as_mut()
-        {
-            match r {
-                Ok((item, waits)) => {
-                    n.route_item = Some(item);
-                    n.route_note = waits;
-                }
-                Err(e) => {
-                    n.route_item = None;
-                    n.error = Some(e);
-                }
-            }
-        }
-        // An Auto start: the router's dispatch names the route item in its
-        // origin; from there it is followed like any other.
-        if let Some(n) = self.new.as_mut()
-            && n.sent.is_none()
-            && n.route_note.is_none()
-            && let Some(item) = n.route_item.as_deref().filter(|i| !i.is_empty())
-            && let Some(Ok(ds)) = self.dispatches.get()
-            && let Some(d) = dispatch_of_route(&ds, item)
-        {
-            n.sent = Some(d.id.clone());
-        }
-        let Some(sent) = self.new.as_ref().and_then(|n| n.sent.clone()) else {
-            return;
-        };
-        let Some(Ok(ds)) = self.dispatches.get() else {
-            return;
-        };
-        if let Some(d) = ds.iter().find(|d| d.id == sent)
-            && d.status == "started"
-            && !d.session_id.is_empty()
-        {
-            self.new = None;
-            self.state_filter = StateFilter::Open;
-            self.select(Some(d.session_id.clone()));
-        }
-    }
-
-    fn new_dialog(&mut self, ctx: &egui::Context, model: &Model, data: &ListData) {
-        let hctx = self
-            .harness_ctx
-            .get()
-            .and_then(|r| r.ok())
-            .unwrap_or_default();
-        let Some(n) = self.new.as_mut() else {
-            return;
-        };
-        let rows = super::harness_picker::node_rows(&data.nodes, &data.online, now_ms());
-        let rc_nodes: Vec<&Node> = rows
-            .iter()
-            .filter(|r| r.usable)
-            .filter_map(|r| data.nodes.iter().find(|x| x.id == r.id))
-            .collect();
-        if n.node_id.is_empty()
-            && let Some(first) = rc_nodes.first()
-        {
-            n.node_id = first.id.clone();
-        }
-        let node = rc_nodes.iter().find(|x| x.id == n.node_id).copied();
-        let dispatch = n.sent.as_ref().and_then(|id| match self.dispatches.get() {
-            Some(Ok(ds)) => ds.iter().find(|d| &d.id == id).cloned(),
-            _ => None,
-        });
-        let mut open = true;
-        let mut send = false;
-        egui::Window::new(icons::label(icons::TERMINAL_WINDOW, "New session"))
-            .collapsible(false)
-            .resizable(false)
-            .open(&mut open)
-            .show(ctx, |ui| {
-                if n.sent.is_none() {
-                    if let Some(why) = &n.route_note {
-                        ui.colored_label(
-                            theme::palette(ui.ctx()).amber,
-                            icons::label(icons::TRAY, "Waiting for a host"),
-                        );
-                        ui.label(why);
-                        ui.weak("It starts on its own when a host can take it, and you get a notice. Retry, route it to a host or give up from Routing.");
-                        if ui.button(icons::label(icons::TRAY, "Open Routing")).clicked() {
-                            model.go(crate::Screen::Routing, n.route_item.clone());
-                        }
-                        return;
-                    }
-                    if n.route_item.is_some() {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label("Routing");
-                        });
-                        return;
-                    }
-                }
-                if let Some(id) = &n.sent {
-                    match &dispatch {
-                        Some(d) if d.status == "failed" => {
-                            ui.colored_label(
-                                ui.visuals().error_fg_color,
-                                icons::label(icons::X, &d.error),
-                            );
-                            if ui
-                                .button(icons::label(icons::ARROW_CLOCKWISE, "Retry"))
-                                .clicked()
-                            {
-                                n.sent = None;
-                            }
-                        }
-                        Some(d) => {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(match d.status.as_str() {
-                                    "queued" => icons::label(icons::CLOCK, "Queued"),
-                                    "delivered" => icons::label(icons::CHECK, "Delivered"),
-                                    _ => icons::label(icons::PLAY, "Starting"),
-                                });
-                            });
-                        }
-                        None => {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(icons::label(icons::PAPER_PLANE_TILT, short(id)))
-                                    .on_hover_text("Dispatch sent");
-                            });
-                        }
-                    }
-                    return;
-                }
-                if rc_nodes.is_empty() && !n.auto() {
-                    super::harness_picker::no_node_ui(ui, model, &rows);
-                    if ui
-                        .button(icons::label(icons::TRAY, "Queue it for the first free host"))
-                        .on_hover_text("It waits in Routing and starts when a host can take it")
-                        .clicked()
-                    {
-                        n.node_id = AUTO_NODE.into();
-                    }
-                    return;
-                }
-                egui::Grid::new("new_session_grid")
-                    .num_columns(2)
-                    .spacing([8.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label("Node");
-                        egui::ComboBox::from_id_salt("new_session_node")
-                            .selected_text(if n.auto() {
-                                "Auto (best host)"
-                            } else {
-                                node.map(|x| x.name.as_str()).unwrap_or("choose")
-                            })
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut n.node_id,
-                                    AUTO_NODE.to_string(),
-                                    "Auto (best host)",
-                                )
-                                .on_hover_text(
-                                    "The router picks the host, harness and model. If none can take it now, it waits and you get a notice.",
-                                );
-                                for r in &rows {
-                                    let text = match &r.reason {
-                                        Some(why) => format!("{}  · {why}", r.name),
-                                        None => r.name.clone(),
-                                    };
-                                    if r.usable {
-                                        ui.selectable_value(&mut n.node_id, r.id.clone(), text);
-                                    } else {
-                                        ui.add_enabled(false, egui::Button::new(text));
-                                    }
-                                }
-                            });
-                        ui.end_row();
-
-                        ui.label("Agent");
-                        ui.vertical(|ui| {
-                            let mut list =
-                                node.map(|x| x.host.harnesses.clone()).unwrap_or_default();
-                            kls_core::harness::apply_startup(&mut list, &n.node_id, &hctx.startup);
-                            let ver = node
-                                .map(|x| x.host.belai_version.clone())
-                                .unwrap_or_default();
-                            n.picker.agent_ui(ui, &ver, &list);
-                            if n.picker.is_harness() {
-                                let resumable: Vec<(String, String)> = hctx
-                                    .resumable
-                                    .iter()
-                                    .filter(|r| {
-                                        r.0 == n.node_id
-                                            && Some(&r.1) == n.picker.harness.as_ref()
-                                            && r.2 == n.cwd.trim()
-                                    })
-                                    .map(|r| (r.3.clone(), r.4.clone()))
-                                    .collect();
-                                n.picker.options_ui(
-                                    ui,
-                                    &list,
-                                    &hctx.policy,
-                                    &hctx.keys,
-                                    &resumable,
-                                );
-                            }
-                        });
-                        ui.end_row();
-
-                        ui.label("Directory");
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut n.cwd)
-                                    .hint_text("Trusted directory")
-                                    .desired_width(300.0),
-                            );
-                            if let Some(x) = node
-                                && !x.host.trusted_dirs.is_empty()
-                            {
-                                ui.menu_button(icons::CARET_DOWN, |ui| {
-                                    for d in &x.host.trusted_dirs {
-                                        if ui.button(d).clicked() {
-                                            n.cwd = d.clone();
-                                            ui.close();
-                                        }
-                                    }
-                                });
-                            }
-                        });
-                        ui.end_row();
-
-                        ui.label("Prompt");
-                        ui.add(
-                            egui::TextEdit::multiline(&mut n.prompt)
-                                .hint_text("Task")
-                                .desired_rows(4)
-                                .desired_width(320.0),
-                        );
-                        ui.end_row();
-
-                        if n.kind() == "session" && !n.picker.is_harness() {
-                            ui.label("Attach");
-                            ui.vertical(|ui| n.attach.ui(ui, model, "sessions/new"));
-                            ui.end_row();
-                        }
-
-                        if !n.picker.is_harness() {
-                            ui.label("Provider");
-                            egui::ComboBox::from_id_salt("new_session_provider")
-                                .selected_text(if n.provider.is_empty() {
-                                    "host default"
-                                } else {
-                                    n.provider.as_str()
-                                })
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        &mut n.provider,
-                                        String::new(),
-                                        "host default",
-                                    );
-                                    if let Some(x) = node {
-                                        for p in &x.host.capabilities.providers {
-                                            ui.selectable_value(&mut n.provider, p.clone(), p);
-                                        }
-                                    }
-                                });
-                            ui.end_row();
-
-                            ui.label("Model");
-                            let offered: Vec<String> = node
-                                .and_then(|x| {
-                                    x.host
-                                        .capabilities
-                                        .models
-                                        .iter()
-                                        .find(|m| m.provider == n.provider)
-                                })
-                                .map(|m| m.models.clone())
-                                .unwrap_or_default();
-                            if offered.is_empty() {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut n.model)
-                                        .hint_text("host default")
-                                        .desired_width(200.0),
-                                );
-                            } else {
-                                egui::ComboBox::from_id_salt("new_session_model")
-                                    .selected_text(if n.model.is_empty() {
-                                        "host default"
-                                    } else {
-                                        n.model.as_str()
-                                    })
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(
-                                            &mut n.model,
-                                            String::new(),
-                                            "host default",
-                                        );
-                                        for m in &offered {
-                                            ui.selectable_value(&mut n.model, m.clone(), m);
-                                        }
-                                    });
-                            }
-                            ui.end_row();
-
-                            ui.label("Agent");
-                            match node.filter(|x| !x.host.agents.is_empty()) {
-                                Some(x) => {
-                                    egui::ComboBox::from_id_salt("new_session_agent")
-                                        .selected_text(if n.agent.is_empty() {
-                                            "none (plain belai)"
-                                        } else {
-                                            n.agent.as_str()
-                                        })
-                                        .show_ui(ui, |ui| {
-                                            ui.selectable_value(
-                                                &mut n.agent,
-                                                String::new(),
-                                                "none (plain belai)",
-                                            );
-                                            for a in &x.host.agents {
-                                                ui.selectable_value(&mut n.agent, a.clone(), a);
-                                            }
-                                        });
-                                }
-                                None => {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut n.agent)
-                                            .hint_text("none (plain belai)")
-                                            .desired_width(200.0),
-                                    );
-                                }
-                            }
-                            ui.end_row();
-
-                            ui.label("Crew");
-                            match node.filter(|x| !x.host.crews.is_empty()) {
-                                Some(x) => {
-                                    egui::ComboBox::from_id_salt("new_session_crew")
-                                        .selected_text(if n.crew.is_empty() {
-                                            "none (one session)"
-                                        } else {
-                                            n.crew.as_str()
-                                        })
-                                        .show_ui(ui, |ui| {
-                                            ui.selectable_value(
-                                                &mut n.crew,
-                                                String::new(),
-                                                "none (one session)",
-                                            );
-                                            for c in &x.host.crews {
-                                                ui.selectable_value(&mut n.crew, c.clone(), c);
-                                            }
-                                        });
-                                }
-                                None => {
-                                    ui.weak("None");
-                                }
-                            }
-                            ui.end_row();
-
-                            ui.label("Mode");
-                            ui.horizontal(|ui| {
-                                for m in ["agent", "plan", "goal", "auto"] {
-                                    ui.selectable_value(&mut n.mode, m.to_string(), m);
-                                }
-                            });
-                            ui.end_row();
-                        }
-                    });
-                if !n.picker.is_harness() {
-                    ui.add_space(4.0);
-                    options_ui(ui, n, node, &hctx.mcp);
-                }
-                ui.add_space(6.0);
-                if let Some(e) = &n.error {
-                    ui.colored_label(ui.visuals().error_fg_color, e);
-                }
-                let trusted = node.is_some_and(|x| {
-                    x.host.trusted_dirs.is_empty()
-                        || x.host.trusted_dirs.iter().any(|d| d == n.cwd.trim())
-                });
-                if !n.cwd.trim().is_empty() && !trusted {
-                    ui.colored_label(
-                        theme::palette(ui.ctx()).amber,
-                        icons::label(icons::WARNING, "Untrusted directory"),
-                    )
-                    .on_hover_text("The node may refuse the dispatch");
-                }
-                let ready = if n.auto() {
-                    !n.prompt.trim().is_empty() || !n.agent.trim().is_empty() || !n.crew.trim().is_empty()
-                } else {
-                    node.is_some() && !n.cwd.trim().is_empty()
-                };
-                if ui
-                    .add_enabled_ui(ready, |ui| {
-                        theme::primary_button(ui, &icons::label(icons::PLAY, "Start"))
-                    })
-                    .inner
-                    .clicked()
-                {
-                    send = true;
-                }
-            });
-        if send && n.auto() {
-            let req = n.route_request();
-            n.route_item = Some(String::new());
-            n.route_note = None;
-            n.error = None;
-            let slot = self.routed.clone();
-            model.act(move |m| async move {
-                let event = serde_json::json!({
-                    "source": "console", "prompt": req.prompt, "cwd": req.cwd, "repo": req.repo,
-                });
-                let r =
-                    kls_router::intake::submit_from(m.core(), "console", req, event, 3, "owner")
-                        .await;
-                *slot.lock().unwrap() = Some(match &r {
-                    Ok((item, _)) if item.state == "failed" => Err(item.park_reason.clone()),
-                    Ok((item, kls_router::queue::Outcome::Parked(d))) => {
-                        Ok((item.id.clone(), Some(d.summary.clone())))
-                    }
-                    Ok((item, _)) => Ok((item.id.clone(), None)),
-                    Err(e) => Err(format!("{e:#}")),
-                });
-                m.egui_ctx().request_repaint();
-                r.map(|_| None)
-            });
-        } else if send {
-            let node_id = n.node_id.clone();
-            let spec = n.spec();
-            let harness = n.picker.request(&n.node_id, &n.cwd, &n.prompt);
-            // A native session picked under Resume is an adoption.
-            let native_key = harness
-                .as_ref()
-                .filter(|r| !r.resume.is_empty())
-                .and_then(|r| {
-                    hctx.native_keys
-                        .iter()
-                        .find(|k| k.0 == r.node_id && k.1 == r.harness && k.2 == r.resume)
-                        .map(|k| k.3.clone())
-                });
-            let fields = if harness.is_some() {
-                StartFields::default()
-            } else {
-                match n.fields(&hctx.mcp) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        n.error = Some(e);
-                        return;
-                    }
-                }
-            };
-            let advertised = rc_nodes
-                .iter()
-                .find(|x| x.id == n.node_id)
-                .map(|x| x.host.harnesses.clone())
-                .unwrap_or_default();
-            let keys = hctx.keys.clone();
-            n.sent = Some(String::new());
-            n.error = None;
-            let slot = self.dispatched.clone();
-            model.act(move |m| async move {
-                let r = match (harness, m.core().gateway()) {
-                    // A native session: the adoption checks and audit.
-                    (Some(req), _) if native_key.is_some() => m
-                        .core()
-                        .adopt_native(&kls_core::native::AdoptRequest {
-                            node_id: req.node_id.clone(),
-                            key: native_key.unwrap_or_default(),
-                            action: "resume".into(),
-                            actor: "owner".into(),
-                            ..Default::default()
-                        })
-                        .await
-                        .map(|a| a.dispatch_id),
-                    // A harness: the audited plan, key mode and dispatch.
-                    (Some(req), _) => {
-                        m.core()
-                            .dispatch_harness(&req, &advertised, &keys, &m.hub)
-                            .await
-                    }
-                    // Kill switch, field checks, provenance and audit in core.
-                    (None, Ok(_)) => {
-                        kls_core::sessions::start::dispatch(
-                            m.core(),
-                            &node_id,
-                            spec,
-                            &fields,
-                            &new_session_origin(),
-                        )
-                        .await
-                    }
-                    (None, Err(e)) => Err(e),
-                };
-                *slot.lock().unwrap() =
-                    Some(r.as_ref().map(Clone::clone).map_err(|e| format!("{e:#}")));
-                m.egui_ctx().request_repaint();
-                r.map(|_| None)
-            });
-        }
-        if !open {
-            self.new = None;
-        }
-    }
 }
 
 /// The dispatch the router sent for a route item (its origin names it).
@@ -3282,32 +2145,6 @@ fn source_hover(e: &Entry) -> Option<String> {
     Some(out.join("\n"))
 }
 
-/// Who starts a dispatch from the New session dialog (rule 1).
-fn new_session_origin() -> kls_core::hosts::Origin {
-    kls_core::hosts::Origin {
-        actor: "owner".into(),
-        surface: "sessions/new".into(),
-        ..Default::default()
-    }
-}
-
-/// The on/off harness gates of the dialog (#51): key and the value sent.
-const GATE_SWITCHES: [(&str, &str); 4] = [
-    ("finish_review", "on"),
-    ("lint_loop", "on"),
-    ("checkpoints", "on"),
-    ("code_mode", "off"),
-];
-
-fn gate_label(k: &str) -> &'static str {
-    match k {
-        "finish_review" => "Finish review",
-        "lint_loop" => "Lint loop",
-        "checkpoints" => "Checkpoints",
-        _ => "No code mode",
-    }
-}
-
 /// The console session actions (#45): name, icon, label, in menu order.
 fn action_buttons() -> [(&'static str, &'static str, &'static str); 7] {
     [
@@ -3355,194 +2192,6 @@ fn resume_origin() -> kls_core::hosts::Origin {
         surface: "sessions/resume".into(),
         ..Default::default()
     }
-}
-
-/// A tri-state switch: host default, on, off.
-fn tri_ui(ui: &mut egui::Ui, id: &str, v: &mut Option<bool>) {
-    egui::ComboBox::from_id_salt(id)
-        .selected_text(match v {
-            None => "host default",
-            Some(true) => "on",
-            Some(false) => "off",
-        })
-        .show_ui(ui, |ui| {
-            ui.selectable_value(v, None, "host default");
-            ui.selectable_value(v, Some(true), "on");
-            ui.selectable_value(v, Some(false), "off");
-        });
-}
-
-/// The dialog's start fields (#7, #8, #26), folded under Options.
-fn options_ui(ui: &mut egui::Ui, n: &mut NewSession, node: Option<&Node>, bindings: &[McpBinding]) {
-    let open = n.more;
-    if kit::toggle_chip(ui, &icons::label(icons::SLIDERS, "Options"), open).clicked() {
-        n.more = !open;
-    }
-    if !n.more {
-        return;
-    }
-    let kind = n.kind();
-    egui::Grid::new("new_session_options")
-        .num_columns(2)
-        .spacing([8.0, 6.0])
-        .show(ui, |ui| {
-            if n.crew.trim().is_empty() && !n.agent.trim().is_empty() {
-                ui.label(icons::label(icons::ROBOT, "Worker"));
-                ui.checkbox(&mut n.as_worker, "Claim cards")
-                    .on_hover_text("Run the profile as a worker");
-                ui.end_row();
-            }
-            ui.label(icons::label(icons::GAUGE, "Effort"));
-            egui::ComboBox::from_id_salt("new_session_effort")
-                .selected_text(if n.effort.is_empty() {
-                    "host default"
-                } else {
-                    n.effort.as_str()
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut n.effort, String::new(), "host default");
-                    for e in kls_core::sessions::start::EFFORTS {
-                        ui.selectable_value(&mut n.effort, e.to_string(), e);
-                    }
-                });
-            ui.end_row();
-            ui.label(icons::label(icons::HAND, "Ask"));
-            tri_ui(ui, "new_session_ask", &mut n.ask);
-            ui.end_row();
-            if kind == "session" {
-                ui.label(icons::label(icons::FOLDER_PLUS, "Extra dirs"));
-                ui.vertical(|ui| {
-                    let trusted: Vec<String> = node
-                        .map(|x| x.host.trusted_dirs.clone())
-                        .unwrap_or_default();
-                    let mut drop = None;
-                    for (i, d) in n.dirs.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.label(kit::mono(d, 12.0, theme::palette(ui.ctx()).muted));
-                            if ui.small_button(icons::X).on_hover_text("Remove").clicked() {
-                                drop = Some(i);
-                            }
-                        });
-                    }
-                    if let Some(i) = drop {
-                        n.dirs.remove(i);
-                    }
-                    let offer: Vec<&String> = trusted
-                        .iter()
-                        .filter(|d| d.as_str() != n.cwd.trim() && !n.dirs.contains(d))
-                        .collect();
-                    if !offer.is_empty() && n.dirs.len() < kls_core::sessions::start::MAX_DIRS {
-                        ui.menu_button(icons::label(icons::PLUS, "Add"), |ui| {
-                            for d in offer {
-                                if ui.button(d).clicked() {
-                                    n.dirs.push(d.clone());
-                                    ui.close();
-                                }
-                            }
-                        });
-                    } else if trusted.is_empty() {
-                        ui.weak("No trusted dirs");
-                    }
-                });
-                ui.end_row();
-                ui.label(icons::label(icons::GIT_FORK, "Workspace"));
-                ui.add(
-                    egui::TextEdit::singleline(&mut n.workspace)
-                        .hint_text("owner/repo/name")
-                        .desired_width(220.0),
-                );
-                ui.end_row();
-                ui.label(icons::label(icons::ARROWS_CLOCKWISE, "Git sync"));
-                tri_ui(ui, "new_session_git_sync", &mut n.git_sync);
-                ui.end_row();
-                ui.label(icons::label(icons::LIST_CHECKS, "Plan first"));
-                ui.checkbox(&mut n.plan_first, "Plan mode")
-                    .on_hover_text("Returns the plan file for review");
-                ui.end_row();
-                ui.label(icons::label(icons::SHIELD_CHECK, "Gates"));
-                ui.horizontal_wrapped(|ui| {
-                    for (k, _) in GATE_SWITCHES {
-                        let mut on = n.gate_on.contains(&k);
-                        if ui.checkbox(&mut on, gate_label(k)).changed() {
-                            if on {
-                                n.gate_on.push(k);
-                            } else {
-                                n.gate_on.retain(|x| *x != k);
-                            }
-                        }
-                    }
-                    egui::ComboBox::from_id_salt("new_session_commit_mode")
-                        .selected_text(if n.commit_mode.is_empty() {
-                            "commit: host"
-                        } else {
-                            n.commit_mode.as_str()
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut n.commit_mode, String::new(), "commit: host");
-                            for m in ["off", "ask", "auto"] {
-                                ui.selectable_value(&mut n.commit_mode, m.to_string(), m);
-                            }
-                        });
-                });
-                ui.end_row();
-                ui.label(icons::label(icons::CHAT_CIRCLE_DOTS, "Answers"));
-                ui.add(
-                    egui::TextEdit::multiline(&mut n.answers)
-                        .hint_text(r#"[{"choose":0,"note":"…"}]"#)
-                        .desired_rows(2)
-                        .desired_width(260.0),
-                );
-                ui.end_row();
-            } else {
-                ui.label(icons::label(icons::HOURGLASS, "Stay"));
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut n.stay, "Wait for work");
-                    if n.stay {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut n.stay_idle_min)
-                                .hint_text("idle min")
-                                .desired_width(60.0),
-                        );
-                    }
-                });
-                ui.end_row();
-                if kind == "crew" {
-                    ui.label(icons::label(icons::USERS_THREE, "Fill"));
-                    ui.checkbox(&mut n.fill, "Every member slot");
-                    ui.end_row();
-                }
-                ui.label(icons::label(icons::DOWNLOAD_SIMPLE, "Clone"));
-                ui.add(
-                    egui::TextEdit::singleline(&mut n.clone)
-                        .hint_text("owner/name@branch")
-                        .desired_width(220.0),
-                );
-                ui.end_row();
-            }
-            ui.label(icons::label(icons::PLUG, "MCP"));
-            ui.vertical(|ui| {
-                if bindings.is_empty() {
-                    ui.weak("No bindings")
-                        .on_hover_text("Vault › MCP binds an env secret to a server key");
-                }
-                for b in bindings {
-                    let id = (b.server.clone(), b.key.clone());
-                    let mut on = n.mcp.contains(&id);
-                    if ui
-                        .checkbox(&mut on, format!("{}:{}", b.server, b.key))
-                        .on_hover_text(format!("Vault secret {}", b.secret))
-                        .changed()
-                    {
-                        if on {
-                            n.mcp.push(id);
-                        } else {
-                            n.mcp.retain(|x| x != &id);
-                        }
-                    }
-                }
-            });
-            ui.end_row();
-        });
 }
 
 fn build_lines(entries: &[Entry], expanded: &HashSet<i64>) -> Vec<Line> {
@@ -4155,27 +2804,6 @@ mod tests {
     }
 
     #[test]
-    fn dialog_sends_answers_gates_and_plan_first() {
-        let mut n = NewSession {
-            cwd: "/w".into(),
-            prompt: "go".into(),
-            answers: r#"[{"choose":0}]"#.into(),
-            plan_first: true,
-            gate_on: vec!["finish_review", "code_mode"],
-            commit_mode: "off".into(),
-            ..Default::default()
-        };
-        assert_eq!(n.spec().mode, "plan");
-        let f = n.fields(&[]).unwrap();
-        assert_eq!(f.answers_json, r#"[{"choose":0}]"#);
-        assert_eq!(f.gates.get("finish_review").unwrap(), "on");
-        assert_eq!(f.gates.get("code_mode").unwrap(), "off");
-        assert_eq!(f.gates.get("commit_mode").unwrap(), "off");
-        n.answers = "not json".into();
-        assert!(n.fields(&[]).is_err());
-    }
-
-    #[test]
     fn entry_ids_plan_files_and_relay_text() {
         let e = Entry {
             idx: 4,
@@ -4189,132 +2817,6 @@ mod tests {
         assert_eq!(relay_text("bad"), "");
         let names: Vec<&str> = action_buttons().iter().map(|a| a.0).collect();
         assert_eq!(names, kls_core::sessions::actions::ACTIONS);
-    }
-
-    #[test]
-    fn new_session_spec_picks_session_or_crew() {
-        let mut n = NewSession {
-            cwd: " /src ".into(),
-            agent: "belai:builder".into(),
-            mode: "agent".into(),
-            ..Default::default()
-        };
-        let s = n.spec();
-        assert_eq!(
-            (s.kind.as_str(), s.cwd.as_str(), s.agent.as_str()),
-            ("session", "/src", "belai:builder")
-        );
-        assert!(s.crew.is_empty());
-        n.crew = "belai:repro".into();
-        let s = n.spec();
-        assert_eq!((s.kind.as_str(), s.crew.as_str()), ("crew", "belai:repro"));
-    }
-
-    #[derive(Default)]
-    struct Gw {
-        sent: Mutex<Vec<(String, DispatchSpec)>>,
-    }
-
-    #[async_trait::async_trait]
-    impl kls_core::NodeGateway for Gw {
-        async fn online(&self) -> Vec<String> {
-            vec!["n1".into()]
-        }
-        async fn dispatch(&self, node_id: &str, spec: DispatchSpec) -> anyhow::Result<String> {
-            let mut s = self.sent.lock().unwrap();
-            s.push((node_id.into(), spec));
-            Ok(format!("d{}", s.len()))
-        }
-        async fn job(
-            &self,
-            _: Option<&str>,
-            _: &str,
-            _: &str,
-            _: kls_core::JobNeeds,
-            _: i64,
-        ) -> anyhow::Result<kls_core::gateway::JobOutcome> {
-            anyhow::bail!("no jobs")
-        }
-    }
-
-    /// P3 acceptance: the dialog's dirs, effort and stay reach the gateway
-    /// through core (provenance and audit), and the kill switch refuses.
-    #[tokio::test]
-    async fn dialog_dispatch_carries_dirs_effort_and_stay() {
-        let dir = tempfile::tempdir().unwrap();
-        let core = kls_core::Core::open(dir.path(), None).await.unwrap();
-        let gw = Arc::new(Gw::default());
-        core.set_gateway(gw.clone());
-        let bindings = vec![McpBinding {
-            server: "github".into(),
-            key: "token".into(),
-            secret: "GH_MCP_TOKEN".into(),
-        }];
-        let mut n = NewSession {
-            cwd: "/src/app".into(),
-            prompt: "fix it".into(),
-            mode: "agent".into(),
-            dirs: vec!["/src/lib".into(), "/src/app".into()],
-            effort: "high".into(),
-            git_sync: Some(false),
-            // Worker-only: left out of a session.
-            stay: true,
-            mcp: vec![("github".into(), "token".into())],
-            ..Default::default()
-        };
-        let f = n.fields(&bindings).unwrap();
-        assert_eq!(f.dirs, ["/src/lib"], "the primary directory is not extra");
-        assert!(!f.stay);
-        let o = new_session_origin();
-        kls_core::sessions::start::dispatch(&core, "n1", n.spec(), &f, &o)
-            .await
-            .unwrap();
-        // The same dialog as a staying worker.
-        n.agent = "patcher".into();
-        n.as_worker = true;
-        n.stay_idle_min = "15".into();
-        let f = n.fields(&bindings).unwrap();
-        kls_core::sessions::start::dispatch(&core, "n1", n.spec(), &f, &o)
-            .await
-            .unwrap();
-        {
-            let sent = gw.sent.lock().unwrap();
-            let (node, s) = &sent[0];
-            assert_eq!(node, "n1");
-            assert_eq!(s.kind, "session");
-            assert_eq!(s.dirs, ["/src/lib"]);
-            assert_eq!(s.effort, "high");
-            assert_eq!(s.git_sync, Some(false));
-            assert_eq!(s.mcp, bindings);
-            assert_eq!(s.trigger.as_ref().unwrap().source, "console");
-            let s = &sent[1].1;
-            assert_eq!(s.kind, "worker");
-            assert!(s.stay);
-            assert_eq!(s.stay_idle_max_s, 900);
-            assert_eq!(s.effort, "high");
-            assert!(s.dirs.is_empty());
-        }
-        let audited = core
-            .audit_entries(&Default::default())
-            .await
-            .unwrap()
-            .into_iter()
-            .filter(|e| e.kind == "dispatch" && e.payload["origin"]["surface"] == "sessions/new")
-            .count();
-        assert_eq!(audited, 2);
-        // A bad idle wait never leaves the dialog.
-        n.stay_idle_min = "soon".into();
-        assert!(n.fields(&bindings).is_err());
-        n.stay_idle_min.clear();
-
-        kls_core::control::stop(&core, "test").await.unwrap();
-        let f = n.fields(&bindings).unwrap();
-        assert!(
-            kls_core::sessions::start::dispatch(&core, "n1", n.spec(), &f, &o)
-                .await
-                .is_err()
-        );
-        assert_eq!(gw.sent.lock().unwrap().len(), 2);
     }
 
     #[test]
@@ -4465,46 +2967,5 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(usage(&s), "2.0k tok · $0.12");
-    }
-
-    #[test]
-    fn auto_start_asks_the_router_and_finds_its_dispatch() {
-        let n = NewSession {
-            node_id: AUTO_NODE.into(),
-            prompt: " fix the typo ".into(),
-            clone: "acme/web@main".into(),
-            agent: "reviewer".into(),
-            mode: "agent".into(),
-            ..Default::default()
-        };
-        assert!(n.auto());
-        let r = n.route_request();
-        assert_eq!(r.prompt, "fix the typo");
-        assert_eq!(r.repo, "acme/web");
-        assert_eq!(r.agent, "reviewer");
-        assert_eq!(r.dispatch, "session");
-        assert!(r.node.is_empty(), "Auto pins no host");
-
-        let spec = |item: &str| DispatchSpec {
-            origin_json: serde_json::json!({ "actor": "router", "routeItem": item }).to_string(),
-            ..Default::default()
-        };
-        let ds = vec![
-            Dispatch {
-                id: "d1".into(),
-                spec_json: serde_json::to_string(&spec("other")).unwrap(),
-                ..Default::default()
-            },
-            Dispatch {
-                id: "d2".into(),
-                spec_json: serde_json::to_string(&spec("item-1")).unwrap(),
-                ..Default::default()
-            },
-        ];
-        assert_eq!(
-            dispatch_of_route(&ds, "item-1").map(|d| d.id.as_str()),
-            Some("d2")
-        );
-        assert!(dispatch_of_route(&ds, "item-9").is_none());
     }
 }
