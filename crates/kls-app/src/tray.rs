@@ -584,6 +584,8 @@ pub struct WithTray {
     pub active: bool,
     pub quitting: bool,
     pub tray: Option<Tray>,
+    /// Where `main` looks for a binary to start after the window has closed.
+    pub relaunch: crate::relaunch::Request,
 }
 
 impl WithTray {
@@ -651,6 +653,10 @@ impl eframe::App for WithTray {
         }
         while let Ok(a) = self.actions.try_recv() {
             self.handle(ctx, a);
+        }
+        if let Some(exe) = self.model.take_relaunch() {
+            *self.relaunch.lock().unwrap() = Some(exe);
+            self.handle(ctx, Action::Quit);
         }
         self.keep_running(ctx);
         self.app.logic(ctx, frame);

@@ -22,6 +22,7 @@ mod llm_cmd;
 mod mcp_cmd;
 mod menu_entry;
 mod readiness_cmd;
+mod relaunch;
 mod route_cmd;
 mod satellite;
 mod startup;
@@ -824,9 +825,12 @@ fn main() -> Result<()> {
         }
         desktop::start_notifications(core.clone(), links_tx.clone());
     });
+    let args = relaunch::args(std::env::args_os().skip(1), open_url.as_deref());
     if let Some(url) = open_url.filter(|u| !u.is_empty()) {
         let _ = links_tx.send(url);
     }
+    let relaunch = relaunch::Request::default();
+    let asked = relaunch.clone();
     let handle = rt.handle().clone();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -878,10 +882,21 @@ fn main() -> Result<()> {
                 active: tray.is_some(),
                 quitting: false,
                 tray,
+                relaunch: asked,
             }))
         }),
     );
     desktop::stop_listening(&data);
+    let next = relaunch.lock().unwrap().take();
+    if let Some(exe) = next {
+        relaunch::stop(rt, stop_tx, server);
+        if let Err(e) = relaunch::start(&exe, &args) {
+            tracing::error!("relaunch: {e:#}");
+            std::process::exit(1);
+        }
+        // Not a return: what is left to drop expects the runtime just stopped.
+        std::process::exit(0);
+    }
     let _ = stop_tx.send(());
     result.map_err(|e| anyhow::anyhow!("window: {e}"))
 }
