@@ -3246,6 +3246,7 @@ dependencies = [
  "kls-scan",
  "kls-store",
  "kls-ui",
+ "kls-update",
  "notify-rust",
  "pem 3.0.6",
  "rcgen",

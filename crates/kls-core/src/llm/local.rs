@@ -17,10 +17,7 @@ pub fn find() -> Option<PathBuf> {
     if cfg!(windows) {
         return None;
     }
-    let beside = std::env::current_exe()
-        .ok()
-        .and_then(|e| e.canonicalize().ok())
-        .and_then(|e| e.parent().map(|d| d.join(BIN)));
+    let beside = kls_update::own_exe().and_then(|e| e.parent().map(|d| d.join(BIN)));
     if let Some(p) = beside.filter(|p| p.is_file()) {
         return Some(p);
     }

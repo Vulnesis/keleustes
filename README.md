@@ -60,7 +60,7 @@ How it works, and how to add one:
 | Shell installer | Linux, macOS | `curl -fsSL https://raw.githubusercontent.com/Vulnesis/keleustes/main/install.sh \| sh` |
 | Homebrew | macOS, Linux | `brew install vulnesis/tap/keleustes` |
 | Scoop | Windows | `scoop bucket add vulnesis https://github.com/Vulnesis/scoop-bucket; scoop install keleustes` |
-| Nix | Linux, macOS | `nix profile install github:Vulnesis/keleustes` |
+| Nix | Linux, macOS | `nix profile install github:Vulnesis/keleustes/release` |
 | NixOS | Linux | `services.keleustes.enable = true;` (headless) |
 | Binary | All | [GitHub Releases](https://github.com/Vulnesis/keleustes/releases/latest) |
 
@@ -68,8 +68,9 @@ Builds cover Linux and macOS on amd64 and arm64, and Windows on amd64. On Linux
 the window needs GTK 3, and the tray needs libayatana-appindicator. The installer
 checks each download's SHA-256 and, with `cosign` on `PATH`, its SLSA provenance.
 
-To upgrade, use the method you installed with; the app does not replace its own
-binary. Options, verification and the NixOS module:
+Keleustes, its broker, belai and the Vulnesis CLI update in the background,
+each through the method it was installed with. You choose when to relaunch:
+[docs/updates.md](docs/updates.md). Options, verification and the NixOS module:
 [docs/install.md](docs/install.md).
 
 ## Quick start

@@ -607,20 +607,22 @@ pub trait JoinMinter: Send + Sync {
     async fn mint_join(&self, label: &str) -> Result<(String, String)>;
 }
 
-/// Finds `tool` on PATH or where a release install put it, and asks it its
-/// version.
-async fn find(sys: &dyn Sys, env: &Env, tool: Tool) -> Found {
+fn path_of(sys: &dyn Sys, env: &Env, tool: Tool) -> Option<PathBuf> {
     let on_path = std::iter::once(tool.bin())
         .chain(tool.legacy().iter().copied())
         .find_map(|b| sys.which(b));
-    let path = on_path.or_else(|| {
+    on_path.or_else(|| {
         install_dir(env)
             .into_iter()
             .chain(env.home.as_ref().map(|h| h.join(".local").join("bin")))
             .map(|d| d.join(tool.file_name(&env.os)))
             .find(|p| sys.is_file(p))
-    });
-    let Some(path) = path else {
+    })
+}
+
+/// Finds `tool` ([`path_of`]) and asks it its version.
+async fn find(sys: &dyn Sys, env: &Env, tool: Tool) -> Found {
+    let Some(path) = path_of(sys, env, tool) else {
         return Found::default();
     };
     let ran = sys
@@ -782,6 +784,27 @@ async fn audit(core: &Core, trigger: Trigger, kind: &str, msg: String, payload: 
     }
 }
 
+/// Held while anything installs a program on this machine: this bootstrap or
+/// an update ([`crate::updates`]).
+pub(crate) static MACHINE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Where `tool` is on this machine: on PATH, or where a release install put it.
+pub fn locate(tool: Tool) -> Option<PathBuf> {
+    let sys = RealSys::new(Path::new(""));
+    path_of(&sys, &sys.env(), tool)
+}
+
+/// The node id this machine's belai has in this Keleustes, when it is joined
+/// to it.
+pub async fn local_node_id(core: &Core) -> Option<String> {
+    let sys = RealSys::new(Path::new(""));
+    let server = core.server_id().await.ok()?;
+    match read_profile(&sys, &sys.env(), &server) {
+        Profile::Ours { node_id } => Some(node_id).filter(|id| !id.is_empty()),
+        _ => None,
+    }
+}
+
 /// Runs the bootstrap on this machine once (a second call while one runs
 /// returns at once). Never fails: the outcome is in [`status`].
 pub async fn run(core: &Core, minter: &dyn JoinMinter, trigger: Trigger) {
@@ -869,7 +892,10 @@ pub async fn run_with(
                 s.phase = Phase::Installing;
                 s.message = format!("Installing {}…", names(&plan.install));
             });
-            let r = apply(sys, &plan).await;
+            let r = {
+                let _machine = MACHINE.lock().await;
+                apply(sys, &plan).await
+            };
             let (b2, c2) = (
                 find(sys, &env, Tool::Belai).await,
                 find(sys, &env, Tool::Cli).await,
@@ -1238,9 +1264,7 @@ fn belai_dir(home: &Path) -> PathBuf {
 #[async_trait]
 impl Sys for RealSys {
     fn env(&self) -> Env {
-        let exe = std::env::current_exe()
-            .ok()
-            .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+        let exe = kls_update::own_exe();
         let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
             .map(PathBuf::from)
             .filter(|p| !p.as_os_str().is_empty());

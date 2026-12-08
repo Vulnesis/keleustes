@@ -133,21 +133,31 @@ fn scoop_exe(sys: &dyn Sys, root: &Path) -> String {
     s(&root.join("shims").join(name))
 }
 
-/// The next version of `i`. Homebrew and Scoop refresh their catalogues first
-/// and offer what those hold, which may trail the GitHub release by an hour.
+/// Fetches the catalogue of `i`'s package manager. One call serves every
+/// program from the same one ([`Origin::catalogue`]).
+pub async fn refresh(sys: &dyn Sys, i: &Installed) -> Result<()> {
+    match &i.origin {
+        Origin::Brew { prefix } => {
+            let brew = s(&prefix.join("bin/brew"));
+            let cmd = argv(&[&brew, "update", "--quiet"]);
+            must(sys, &cmd, &BREW_ENV, REFRESH).await?;
+        }
+        Origin::Scoop { root } => {
+            must(sys, &[scoop_exe(sys, root), "update".into()], &[], REFRESH).await?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The next version of `i`. Homebrew and Scoop offer what their catalogue
+/// holds ([`refresh`]), which may trail the GitHub release by an hour.
 pub async fn available(sys: &dyn Sys, i: &Installed) -> Result<Available> {
     let c = i.component;
     let (next, held) = match &i.origin {
         Origin::Brew { prefix } => {
             let brew = s(&prefix.join("bin/brew"));
             let formula = format!("{TAP}/{}", c.package());
-            must(
-                sys,
-                &argv(&[&brew, "update", "--quiet"]),
-                &BREW_ENV,
-                REFRESH,
-            )
-            .await?;
             let info = argv(&[&brew, "info", "--json=v2", "--formula", &formula]);
             let ran = must(sys, &info, &BREW_ENV, QUICK).await?;
             let v: Value = ran
@@ -172,7 +182,6 @@ pub async fn available(sys: &dyn Sys, i: &Installed) -> Result<Available> {
             (next, held)
         }
         Origin::Scoop { root } => {
-            must(sys, &[scoop_exe(sys, root), "update".into()], &[], REFRESH).await?;
             let read = |p: PathBuf| -> Option<Value> {
                 serde_json::from_slice(&std::fs::read(p).ok()?).ok()
             };
@@ -258,6 +267,16 @@ pub async fn install(sys: &dyn Sys, i: &Installed, to: &Version) -> Result<Outco
         to: now,
         sha256,
     })
+}
+
+/// Puts the next version in Scoop's cache, so applying it later is quick.
+/// Best effort: applying it downloads what is missing.
+pub async fn prefetch(sys: &dyn Sys, i: &Installed) {
+    if let Origin::Scoop { root } = &i.origin {
+        let name = format!("{BUCKET}/{}", i.component.package());
+        let cmd = [scoop_exe(sys, root), "download".into(), name];
+        let _ = sys.run(&cmd, &[], INSTALL).await;
+    }
 }
 
 async fn from_release(

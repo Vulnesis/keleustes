@@ -27,6 +27,7 @@ mod route_cmd;
 mod satellite;
 mod startup;
 mod tray;
+mod update_cmd;
 mod vault_cmd;
 mod webhooks_cmd;
 
@@ -152,6 +153,12 @@ enum Cmd {
     Llm {
         #[command(subcommand)]
         cmd: llm_cmd::LlmCmd,
+    },
+    /// New versions of Keleustes, its broker, belai and the Vulnesis CLI on
+    /// this machine: status, check, install.
+    Update {
+        #[command(subcommand)]
+        cmd: update_cmd::UpdateCmd,
     },
     /// The vault master key's backend: status, keygen, migrate-backend.
     Vault {
@@ -387,6 +394,7 @@ fn kind_of(cmd: &Cmd) -> (String, bool) {
         Cmd::Route { cmd } => (sub("route"), cmd.mutating()),
         Cmd::Credit { cmd } => (sub("credit"), cmd.mutating()),
         Cmd::Llm { .. } => (sub("llm"), false),
+        Cmd::Update { cmd } => (cmd.kind().into(), cmd.mutating()),
         Cmd::Vault { .. } => (sub("vault"), false),
         Cmd::Contract { .. } => ("contract".into(), false),
         Cmd::InstallDesktop { .. } => ("install-desktop".into(), true),
@@ -405,6 +413,7 @@ async fn run_verb(cmd: &Cmd, core: &Core, hub: &kls_node::Hub, ctx: &ax::Ctx) ->
         Cmd::Webhooks { cmd } => webhooks_cmd::run(core, cmd, ctx).await,
         Cmd::Route { cmd } => route_cmd::run(core, cmd, ctx).await,
         Cmd::Credit { cmd } => route_cmd::run_credit(core, cmd, ctx).await,
+        Cmd::Update { cmd } => update_cmd::run(core, cmd, ctx).await,
         Cmd::Join { token, replace } => satellite::join(core, token.clone(), *replace, ctx).await,
         Cmd::Token {
             cmd:
@@ -567,6 +576,8 @@ fn data_dir(cli: &Cli) -> Result<PathBuf> {
 }
 
 fn main() -> Result<()> {
+    // Where this binary is, before an update can move it.
+    let _ = kls_update::own_exe();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -800,6 +811,12 @@ fn main() -> Result<()> {
             )
             .await;
         });
+    }
+
+    // New versions of the programs on this machine (docs/updates.md).
+    {
+        let _g = rt.enter();
+        kls_core::updates::start(&core, cli.headless);
     }
 
     if cli.headless {

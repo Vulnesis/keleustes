@@ -43,6 +43,15 @@ impl Origin {
         }
     }
 
+    /// The package manager whose catalogue says which version there is.
+    pub fn catalogue(&self) -> Option<&Path> {
+        match self {
+            Origin::Brew { prefix } => Some(prefix),
+            Origin::Scoop { root } => Some(root),
+            _ => None,
+        }
+    }
+
     /// The path that leads to the newest installed version of `c`, whose
     /// binary is `exe` now: a package manager's link, not the versioned
     /// directory the link leads to.

@@ -8,6 +8,7 @@ pub mod icons;
 pub mod kit;
 pub mod loader;
 mod model;
+mod relaunch;
 pub mod screens;
 pub mod theme;
 
@@ -405,6 +406,7 @@ pub struct App {
     applied_dark: Option<bool>,
     /// The stored theme, reloaded when settings are saved elsewhere.
     stored_theme: loader::Loader<Option<String>>,
+    relaunch: relaunch::Relaunch,
     /// (live sessions, things that need you) for the nav counts.
     nav_counts: loader::Loader<(usize, usize)>,
     /// The stored value last seen, so a local toggle is not undone by a
@@ -425,6 +427,7 @@ impl App {
         let stored_theme = loader::Loader::new(&model, &["settings."], |core| async move {
             core.store().setting(theme::SETTING).await
         });
+        let relaunch = relaunch::Relaunch::new(&model);
         let screens = Screens::new(&model);
         let core = model.core().clone();
         let theme = model
@@ -444,6 +447,7 @@ impl App {
             theme,
             applied_dark: None,
             stored_theme,
+            relaunch,
             nav_counts,
             last_stored: None,
         }
@@ -607,6 +611,8 @@ impl eframe::App for App {
                         {
                             self.screen = Screen::Fleet;
                         }
+                        ui.add_space(8.0);
+                        self.relaunch.button(ui, &self.model);
                     });
                 });
             });
@@ -628,6 +634,8 @@ impl eframe::App for App {
                     s => self.screens.ui(s, ui, &self.model),
                 }
             });
+
+        self.relaunch.dialog(ui.ctx(), &self.model);
 
         if !self.toasts.is_empty() {
             egui::Area::new(egui::Id::unique("toasts"))

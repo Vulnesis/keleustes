@@ -335,6 +335,36 @@ jobs:
       version: ${{ needs.release.outputs.version }}
       release_id: ${{ needs.release.outputs.release_id }}
 
+  # `nix profile install github:Vulnesis/keleustes/release` follows this
+  # branch, so a profile upgrade builds the latest stable release and never an
+  # unreleased main. Forward only: a release of an older line leaves it alone.
+  # A failure here shows on the run but does not hold Homebrew and Scoop, which
+  # wait for the run to succeed.
+  nix-release-branch:
+    needs: release
+    if: ${{ !contains(needs.release.outputs.version, '-') }}
+    continue-on-error: true
+    runs-on: ${{ fromJSON(vars.RELEASE_RUNS_ON || '["self-hosted","Linux","X64","vulnesis-cf"]') }}
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.release.outputs.version }}
+          fetch-depth: 0
+
+      - name: Move the release branch to this version
+        run: |
+          set -euo pipefail
+          new=$(git rev-parse HEAD)
+          old=$(git ls-remote origin refs/heads/release | cut -f1)
+          if [ -n "$old" ] && ! git merge-base --is-ancestor "$old" "$new"; then
+            echo "::notice::the release branch ($old) is not behind $new; left where it is"
+            exit 0
+          fi
+          git push origin "$new:refs/heads/release"
+
   # Publish the release to the Transparency Exchange API, as belai's release
   # does. Homebrew and Scoop are not updated from here: Vulnesis/homebrew-tap
   # and Vulnesis/scoop-bucket follow the published releases with their own

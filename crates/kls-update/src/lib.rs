@@ -31,7 +31,7 @@ pub mod version;
 pub use component::Component;
 pub use origin::Origin;
 pub use sys::{Ran, RealSys, Sys};
-pub use update::{Installed, Outcome, available, inspect, install};
+pub use update::{Available, Installed, Outcome, available, inspect, install, prefetch, refresh};
 pub use version::Version;
 
 use std::path::PathBuf;
