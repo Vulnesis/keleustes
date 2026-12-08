@@ -3322,6 +3322,7 @@ dependencies = [
  "kls-llm-presets",
  "kls-scan",
  "kls-store",
+ "kls-update",
  "kls-vault",
  "rand 0.9.5",
  "regex",
@@ -3616,6 +3617,25 @@ dependencies = [
  "tokio",
  "tracing",
  "vt100",
+]
+
+[[package]]
+name = "kls-update"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "hex",
+ "rand 0.9.5",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

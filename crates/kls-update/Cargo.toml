@@ -1,0 +1,23 @@
+[package]
+name = "kls-update"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Updates Keleustes, kls-broker, belai and the Vulnesis CLI through the channel each was installed from"
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["process", "io-util"] }
+uuid.workspace = true
+
+[dev-dependencies]
+rand.workspace = true
+tempfile.workspace = true
