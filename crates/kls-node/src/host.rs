@@ -518,6 +518,20 @@ pub fn inventory_of(i: pb::HostInventory) -> hosts::Inventory {
                 stale: w.stale,
             })
             .collect(),
+        components: i
+            .components
+            .into_iter()
+            .filter(|c| hosts::COMPONENTS.contains(&c.component.as_str()))
+            .take(hosts::COMPONENTS.len())
+            .map(|c| hosts::ComponentFact {
+                component: c.component,
+                running: hosts::scrub_line(&cap(c.running, 64)),
+                installed: hosts::scrub_line(&cap(c.installed, 64)),
+                channel: hosts::scrub_line(&cap(c.channel, 16)),
+                blocked: hosts::scrub_line(&cap(c.blocked, 200)),
+                command: hosts::scrub_line(&cap(c.command, 300)),
+            })
+            .collect(),
         // Keleustes stamps the link facts itself (report_for_link).
         link: hosts::LinkFacts::default(),
     }

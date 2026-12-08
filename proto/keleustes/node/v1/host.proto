@@ -71,6 +71,25 @@ message HostInventory {
   bool agents_enabled = 18;
   // Worktrees under the fleet paths.
   repeated WorktreeFact worktrees = 19;
+  // The Vulnesis programs this node can update (docs/updates.md): belai
+  // reports itself and the CLI, kls-broker reports itself.
+  repeated ComponentFact components = 20;
+}
+
+// One program component_update and component_relaunch act on.
+message ComponentFact {
+  // "belai", "cli", "broker".
+  string component = 1;
+  // The version of the running process; empty for a program with no daemon.
+  string running = 2;
+  // The version of the binary on disk, which a relaunch would start.
+  string installed = 3;
+  // How it was installed: "brew", "scoop", "nix", "release", "other".
+  string channel = 4;
+  // Why this node does not update it by itself; empty when it does.
+  string blocked = 5;
+  // What a person runs on the host instead, when blocked.
+  string command = 6;
 }
 
 message HostManage {
@@ -283,15 +302,15 @@ message HostAction {
   // A plan run groups steps; belai runs one action at a time per host.
   string plan_run_id = 10;
   uint32 step = 11;
-  // The action class Keleustes assigned ("read", "config", "provision",
-  // "shell"). belai derives its own from the kind and refuses a mismatch.
+  // The action class Keleustes assigned ("read", "update", "config",
+  // "provision", "shell"). belai derives its own from the kind and refuses a mismatch.
   string class = 12;
 }
 
 message HostOrigin {
   // "owner" (desktop owner); later person ids.
   string actor = 1;
-  // "fleet.host/products", "plan:<id>", "workflow:<id>".
+  // "fleet.host/products", "plan:<id>", "workflow:<id>", "updates.auto".
   string surface = 2;
   string run_id = 3;
   string workflow_id = 4;

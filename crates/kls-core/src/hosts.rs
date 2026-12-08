@@ -88,6 +88,9 @@ const PLAN_HOLD_POLL: std::time::Duration = std::time::Duration::from_secs(5);
 #[serde(rename_all = "lowercase")]
 pub enum Class {
     Read,
+    /// Moves a Vulnesis program to a newer verified release, or relaunches it
+    /// on the one installed (docs/updates.md). Nothing else.
+    Update,
     Config,
     Provision,
     Shell,
@@ -97,6 +100,7 @@ impl Class {
     pub fn as_str(self) -> &'static str {
         match self {
             Class::Read => "read",
+            Class::Update => "update",
             Class::Config => "config",
             Class::Provision => "provision",
             Class::Shell => "shell",
@@ -108,10 +112,11 @@ impl Class {
         self != Class::Read
     }
 
-    /// The lowest host gate that admits the class.
-    fn needs_level(self) -> Level {
+    /// The lowest host gate that admits the class. An update has its own
+    /// switch on the host: a host with it off does not offer the kinds.
+    pub fn needs_level(self) -> Level {
         match self {
-            Class::Read => Level::Read,
+            Class::Read | Class::Update => Level::Read,
             Class::Config => Level::Config,
             Class::Provision | Class::Shell => Level::Provision,
         }
@@ -151,8 +156,23 @@ impl Level {
 /// config action that needs a confirmed preview.
 pub const SESSION_DELETE: &str = "session_delete";
 
+/// Installs a newer release of one of the node's [`COMPONENTS`]. Sent by the
+/// updater ([`UPDATES_SURFACE`]) or a click.
+pub const COMPONENT_UPDATE: &str = "component_update";
+/// Restarts one of the node's [`COMPONENTS`] on the installed version, once
+/// its work has ended. Only a person's click sends it.
+pub const COMPONENT_RELAUNCH: &str = "component_relaunch";
+/// What the two kinds act on. belai handles itself and the CLI, kls-broker
+/// handles itself.
+pub const COMPONENTS: [&str; 3] = ["belai", "cli", "broker"];
+/// The origin of the owner's automatic updates (`updates.hosts`). It may send
+/// [`COMPONENT_UPDATE`] and nothing else.
+pub const UPDATES_SURFACE: &str = "updates.auto";
+
 /// The closed list of host action kinds and their class.
-pub const KINDS: [(&str, Class); 35] = [
+pub const KINDS: [(&str, Class); 37] = [
+    (COMPONENT_UPDATE, Class::Update),
+    (COMPONENT_RELAUNCH, Class::Update),
     ("inventory_refresh", Class::Read),
     ("native_rescan", Class::Read),
     ("product_probe", Class::Read),
@@ -251,6 +271,7 @@ pub struct Inventory {
     pub builtin_agents: Vec<String>,
     pub agents_enabled: bool,
     pub worktrees: Vec<WorktreeFact>,
+    pub components: Vec<ComponentFact>,
     /// Keleustes's own facts about the link (never from the wire).
     pub link: LinkFacts,
 }
@@ -381,6 +402,20 @@ impl Inventory {
     pub fn level(&self) -> Level {
         Level::parse(&self.manage.manage_level)
     }
+}
+
+/// A program the node can update (host.proto ComponentFact).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ComponentFact {
+    pub component: String,
+    /// Empty for a program with no daemon.
+    pub running: String,
+    pub installed: String,
+    pub channel: String,
+    /// Why the node does not update it by itself; empty when it does.
+    pub blocked: String,
+    pub command: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -636,8 +671,28 @@ impl Origin {
             && self.plan_id.is_empty()
     }
 
+    /// The owner's automatic updates.
+    pub fn updates() -> Self {
+        Origin {
+            actor: "owner".into(),
+            surface: UPDATES_SURFACE.into(),
+            ..Default::default()
+        }
+    }
+
+    /// Whether this origin may send `kind`. An update comes from the updater
+    /// or a click, a relaunch from a click only, and everything else from the
+    /// console: a plan or workflow never updates a program.
+    fn may_send(&self, kind: &str) -> bool {
+        match kind {
+            COMPONENT_UPDATE => self.is_click() || *self == Origin::updates(),
+            COMPONENT_RELAUNCH => self.is_click(),
+            _ => self.is_console(),
+        }
+    }
+
     /// The console (a person, their plan or their workflow): the only
-    /// sources a host action may come from.
+    /// sources another host action may come from.
     fn is_console(&self) -> bool {
         self.actor == "owner"
             && (self.surface.starts_with("fleet.host/")
@@ -1140,7 +1195,7 @@ pub async fn request_action(core: &Core, mut req: ActionRequest) -> Result<HostA
         return Err(refuse(core, &req, "", Refusal::UnknownKind, "").await);
     };
     let cls = class.as_str();
-    if !req.origin.is_console() {
+    if !req.origin.may_send(&req.kind) {
         return Err(refuse(core, &req, cls, Refusal::NotConsole, "").await);
     }
 
@@ -1216,6 +1271,17 @@ pub async fn request_action(core: &Core, mut req: ActionRequest) -> Result<HostA
     Ok(row)
 }
 
+/// `vX.Y.Z`: updates go to stable releases only.
+fn release_version(v: &str) -> bool {
+    v.strip_prefix('v').is_some_and(|v| {
+        let parts: Vec<&str> = v.split('.').collect();
+        parts.len() == 3
+            && parts
+                .iter()
+                .all(|p| (1..=9).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
 async fn policy(
     core: &Core,
     req: &ActionRequest,
@@ -1238,6 +1304,17 @@ async fn policy(
         let p = req.params.get("product").map(String::as_str).unwrap_or("");
         if !PRODUCTS.contains(&p) {
             return Err(Refusal::Invalid("unknown product".into()));
+        }
+    }
+    if class == Class::Update {
+        let get = |k: &str| req.params.get(k).map(String::as_str).unwrap_or("");
+        if !COMPONENTS.contains(&get("component")) {
+            return Err(Refusal::Invalid("unknown component".into()));
+        }
+        if req.kind == COMPONENT_UPDATE && !release_version(get("version")) {
+            return Err(Refusal::Invalid(
+                "an update names a release version, such as v1.2.3".into(),
+            ));
         }
     }
     if req.kind == "product_auth" && req.params.get("product").map(String::as_str) != Some("cli") {
