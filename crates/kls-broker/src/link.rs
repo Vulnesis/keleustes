@@ -177,7 +177,10 @@ async fn session(
             let mut t = tokio::time::interval(Duration::from_secs(60));
             t.tick().await;
             loop {
-                t.tick().await;
+                tokio::select! {
+                    _ = t.tick() => {}
+                    _ = b.report.notified() => {}
+                }
                 if host.report(inventory(&b).await).await.is_err() {
                     return;
                 }
@@ -336,6 +339,8 @@ async fn upload_logs(
 /// The host inventory a broker reports: the action kinds it runs and its
 /// runtimes as tools.
 pub async fn inventory(b: &Broker) -> pb::HostInventory {
+    let components = crate::update::fact(b).await.into_iter().collect();
+    let updates = !crate::update::off();
     let m = b.machine.read().await;
     pb::HostInventory {
         at_ms: crate::nonce::now_ms(),
@@ -349,9 +354,11 @@ pub async fn inventory(b: &Broker) -> pb::HostInventory {
                 note: r.runner.clone(),
             })
             .collect(),
+        components,
         manage: Some(pb::HostManage {
             host_actions: crate::actions::KINDS
                 .iter()
+                .filter(|(_, c)| updates || *c != crate::actions::Class::Update)
                 .map(|(k, _)| k.to_string())
                 .collect(),
             manage_level: "provision".into(),

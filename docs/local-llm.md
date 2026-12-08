@@ -286,6 +286,10 @@ end the servers, but the broker loads the same models when it next starts. Use
 older version keeps its shorter stop timeout until `kls-broker service install`
 is run again.
 
+`kls-broker service install` run again keeps the address the service listens on;
+pass `--listen` to change it. Brokers update as described in
+[updates.md](updates.md#model-brokers).
+
 On the command line: `keleustes llm free <broker>` and
 `keleustes llm stop-broker <broker>`.
 

@@ -71,6 +71,17 @@ both versions, hash, and the outcome, refusals included), and a relaunch as
 directory, and what the last check found is in `updates.json`. One per-user
 lock keeps two Vulnesis programs from updating at the same time.
 
+## Model brokers
+
+A broker updates its own binary when Keleustes asks, through the channel it was
+installed from. Its models stay loaded. **Relaunch** starts the new version: new
+requests get a 503 with `Retry-After`, those in flight finish, and the broker
+replaces itself with the same arguments and loads its models again. If requests
+or downloads are still running after 60 seconds it goes on as before and says it
+is busy. A relaunch only ever follows a click.
+
+Set `KLS_BROKER_NO_UPDATE=1` in the broker's environment to refuse both.
+
 ## Going back
 
 Homebrew and GitHub installs keep the earlier binary. An older Keleustes may

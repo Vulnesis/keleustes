@@ -115,8 +115,10 @@ enum Cmd {
 enum ServiceCmd {
     /// Write and start the service (needs a joined broker).
     Install {
-        #[arg(long, default_value = "127.0.0.1:18090")]
-        listen: String,
+        /// Address the OpenAI proxy listens on (default: what the installed
+        /// service has, else 127.0.0.1:18090).
+        #[arg(long)]
+        listen: Option<String>,
     },
     /// Start the installed service.
     Start,
@@ -194,6 +196,10 @@ async fn build(paths: Paths) -> Result<Built> {
         specs: Mutex::new(HashMap::new()),
         proxy_url: Mutex::new(String::new()),
         quit: tokio::sync::Notify::new(),
+        relaunch: tokio::sync::Notify::new(),
+        report: tokio::sync::Notify::new(),
+        working: Default::default(),
+        update: Default::default(),
         hub_base: download::HF_BASE.into(),
     });
     let _ = broker
@@ -269,6 +275,8 @@ async fn stop_signal() {
 
 #[tokio::main]
 pub async fn main() -> Result<()> {
+    // Where this binary is, before an update can move it.
+    let _ = kls_update::own_exe();
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cli = Cli::parse();
     let paths = Paths::new(cli.data.clone().unwrap_or_else(Paths::default_root));
@@ -357,6 +365,9 @@ pub async fn main() -> Result<()> {
                     let exe =
                         kls_broker::service::stable_exe(&std::env::current_exe()?.canonicalize()?);
                     let data = paths.root.canonicalize()?;
+                    let listen = listen
+                        .or_else(|| m.listen())
+                        .unwrap_or_else(|| kls_broker::service::LISTEN.into());
                     let f = m.install(&exe, &data, &listen)?;
                     println!("installed {}", f.display());
                     if std::env::consts::OS == "linux" {
@@ -484,6 +495,14 @@ pub async fn main() -> Result<()> {
                 _ = b.quit.notified() => {
                     tracing::info!("stopped by Keleustes");
                     kls_broker::service::leave_launchd();
+                }
+                _ = b.relaunch.notified() => {
+                    // The saved servers stay: the new version starts them.
+                    shutdown(&b).await;
+                    let exe = kls_broker::update::path(&b).await.context("own path")?;
+                    tracing::info!("starting {}", exe.display());
+                    // A failure exit has the service manager start the broker.
+                    return Err(kls_broker::update::exec(&exe));
                 }
                 _ = stop_signal() => { shutdown(&b).await; }
             }

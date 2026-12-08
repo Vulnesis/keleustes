@@ -26,6 +26,7 @@ pub mod proxy;
 pub mod relay;
 pub mod service;
 pub mod supervisor;
+pub mod update;
 pub mod usage;
 
 use std::collections::HashMap;
@@ -118,6 +119,13 @@ pub struct Broker {
     pub proxy_url: Mutex<String>,
     /// Notified when Keleustes stopped this broker.
     pub quit: tokio::sync::Notify,
+    /// Notified when the work has ended and the installed version may start.
+    pub relaunch: tokio::sync::Notify,
+    /// Notified when the inventory changed and should be reported now.
+    pub report: tokio::sync::Notify,
+    /// Pulls and installs running for Keleustes.
+    pub working: std::sync::atomic::AtomicU32,
+    pub update: tokio::sync::Mutex<update::Known>,
     pub hub_base: String,
 }
 
