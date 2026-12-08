@@ -36,7 +36,7 @@ async fn go(m: &Model, i: &Item, steps: usize) -> anyhow::Result<()> {
 impl Relaunch {
     pub fn new(model: &Model) -> Self {
         Self {
-            view: Loader::new(model, &["update."], |core| async move {
+            view: Loader::new(model, &["update.", "host.", "node."], |core| async move {
                 Ok(updates::view(&core).await)
             }),
             ask: Arc::default(),
@@ -45,7 +45,7 @@ impl Relaunch {
 
     /// The button, while a newer Keleustes than the running one is ready.
     pub fn button(&self, ui: &mut egui::Ui, model: &Model) {
-        let Some(Ok(v)) = self.view.get() else { return };
+        let Some(v) = self.view() else { return };
         let Some(i) = v.relaunch().cloned() else {
             return;
         };
@@ -62,16 +62,26 @@ impl Relaunch {
             i.target()
         );
         if ui.add(b).on_hover_text(hover).clicked() {
-            let ask = self.ask.clone();
-            model.act(move |m| async move {
-                match updates::steps_to_repeat(m.core()).await? {
-                    0 => go(&m, &i, 0).await?,
-                    n => *ask.lock().unwrap() = Some((i, n)),
-                }
-                Ok(None)
-            });
+            self.click(model, i);
         }
         ui.add_space(8.0);
+    }
+
+    /// Updates on this machine, for the Fleet screen too.
+    pub fn view(&self) -> Option<View> {
+        self.view.get()?.ok()
+    }
+
+    /// Relaunches into `i`, asking first when steps are running.
+    pub fn click(&self, model: &Model, i: Item) {
+        let ask = self.ask.clone();
+        model.act(move |m| async move {
+            match updates::steps_to_repeat(m.core()).await? {
+                0 => go(&m, &i, 0).await?,
+                n => *ask.lock().unwrap() = Some((i, n)),
+            }
+            Ok(None)
+        });
     }
 
     pub fn dialog(&self, ctx: &egui::Context, model: &Model) {

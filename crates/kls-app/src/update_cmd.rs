@@ -24,6 +24,17 @@ pub enum UpdateCmd {
         #[arg(value_parser = ["keleustes", "broker", "belai", "cli"])]
         program: Option<String>,
     },
+    /// Start the new version of belai or the broker, once its work has ended.
+    /// Keleustes itself is relaunched from its window.
+    Relaunch {
+        #[arg(value_parser = ["belai", "broker"])]
+        program: String,
+        /// On this joined host (name or id) instead of this machine.
+        #[arg(long)]
+        node: Option<String>,
+    },
+    /// Programs on joined hosts, and what waits for a relaunch.
+    Hosts,
 }
 
 impl UpdateCmd {
@@ -32,11 +43,13 @@ impl UpdateCmd {
             UpdateCmd::Status => "update.status",
             UpdateCmd::Check => "update.check",
             UpdateCmd::Install { .. } => "update.install",
+            UpdateCmd::Relaunch { .. } => "update.relaunch",
+            UpdateCmd::Hosts => "update.hosts",
         }
     }
 
     pub fn mutating(&self) -> bool {
-        matches!(self, UpdateCmd::Install { .. })
+        matches!(self, UpdateCmd::Install { .. } | UpdateCmd::Relaunch { .. })
     }
 }
 
@@ -49,6 +62,7 @@ fn says(i: &Item) -> String {
             format!("{} installs when Keleustes is relaunched", f.next)
         }
         State::Relaunch => format!("relaunch to use {} (running {})", f.installed, i.running),
+        State::Relaunching => "relaunching once its work ends".into(),
         State::Available => format!("{} available", f.next),
         State::Manual if f.command.is_empty() => format!("{} available: {}", f.next, f.blocked),
         State::Manual => format!("{} available: {}. Run: {}", f.next, f.blocked, f.command),
@@ -78,6 +92,45 @@ pub async fn run(core: &Core, cmd: &UpdateCmd, ctx: &Ctx) -> Result<Done> {
             let v = updates::view(core).await;
             print(ctx, &v);
             return Ok(Done::data(json!(v)));
+        }
+        UpdateCmd::Hosts => {
+            let v = updates::hosts::view(core).await?;
+            for i in &v {
+                ctx.out(format!(
+                    "{}\t{}\t{}\t{}\t{}\t{}",
+                    i.node,
+                    i.component.id(),
+                    i.running,
+                    i.installed,
+                    json!(i.state).as_str().unwrap_or(""),
+                    i.detail
+                ));
+            }
+            return Ok(Done::data(json!(v)));
+        }
+        UpdateCmd::Relaunch { program, node } => {
+            let c = Component::parse(program).unwrap_or(Component::Belai);
+            match node {
+                None => updates::here::relaunch(core, c).await?,
+                Some(want) => {
+                    let nodes = core.store().nodes().await?;
+                    let mut hit = nodes
+                        .iter()
+                        .filter(|n| n.revoked_at.is_none() && (n.id == *want || n.name == *want));
+                    let n = hit
+                        .next()
+                        .ok_or_else(|| fail(Code::NotFound, format!("no node {want}")))?;
+                    if hit.next().is_some() {
+                        return Err(fail(
+                            Code::Ambiguous,
+                            format!("several nodes are named {want}; give the id"),
+                        ));
+                    }
+                    updates::hosts::relaunch(core, &n.id, c).await?;
+                }
+            }
+            ctx.out(format!("asked {} to relaunch", c.label()));
+            return Ok(Done::data(json!({ "program": program, "node": node })));
         }
         UpdateCmd::Check => (false, None),
         UpdateCmd::Install { program } => (true, program.as_deref().and_then(Component::parse)),

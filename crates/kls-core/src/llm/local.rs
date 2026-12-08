@@ -95,6 +95,13 @@ pub fn stop(exe: &Path) -> Result<()> {
     run(exe, &["service", "stop", "--forget"]).map(|_| ())
 }
 
+/// Stops and starts its service on the binary installed now. Its models load
+/// again.
+pub fn restart(exe: &Path) -> Result<()> {
+    run(exe, &["service", "stop"])?;
+    start(exe)
+}
+
 pub fn start(exe: &Path) -> Result<()> {
     run(exe, &["service", "start"]).map(|_| ())
 }

@@ -37,6 +37,32 @@ with `sudo`.
 4. The new binary runs, and `--version` says the version asked for, so an old
    signed release cannot be passed off as a new one.
 
+## Joined hosts
+
+Belai hosts and brokers on other machines update the same way: Keleustes asks,
+and the host installs through its own channel, with the same signature checks.
+**Fleet** shows each node's version and what it waits for. **Relaunch** there
+starts the new version once the host's sessions or requests have ended; a busy
+host goes on as before and says so. Nothing relaunches without a click.
+
+This is a right of its own, on by default and separate from
+`--keleustes-manage`. It covers these two actions and nothing else: the host
+takes only a newer stable release of a fixed program, from the fixed release
+address. Turn it off:
+
+| Where | How |
+|---|---|
+| Every host, from Keleustes | Settings → Updates → Update joined hosts (`updates.hosts`) |
+| One belai host | `belai rc --keleustes-updates=false` (`--keleustes-manage=off` also refuses it) |
+| One broker | `KLS_BROKER_NO_UPDATE=1` in its environment |
+
+A host whose version came before this right is shown as "by hand": update it
+there once, the way it was installed. On this machine Keleustes updates such a
+belai or broker itself, and relaunches it when nothing is running. For belai
+that also needs one started with `belai rc --detach` (on macOS, with no other
+arguments); otherwise Fleet says what to run. Belai on Windows is relaunched by
+hand, and a satellite Keleustes takes no updates from here.
+
 ## Settings
 
 Settings → Updates, or `keleustes config KEY VALUE`:
@@ -44,6 +70,7 @@ Settings → Updates, or `keleustes config KEY VALUE`:
 | Setting | Default | |
 |---|---|---|
 | `updates.auto_install` | `true` | install on this machine in the background; off, new versions are only shown |
+| `updates.hosts` | `true` | ask joined hosts to update |
 | `updates.check_hours` | `6` | hours between checks (1 to 168) |
 | `updates.headless_install` | `false` | install under `--headless` too; otherwise it only reports |
 
@@ -59,9 +86,11 @@ then at doubling intervals of up to a week, or at once when you ask.
 keleustes update status            # what the last check found
 keleustes update check             # look now, install nothing
 keleustes update install [belai]   # install now: all, or keleustes, broker, belai, cli
+keleustes update hosts             # programs on joined hosts
+keleustes update relaunch belai    # or broker; --node NAME for another host
 ```
 
-All three take `--json`.
+All take `--json`.
 
 ## Records
 

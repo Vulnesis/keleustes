@@ -30,6 +30,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
+pub mod here;
+pub mod hosts;
+
 pub mod keys {
     /// Install updates on this machine in the background (default on).
     pub const AUTO_INSTALL: &str = "updates.auto_install";
@@ -97,10 +100,14 @@ struct Retry {
 #[serde(default, rename_all = "camelCase")]
 struct File {
     checked_at: i64,
+    /// The timer's last check. A person's own does not put the next one off.
+    timer_at: i64,
     found: Vec<Found>,
     retry: BTreeMap<String, Retry>,
     /// The version each program's [`kinds::READY`] was sent for.
     announced: BTreeMap<String, String>,
+    /// The latest release of each program that runs on hosts.
+    latest: BTreeMap<String, String>,
 }
 
 fn file_path(core: &Core) -> PathBuf {
@@ -132,6 +139,8 @@ pub enum State {
     Installing,
     /// Installed; the running process is older.
     Relaunch,
+    /// Finishing its work, then starting the new version.
+    Relaunching,
     /// There is a newer version and it will be installed at the next check,
     /// or on request when automatic installs are off.
     Available,
@@ -225,10 +234,7 @@ async fn local_node(core: &Core, c: Component, path: &Path) -> Option<(String, S
         }
         _ => return None,
     };
-    let online = match core.gateway() {
-        Ok(g) => g.online().await.contains(&id),
-        Err(_) => false,
-    };
+    let online = crate::hosts::online(core, &id).await;
     let node = core.store().node(&id).await.ok()??;
     let v = kls_update::version::version_in(&node.host.belai_version)?;
     (online && node.revoked_at.is_none()).then(|| (id, v.to_string()))
@@ -245,7 +251,14 @@ pub async fn view(core: &Core) -> View {
             Component::Keleustes => (String::new(), env!("CARGO_PKG_VERSION").to_string()),
             _ => local_node(core, c, &found.path).await.unwrap_or_default(),
         };
-        let state = state_of(&found, &running, installing == Some(c));
+        let mut state = state_of(&found, &running, installing == Some(c));
+        if state == State::Relaunch
+            && !node_id.is_empty()
+            && let Ok(rows) = core.store().host_actions(&node_id, 50).await
+            && hosts::relaunching(&rows, c, now_ms())
+        {
+            state = State::Relaunching;
+        }
         items.push(Item {
             found,
             running,
@@ -334,6 +347,18 @@ pub async fn check(core: &Core, o: Options) -> Result<View> {
     check_with(core, &sys, &lock, &locate(), o).await
 }
 
+/// A person asked to look now: installs too, unless that is turned off.
+pub async fn check_now(core: &Core) -> Result<View> {
+    let o = Options {
+        trigger: Trigger::Owner,
+        install: on(core, keys::AUTO_INSTALL, true).await,
+        only: None,
+    };
+    let v = check(core, o).await?;
+    hosts::update_all(core).await?;
+    Ok(v)
+}
+
 async fn check_with(
     core: &Core,
     sys: &dyn Sys,
@@ -402,6 +427,17 @@ async fn check_with(
         f.found
             .retain(|x| programs.iter().any(|(c, _)| *c == x.component));
         f.checked_at = now_ms();
+        if o.trigger == Trigger::Auto {
+            f.timer_at = f.checked_at;
+        }
+        for c in [Component::Broker, Component::Belai, Component::Cli] {
+            match kls_update::release::latest(sys, c).await {
+                Ok(v) => {
+                    f.latest.insert(c.id().into(), v.to_string());
+                }
+                Err(e) => tracing::debug!("latest {}: {e:#}", c.id()),
+            }
+        }
     }
     save(core, &f)?;
     drop(_checking);
@@ -572,6 +608,20 @@ async fn announce(core: &Core, f: &mut File) -> Result<()> {
     if sent { save(core, f) } else { Ok(()) }
 }
 
+/// The nodes this machine's own belai and broker are joined as. They are
+/// updated directly, under the settings for this machine.
+async fn nodes_here(core: &Core) -> Vec<String> {
+    let mut ids = Vec::new();
+    ids.extend(bootstrap::local_node_id(core).await);
+    if let Some(exe) = crate::llm::local::find() {
+        let st = tokio::task::spawn_blocking(move || crate::llm::local::status(&exe)).await;
+        if let Ok(Ok(l)) = st {
+            ids.extend(Some(l.node_id).filter(|id| !id.is_empty()));
+        }
+    }
+    ids
+}
+
 /// Audits that the owner relaunched Keleustes into the version installed.
 pub async fn record_relaunch(core: &Core, to: &str, steps: usize) -> Result<()> {
     let from = env!("CARGO_PKG_VERSION");
@@ -605,9 +655,10 @@ pub fn start(core: &Core, headless: bool) {
         .await;
         loop {
             let every = every(&core).await;
-            let age = Duration::from_millis((now_ms() - load(&core).checked_at).max(0) as u64);
+            let last = load(&core).timer_at;
+            let age = Duration::from_millis((now_ms() - last).max(0) as u64);
             // A clock set back would otherwise hold checks for as long.
-            let due = age >= every || load(&core).checked_at > now_ms();
+            let due = age >= every || last > now_ms();
             if due {
                 let install = on(&core, keys::AUTO_INSTALL, true).await
                     && (!headless || on(&core, keys::HEADLESS, false).await);
@@ -620,11 +671,19 @@ pub fn start(core: &Core, headless: bool) {
                     tracing::warn!("checking for updates: {e:#}");
                 }
             }
+            if let Err(e) = hosts::update_all(&core).await {
+                tracing::warn!("updating hosts: {e:#}");
+            }
             // Looks at the clock again every few minutes, so a changed
             // setting or a laptop that slept is noticed. The odd seconds keep
             // a fleet started together from asking in step.
             let spread = u64::from(std::process::id() % 120);
-            tokio::time::sleep(Duration::from_secs(240 + spread)).await;
+            let wait = if cfg!(debug_assertions) {
+                10
+            } else {
+                240 + spread
+            };
+            tokio::time::sleep(Duration::from_secs(wait)).await;
         }
     });
 }

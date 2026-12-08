@@ -3,6 +3,7 @@
 pub mod brand;
 mod events;
 mod fleet;
+mod fleet_updates;
 pub mod fmt;
 pub mod icons;
 pub mod kit;
@@ -629,7 +630,7 @@ impl eframe::App for App {
                     ui.colored_label(ui.visuals().error_fg_color, err);
                 }
                 match self.screen {
-                    Screen::Fleet => self.fleet.ui(ui, &self.model, &snap),
+                    Screen::Fleet => self.fleet.ui(ui, &self.model, &snap, &self.relaunch),
                     Screen::Events => self.events.ui(ui, &self.model, &snap),
                     s => self.screens.ui(s, ui, &self.model),
                 }
