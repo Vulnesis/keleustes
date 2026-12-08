@@ -30,6 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
+pub mod handoff;
 pub mod here;
 pub mod hosts;
 
@@ -396,20 +397,16 @@ async fn check_with(
             }
         };
         let mut found = look(sys, &i, &mut fresh).await;
-        // Ours is the one program certain to be running.
-        if *c == Component::Keleustes
-            && matches!(i.origin, Origin::Scoop { .. })
-            && !found.next.is_empty()
-            && found.blocked.is_empty()
-            && o.install
-        {
-            found.at_relaunch = true;
-            kls_update::prefetch(sys, &i).await;
-        } else if o.install && !found.next.is_empty() && found.blocked.is_empty() {
+        if o.install && !found.next.is_empty() && found.blocked.is_empty() {
             let due = f.retry.get(c.id()).is_none_or(|r| {
                 o.trigger == Trigger::Owner || r.version != found.next || now_ms() >= r.after_ms
             });
-            if due {
+            // Ours is the one program certain to be running.
+            let running = *c == Component::Keleustes && matches!(i.origin, Origin::Scoop { .. });
+            if due && running {
+                found.at_relaunch = true;
+                kls_update::prefetch(sys, &i).await;
+            } else if due {
                 busy(Some(*c));
                 put(&mut f, found.clone());
                 save(core, &f)?;
@@ -516,10 +513,6 @@ async fn install(
     trigger: Trigger,
 ) {
     let c = i.component;
-    let (actor, actor_kind) = match trigger {
-        Trigger::Auto => ("keleustes", "system"),
-        Trigger::Owner => ("owner", "user"),
-    };
     let next = found.next.clone();
     let r = async {
         crate::control::check(core, "provision", c.id(), "keleustes@updates").await?;
@@ -533,34 +526,8 @@ async fn install(
     }
     .await;
     let held = r.as_ref().err().is_some_and(crate::control::is_blocked);
-    let outcome = match &r {
-        Ok(_) => "ok",
-        Err(_) if held => "refused",
-        Err(_) => "failed",
-    };
-    let d = LedgerDraft {
-        kind: "update.install".into(),
-        actor: actor.into(),
-        actor_kind: actor_kind.into(),
-        msg: format!(
-            "update.install {} {} to {next} via {}: {outcome}",
-            c.id(),
-            i.version,
-            i.origin.name()
-        ),
-        subject: json!({ "component": c.id() }),
-        payload: json!({
-            "from": i.version.to_string(), "to": next, "channel": i.origin.name(),
-            "path": i.path, "outcome": outcome,
-            "sha256": r.as_ref().map(|o| o.sha256.clone()).unwrap_or_default(),
-            "error": r.as_ref().err().map(clean),
-        }),
-        origin: "factory".into(),
-        ..Default::default()
-    };
-    if let Err(e) = core.audit_record(d).await {
-        tracing::warn!("auditing update.install: {e:#}");
-    }
+    let said = r.as_ref().map(|o| o.sha256.as_str());
+    record_install(core, found, &i.version.to_string(), &next, trigger, said).await;
     match r {
         Ok(o) => {
             found.installed = o.to.to_string();
@@ -573,14 +540,62 @@ async fn install(
         Err(e) => {
             tracing::warn!("updating {}: {e:#}", c.id());
             found.error = clean(&e);
-            let r = f.retry.entry(c.id().into()).or_default();
-            let failures = if r.version == next { r.failures + 1 } else { 1 };
-            *r = Retry {
-                version: next,
-                failures,
-                after_ms: now_ms() + retry_ms(failures),
-            };
+            tried(f, c, &next);
         }
+    }
+}
+
+/// Notes that `version` would not install, so it is left alone for a while.
+fn tried(f: &mut File, c: Component, version: &str) {
+    let r = f.retry.entry(c.id().into()).or_default();
+    let failures = if r.version == version {
+        r.failures + 1
+    } else {
+        1
+    };
+    *r = Retry {
+        version: version.into(),
+        failures,
+        after_ms: now_ms() + retry_ms(failures),
+    };
+}
+
+/// Audits one install: the verified hash (empty for a package manager's), or
+/// why it did not happen.
+async fn record_install(
+    core: &Core,
+    f: &Found,
+    from: &str,
+    to: &str,
+    trigger: Trigger,
+    r: std::result::Result<&str, &anyhow::Error>,
+) {
+    let (actor, actor_kind) = match trigger {
+        Trigger::Auto => ("keleustes", "system"),
+        Trigger::Owner => ("owner", "user"),
+    };
+    let outcome = match r {
+        Ok(_) => "ok",
+        Err(e) if crate::control::is_blocked(e) => "refused",
+        Err(_) => "failed",
+    };
+    let (id, channel) = (f.component.id(), &f.channel);
+    let d = LedgerDraft {
+        kind: "update.install".into(),
+        actor: actor.into(),
+        actor_kind: actor_kind.into(),
+        msg: format!("update.install {id} {from} to {to} via {channel}: {outcome}"),
+        subject: json!({ "component": id }),
+        payload: json!({
+            "from": from, "to": to, "channel": channel, "path": f.path,
+            "outcome": outcome, "sha256": r.unwrap_or_default(),
+            "error": r.err().map(clean),
+        }),
+        origin: "factory".into(),
+        ..Default::default()
+    };
+    if let Err(e) = core.audit_record(d).await {
+        tracing::warn!("auditing update.install: {e:#}");
     }
 }
 
@@ -642,11 +657,18 @@ pub async fn record_relaunch(core: &Core, to: &str, steps: usize) -> Result<()> 
 /// Starts the updater for the life of the process. Not in a debug build: a
 /// developer's `cargo run` should not upgrade their installed tools.
 pub fn start(core: &Core, headless: bool) {
-    if off() || (cfg!(debug_assertions) && std::env::var_os("KLS_TEST_RELEASES").is_none()) {
-        return;
-    }
+    let idle = off() || (cfg!(debug_assertions) && std::env::var_os("KLS_TEST_RELEASES").is_none());
     let core = core.clone();
     tokio::spawn(async move {
+        let settle = || async {
+            if let Err(e) = handoff::settle(&core).await {
+                tracing::warn!("the update made at relaunch: {e:#}");
+            }
+        };
+        settle().await;
+        if idle {
+            return;
+        }
         tokio::time::sleep(if cfg!(debug_assertions) {
             Duration::from_secs(2)
         } else {
@@ -654,6 +676,7 @@ pub fn start(core: &Core, headless: bool) {
         })
         .await;
         loop {
+            settle().await;
             let every = every(&core).await;
             let last = load(&core).timer_at;
             let age = Duration::from_millis((now_ms() - last).max(0) as u64);

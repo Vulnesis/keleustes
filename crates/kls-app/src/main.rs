@@ -578,6 +578,9 @@ fn data_dir(cli: &Cli) -> Result<PathBuf> {
 fn main() -> Result<()> {
     // Where this binary is, before an update can move it.
     let _ = kls_update::own_exe();
+    if let Some(r) = relaunch::helper(std::env::args_os().skip(1)) {
+        return r;
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -907,7 +910,7 @@ fn main() -> Result<()> {
     let next = relaunch.lock().unwrap().take();
     if let Some(exe) = next {
         relaunch::stop(rt, stop_tx, server);
-        if let Err(e) = relaunch::start(&exe, &args) {
+        if let Err(e) = relaunch::next(&data, &exe, &args) {
             tracing::error!("relaunch: {e:#}");
             std::process::exit(1);
         }

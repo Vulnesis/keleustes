@@ -28,6 +28,7 @@ fn question(steps: usize) -> String {
 }
 
 async fn go(m: &Model, i: &Item, steps: usize) -> anyhow::Result<()> {
+    updates::handoff::prepare(m.core(), i).await?;
     updates::record_relaunch(m.core(), i.target(), steps).await?;
     m.relaunch(i.found.path.clone());
     Ok(())

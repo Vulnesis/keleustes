@@ -27,6 +27,10 @@ managers are installed. Two programs on one machine can have different ones.
 Only stable releases are offered, and never an older version. Nothing is run
 with `sudo`.
 
+With Scoop, Keleustes downloads its new version ahead of time. **Relaunch**
+closes the window, a small helper runs `scoop update keleustes`, and the window
+opens again. If the update fails, the old version opens and Fleet says why.
+
 ### What a GitHub binary has to pass
 
 1. The installed file is an unchanged release binary: its SHA-256 is in its own

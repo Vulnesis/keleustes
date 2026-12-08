@@ -86,14 +86,15 @@ impl Sys for Scoop {
         }
         let line = argv[1..].join(" ");
         self.ran.lock().unwrap().push(line.clone());
-        if line == "update belai" {
+        let apps = [("belai", "0.5.2"), ("keleustes", "99.0.0")];
+        if let Some((app, v)) = apps.iter().find(|(a, _)| line == format!("update {a}")) {
             if self.fails.load(Ordering::SeqCst) {
                 return Ok(Ran {
                     code: Some(1),
                     out: "network \u{1b}[31mdown".into(),
                 });
             }
-            self.put("apps/belai/current/belai", "0.5.2");
+            self.put(&format!("apps/{app}/current/{app}"), v);
         }
         Ok(ok(String::new()))
     }
@@ -189,6 +190,63 @@ async fn scoop_updates_the_running_app_at_relaunch_and_says_so_once() {
     assert_eq!(t.sys.count("download vulnesis/keleustes"), 1);
     t.check(Trigger::Auto, true).await;
     assert_eq!(t.ready().await, ["keleustes"], "announced once");
+}
+
+#[tokio::test]
+async fn the_helper_updates_the_closed_app_and_the_next_start_audits_it() {
+    let t = T::new().await;
+    let data = t.core.data_dir().to_path_buf();
+    let lock = t.dir.path().join("update.lock");
+    let app = |v: &View| v.item(Component::Keleustes).unwrap().clone();
+    let v = t.check(Trigger::Auto, true).await;
+    let audited = || async {
+        let mut all = t.installs().await;
+        all.retain(|e| e.subject["component"] == "keleustes");
+        all
+    };
+
+    // Stopped: refused before anything closes.
+    crate::control::stop(&t.core, "incident").await.unwrap();
+    assert!(handoff::prepare(&t.core, &app(&v)).await.is_err());
+    assert!(handoff::pending(&data).is_none());
+    assert_eq!(audited().await[0].payload["outcome"], "refused");
+    crate::control::resume(&t.core).await.unwrap();
+
+    // A failure is shown, and not offered again at once.
+    t.sys.fails.store(true, Ordering::SeqCst);
+    handoff::prepare(&t.core, &app(&v)).await.unwrap();
+    handoff::settle(&t.core).await.unwrap();
+    assert!(
+        handoff::pending(&data).is_some(),
+        "the helper is still at it"
+    );
+    handoff::apply(&data, &*t.sys, &lock).await.unwrap();
+    handoff::settle(&t.core).await.unwrap();
+    let v = t.check(Trigger::Auto, true).await;
+    assert_eq!(app(&v).state, State::Failed);
+    assert!(app(&v).found.error.contains("network"));
+    assert_eq!(audited().await.len(), 2);
+
+    // A person looks again, and it works.
+    t.sys.fails.store(false, Ordering::SeqCst);
+    let v = t.check(Trigger::Owner, true).await;
+    handoff::prepare(&t.core, v.relaunch().expect("offered again"))
+        .await
+        .unwrap();
+    let n = handoff::apply(&data, &*t.sys, &lock).await.unwrap();
+    assert_eq!((n.to.as_str(), n.error.as_deref()), ("99.0.0", Some("")));
+    handoff::settle(&t.core).await.unwrap();
+    let log = audited().await;
+    assert_eq!(log.len(), 3);
+    let ok: Vec<_> = log
+        .iter()
+        .filter(|e| e.payload["outcome"] == "ok")
+        .collect();
+    assert_eq!((ok.len(), ok[0].actor.as_str()), (1, "owner"));
+    // Once: the note is gone.
+    handoff::settle(&t.core).await.unwrap();
+    assert_eq!(audited().await.len(), 3);
+    assert!(handoff::apply(&data, &*t.sys, &lock).await.is_err());
 }
 
 #[tokio::test]

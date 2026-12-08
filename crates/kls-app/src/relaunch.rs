@@ -7,6 +7,7 @@
 //! thing it does.
 
 use anyhow::{Context, Result};
+use kls_core::updates::handoff;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -66,9 +67,93 @@ pub fn start(exe: &Path, args: &[OsString]) -> Result<()> {
         .with_context(|| format!("start {}", exe.display()))
 }
 
+/// The helper's first argument; the data directory and the app's own
+/// arguments follow.
+const HELPER: &str = "--finish-update";
+/// The system lets go of a program's file a moment after its handles.
+const SETTLE: Duration = Duration::from_secs(1);
+
+/// Opens `exe`, by way of the helper when it has to be updated first.
+pub fn next(data: &Path, exe: &Path, args: &[OsString]) -> Result<()> {
+    if handoff::pending(data).is_none() {
+        return start(exe, args);
+    }
+    let r = start_helper(data, args);
+    if let Err(e) = &r {
+        // The app opens all the same, on the version it had.
+        tracing::error!("update at relaunch: {e:#}");
+        return start(exe, args);
+    }
+    r
+}
+
+/// Runs a copy of this program, as the package manager replaces the original.
+fn start_helper(data: &Path, args: &[OsString]) -> Result<()> {
+    let own = kls_update::own_exe().context("this program's own path is unknown")?;
+    let dir = handoff::helper_dir(data);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let copy = dir.join(own.file_name().context("this program has no name")?);
+    std::fs::copy(&own, &copy).with_context(|| format!("copy {}", own.display()))?;
+    let mut c = std::process::Command::new(&copy);
+    c.arg(HELPER).arg(data).args(args);
+    // Nothing is written to it: it closes when this process has ended.
+    c.stdin(std::process::Stdio::piped());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut c, 0);
+    let child = c
+        .spawn()
+        .with_context(|| format!("start {}", copy.display()))?;
+    // Kept open past this function, until the process exits.
+    std::mem::forget(child);
+    Ok(())
+}
+
+/// The helper, when this process was started as one: waits for the app to
+/// exit, updates it and opens it again, updated or not.
+pub fn helper(mut given: impl Iterator<Item = OsString>) -> Option<Result<()>> {
+    if given.next()? != HELPER {
+        return None;
+    }
+    let data = PathBuf::from(given.next()?);
+    let args: Vec<OsString> = given.collect();
+    Some(finish(&data, &args))
+}
+
+fn finish(data: &Path, args: &[OsString]) -> Result<()> {
+    let app = handoff::pending(data)
+        .context("no update was handed over")?
+        .path;
+    let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+    std::thread::sleep(SETTLE);
+    let sys = kls_update::RealSys::new(&data.join("updates.log"));
+    let lock = kls_update::lock::path().context("no home directory for the update lock");
+    let done = lock.and_then(|lock| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(handoff::apply(data, &sys, &lock))
+    });
+    if let Err(e) = done {
+        eprintln!("update at relaunch: {e:#}");
+    }
+    start(&app, args)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_helper_argument_makes_a_helper() {
+        for given in ["", "--data /d", "open --finish-update"] {
+            assert!(helper(a(given).into_iter()).is_none(), "{given}");
+        }
+        // Nothing handed over: it ends without starting anything.
+        let d = tempfile::tempdir().unwrap();
+        let given = [HELPER.into(), d.path().into()];
+        assert!(helper(given.into_iter()).unwrap().is_err());
+    }
 
     fn a(s: &str) -> Vec<OsString> {
         s.split_whitespace().map(Into::into).collect()
