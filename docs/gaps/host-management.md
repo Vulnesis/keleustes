@@ -36,7 +36,7 @@ Paths: `belai/…`, `cli/…`, `keleustes/…` are relative to
 
 All three repos are still `vulnetix*` in binary names, paths and environment
 variables after the "surface-only rebrand". Hostnames become `*.vulnes.is`
-when `VULNETIX_BRAND=vulnesis` is set (`cli/pkg/brand/brand.go:4-15,39-40`).
+when `VULNESIS_BRAND=vulnesis` is set (`cli/pkg/brand/brand.go:4-15,39-40`).
 `/home/chris/GitHub/Vulnetix/` holds a parallel copy of the same repos.
 
 | Product | Repo | Kind | On a host |
@@ -64,15 +64,15 @@ a `vulnesis version` probe). Nothing imports it yet. It is not the sensor.
 - Facts: `vulnesis env -o json` gives `cli.version`, `commit` and `build_date` (`cli/cmd/env.go:49-55`).
 - Auth: `vulnesis auth status` is text only (`cli/cmd/auth.go:78-174`). `auth verify` checks the credential against the API.
 - Credential order (`cli/pkg/auth/credentials.go:96-111,181-201`):
-  1. `VULNETIX_API_TOKEN`
-  2. `VULNETIX_API_KEY` + `VULNETIX_ORG_ID`
+  1. `VULNESIS_API_TOKEN`
+  2. `VULNESIS_API_KEY` + `VULNESIS_ORG_ID`
   3. `.vulnetix/credentials.json` in the project
   4. `~/.vulnetix/credentials.json`
   5. the keyring service `vulnetix`
 
 **Upgrade:** `vulnesis update`, which refuses source builds (`cli/cmd/update.go:12-24`). Otherwise `brew upgrade` or `scoop update`.
 
-**Auth without a browser:** `vulnesis auth login --noninteractive --store keyring` with `VULNETIX_API_KEY`/`VULNETIX_ORG_ID` in the environment (`cli/cmd/auth.go:47,71,239-244`).
+**Auth without a browser:** `vulnesis auth login --noninteractive --store keyring` with `VULNESIS_API_KEY`/`VULNESIS_ORG_ID` in the environment (`cli/cmd/auth.go:47,71,239-244`).
 
 **belai already has**
 - `belai/internal/vulnetixcli/detect.go:59-64`: `Detect`
@@ -667,7 +667,7 @@ validated enums, so no shell is involved. Every recipe has a dry run that return
 |---|---|
 | `product_install cli` | `brew install vulnetix/tap/vulnetix` or `scoop install vulnetix`, chosen by host (`vulnetixcli.PlanInstall`). Direct install: belai downloads the release asset and `checksums.txt` from the pinned GitHub release URL, verifies the sha256, and writes the binary to `~/.local/bin/vulnetix` (never `/usr/local` without root). `install.sh` is never piped to a shell. Provenance is the URL plus sha256. |
 | `product_upgrade cli` | `vulnesis update`; brew and scoop upgrade by install method |
-| `product_auth cli` | `vulnesis auth login --noninteractive --store keyring`, with `VULNETIX_API_KEY` and `VULNETIX_ORG_ID` from `HostAction.vault`, set in the child's environment only (never argv). The grant is dropped on exit. Fallback: `needs_browser` hand-off to `vulnesis auth login`. |
+| `product_auth cli` | `vulnesis auth login --noninteractive --store keyring`, with `VULNESIS_API_KEY` and `VULNESIS_ORG_ID` from `HostAction.vault`, set in the child's environment only (never argv). The grant is dropped on exit. Fallback: `needs_browser` hand-off to `vulnesis auth login`. |
 | `product_uninstall cli` | `vulnesis auth logout` (optional), then the package manager's uninstall, or removal of the direct-installed binary |
 | `product_configure package_firewall` | `vulnesis package-firewall <eco>` for each `on`. `vulnesis package-firewall uninstall --except <on…>`. Optional `--purge` and `--remove-credentials`. The dry run uses the CLI's `--dry-run` plus a belai file diff. |
 | `product_configure ai_firewall` | `vulnesis ai-firewall install --client <id> --scope <user\|project>` and `uninstall --client <id>`. The exact client flags must be checked against `cli/cmd/ai_firewall.go` (open item O1). A project scope is allowed only for a trusted repo path. |
@@ -994,7 +994,7 @@ Code read in both repos on 2026-11-22. Paths are relative to the keleustes repo 
 | HM-13 Diagnostics actions | P1 | done | belai/internal/hostmgmt/diag.go:50,114,167; crates/kls-ui/src/screens/host.rs:3365,3375,3394,3434; crates/kls-core/src/hosts.rs:208,230,1357; crates/kls-node/src/host.rs:82,89; crates/kls-node/src/host/tests.rs:167 | — (rtt is an upper bound: fastest action round trip; skew includes latency; cert from the TLS handshake) |
 | HM-14 Needs-you, notifications | P2 | done | crates/kls-core/src/needs.rs:26,82,527; crates/kls-app/src/desktop.rs:279; crates/kls-core/src/hosts.rs:1484 | — |
 | HM-15 Shell (opt-in) | P2 | done | belai/internal/hostmgmt/shell.go:18; crates/kls-core/src/hosts.rs:910; crates/kls-ui/src/screens/host.rs:2858 | — |
-| HM-16 E2E suite | P1 | done | belai/e2e/keleustes_host_test.go:248,267,298,336,367,392,412,451,479; belai/justfile:191; crates/kls-app/src/host_cmd.rs:15 | steps 1-9 run with real binaries (`just e2e-host` passed 2026-11-22). Step 5 runs only as root in a systemd container (`KELEUSTES_E2E_SENSOR=1`); steps 3-4 assert the signed-out refusal unless `VULNETIX_E2E_ORG_KEY`/`_ORG_ID` are set |
+| HM-16 E2E suite | P1 | done | belai/e2e/keleustes_host_test.go:248,267,298,336,367,392,412,451,479; belai/justfile:191; crates/kls-app/src/host_cmd.rs:15 | steps 1-9 run with real binaries (`just e2e-host` passed 2026-11-22). Step 5 runs only as root in a systemd container (`KELEUSTES_E2E_SENSOR=1`); steps 3-4 assert the signed-out refusal unless `VULNESIS_E2E_ORG_KEY`/`_ORG_ID` are set |
 | §3.1 Entry and routing | P0 | done | crates/kls-ui/src/fleet.rs:252,279; crates/kls-ui/src/lib.rs:434; crates/kls-app/src/desktop.rs:710-731; crates/kls-ui/src/screens/host.rs:124,3250 | — |
 | §3.2 Frame | P2 | done | crates/kls-ui/src/screens/host.rs:857,583,688,724; crates/kls-core/src/hosts.rs:1619,1672; crates/kls-core/src/hosts/tests.rs:1097,1143 | — (Dispatch is a host-view dialog through the gateway, not the Sessions dialog: sessions.rs has no node preselect) |
 | §3.3 Overview | P2 | done | crates/kls-ui/src/screens/host.rs:662,764,937 | — |

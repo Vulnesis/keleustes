@@ -237,6 +237,17 @@ async fn broker_join_grant(hub: &Hub, row: &HostActionRow) -> Option<pb::VaultGr
     }
 }
 
+/// The names a host is sent `env` under. Belai before v0.6.0 takes the CLI's
+/// credentials only under their retired `VULNETIX_*` names, so those go along
+/// until no such host is left.
+fn sent_as(env: &str) -> Vec<String> {
+    let mut names = vec![env.to_string()];
+    if let Some(rest) = env.strip_prefix(hosts::ENV_PREFIX) {
+        names.push(format!("{}{rest}", hosts::RETIRED_ENV_PREFIX));
+    }
+    names
+}
+
 async fn action_frame(hub: &Hub, row: &HostActionRow) -> pb::HostAction {
     use kls_core::hosts::HostActionRowExt;
     let o = row.origin();
@@ -255,13 +266,15 @@ async fn action_frame(hub: &Hub, row: &HostActionRow) -> pb::HostAction {
                     }
                     matches!(
                         s.env.as_str(),
-                        "VULNETIX_API_KEY" | "VULNETIX_ORG_ID" | "VVD_ORG" | "VVD_SECRET"
+                        "VULNESIS_API_KEY" | "VULNESIS_ORG_ID" | "VVD_ORG" | "VVD_SECRET"
                     )
                 })
-                .map(|s| pb::VaultSecret {
-                    provider: s.provider.clone(),
-                    env: s.env.clone(),
-                    value: s.value.expose().into(),
+                .flat_map(|s| {
+                    sent_as(&s.env).into_iter().map(|env| pb::VaultSecret {
+                        provider: s.provider.clone(),
+                        env,
+                        value: s.value.expose().into(),
+                    })
                 })
                 .collect(),
             expires_at_ms: g.expires_at_ms,

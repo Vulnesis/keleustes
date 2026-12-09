@@ -42,7 +42,7 @@ What it checks, in order:
 1. The download is complete (size against the server's `Content-Length`).
 2. `checksums.txt` is signed by the release key. `install.sh` pins the
    Ed25519 public key (`RELEASE_PUBLIC_KEY`, the same value as the
-   repository variable `VULNETIX_RELEASE_PUBLIC_KEY`), as the CLI embeds
+   repository variable `VULNESIS_RELEASE_PUBLIC_KEY`), as the CLI embeds
    it in the sensor. With a key pinned, a missing or bad
    `checksums.txt.sig` stops the install. The check needs `openssl` with
    Ed25519 (OpenSSL 3 or newer; the LibreSSL in macOS cannot). Without
@@ -282,6 +282,13 @@ into the new one (refusing a backend that already holds a key), then opens the
 database with the new backend and checks the sealed key check before it
 reports success. The old copy is left in place for you to remove.
 
+Keys stored under `VULNETIX_*` names (the CLI sign-in that Keleustes lends to a
+host) move to `VULNESIS_*` the first time v0.5.0 opens the vault, together with
+any earlier values still inside their rotation grace. If a `VULNESIS_*` key is
+already there, it is the one used, and the old one stays listed until you delete
+it. Keleustes reads only the new names. Opening the same database with an older
+Keleustes afterwards finds no CLI sign-in to lend.
+
 ## From source
 
 ```sh
@@ -354,10 +361,10 @@ Linux, `~/Library/Application Support/is.vulnes.keleustes` on macOS,
 
 | Name | Kind | Used by |
 |---|---|---|
-| `VULNETIX_ORG_ID` | secret | `publish-tea`: the organisation the TEA release is published under |
-| `VULNETIX_API_KEY` | secret | `publish-tea`: the CLI's credentials for that organisation |
+| `VULNESIS_ORG_ID` | secret | `publish-tea`: the organisation the TEA release is published under |
+| `VULNESIS_API_KEY` | secret | `publish-tea`: the CLI's credentials for that organisation |
 | `VULNETIX_RELEASE_SIGNING_KEY` | secret | `release`: the Ed25519 private key as PEM (`openssl genpkey -algorithm ed25519`) that signs `checksums.txt` into `checksums.txt.sig` |
-| `VULNETIX_RELEASE_PUBLIC_KEY` | variable | `release`: base64 of the raw 32-byte public key (`openssl pkey -in key.pem -pubout -outform DER \| tail -c 32 \| base64`) |
+| `VULNESIS_RELEASE_PUBLIC_KEY` | variable | `release`: base64 of the raw 32-byte public key (`openssl pkey -in key.pem -pubout -outform DER \| tail -c 32 \| base64`) |
 
 Signing follows the CLI's release. With the variable empty, `checksums.txt`
 is not signed. With it set, the secret must be set too, and
