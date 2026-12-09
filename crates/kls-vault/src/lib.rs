@@ -371,6 +371,11 @@ pub fn valid_env(s: &str) -> bool {
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
+/// Prefix of the variables the Vulnesis CLI and Belai read.
+pub const ENV_PREFIX: &str = "VULNESIS_";
+/// The prefix before the rename to Vulnesis. Nothing reads it; it stays reserved.
+pub const RETIRED_ENV_PREFIX: &str = "VULNETIX_";
+
 /// Names a generic env-var secret may not take: they would change how the
 /// node or its shell runs.
 pub fn reserved_env(name: &str) -> bool {
@@ -386,7 +391,14 @@ pub fn reserved_env(name: &str) -> bool {
         "TERM",
         "SSH_AUTH_SOCK",
     ];
-    const PREFIX: [&str; 5] = ["DYLD_", "BELAI_", "VULNETIX_", "KELEUSTES_", "LD_"];
+    const PREFIX: [&str; 6] = [
+        "DYLD_",
+        "BELAI_",
+        ENV_PREFIX,
+        RETIRED_ENV_PREFIX,
+        "KELEUSTES_",
+        "LD_",
+    ];
     EXACT.contains(&name) || PREFIX.iter().any(|p| name.starts_with(p))
 }
 
@@ -477,6 +489,7 @@ impl Vault {
             warning,
         };
         v.check_key().await?;
+        v.rename_retired_envs().await?;
         Ok(v)
     }
 
@@ -517,6 +530,59 @@ impl Vault {
             }
         }
         Ok(())
+    }
+
+    /// Moves keys filed under the variable names from before the rename to
+    /// Vulnesis (`VULNETIX_*`) to `VULNESIS_*`, once: nothing reads the old
+    /// names. The name is part of what a value is sealed with, so the value and
+    /// its retired versions are resealed. A key already held under the new name
+    /// wins, and the old one is left for the owner to delete.
+    async fn rename_retired_envs(&self) -> Result<()> {
+        for meta in self.store.vault_secrets().await? {
+            let Some(rest) = meta.env.strip_prefix(RETIRED_ENV_PREFIX) else {
+                continue;
+            };
+            let env = format!("{ENV_PREFIX}{rest}");
+            match self.rename_env(&meta.id, &env).await {
+                Ok(true) => {
+                    tracing::info!(secret = %meta.id, from = %meta.env, to = %env, "vault: key renamed")
+                }
+                Ok(false) => {
+                    tracing::warn!(secret = %meta.id, env = %meta.env, "vault: key not renamed, {env} is already held")
+                }
+                // One unreadable key must not lock the owner out of the rest.
+                Err(e) => {
+                    tracing::warn!(secret = %meta.id, env = %meta.env, "vault: key not renamed: {e:#}")
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn rename_env(&self, id: &str, env: &str) -> Result<bool> {
+        let s = self
+            .store
+            .vault_sealed(id)
+            .await?
+            .ok_or_else(|| anyhow!("no such secret"))?;
+        let aad = aad(id, &s.provider, env);
+        let (nonce, ciphertext) = self.seal_raw(self.open_sealed(&s)?.expose().as_bytes(), &aad)?;
+        let mut versions = Vec::new();
+        for v in self.store.vault_versions(id).await? {
+            let Some(sv) = self.store.vault_sealed_version(id, v.version).await? else {
+                continue;
+            };
+            let value = self.open_sealed(&SealedSecret {
+                nonce: sv.nonce,
+                ciphertext: sv.ciphertext,
+                ..s.clone()
+            })?;
+            let (n, ct) = self.seal_raw(value.expose().as_bytes(), &aad)?;
+            versions.push((v.version, n, ct));
+        }
+        self.store
+            .vault_rename_env(&s, env, (&nonce, &ciphertext), &versions)
+            .await
     }
 
     /// Where the master key came from.
@@ -1269,6 +1335,96 @@ mod tests {
         assert!(!v.versions(&m.id).await.unwrap()[1].sealed);
     }
 
+    async fn reopen(v: &Vault, d: &Path) -> Vault {
+        Vault::open(v.store().clone(), KeyBackend::File(d.join("vault.key")))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn retired_env_names_move_once_with_their_versions() {
+        let (v, d) = vault().await;
+        let (k1, k2) = ("vx-first-value-0123456789", "vx-second-value-9876543210");
+        let m = v
+            .put("vulnetix", "VULNETIX_API_KEY", "ci", SecretString::new(k1))
+            .await
+            .unwrap();
+        let grace = RotateOpts {
+            grace_ms: 3_600_000,
+            ..Default::default()
+        };
+        v.rotate_with(&m.id, SecretString::new(k2), &grace)
+            .await
+            .unwrap();
+
+        let v = reopen(&v, d.path()).await;
+        let list = v.list().await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(
+            (
+                list[0].id.as_str(),
+                list[0].env.as_str(),
+                list[0].label.as_str()
+            ),
+            (m.id.as_str(), "VULNESIS_API_KEY", "ci")
+        );
+        assert_eq!(v.get(&m.id).await.unwrap().unwrap().expose(), k2);
+        assert_eq!(v.verify(&m.id).await.unwrap().unwrap(), "");
+        // The retired value was resealed too, so a rollback still works.
+        v.rollback(&m.id, "owner").await.unwrap();
+        assert_eq!(v.get(&m.id).await.unwrap().unwrap().expose(), k1);
+
+        // A second open finds nothing to do.
+        let before = v.store().vault_sealed(&m.id).await.unwrap().unwrap();
+        let v = reopen(&v, d.path()).await;
+        assert!(before == v.store().vault_sealed(&m.id).await.unwrap().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_key_under_the_new_name_wins_over_the_retired_one() {
+        let (v, d) = vault().await;
+        let (old, new) = ("vx-old-value-0123456789", "vx-new-value-9876543210");
+        let a = v
+            .put("vulnetix", "VULNETIX_API_KEY", "", SecretString::new(old))
+            .await
+            .unwrap();
+        let b = v
+            .put("vulnetix", "VULNESIS_API_KEY", "", SecretString::new(new))
+            .await
+            .unwrap();
+        let v = reopen(&v, d.path()).await;
+        assert_eq!(v.get(&b.id).await.unwrap().unwrap().expose(), new);
+        assert_eq!(v.get(&a.id).await.unwrap().unwrap().expose(), old);
+        assert_eq!(v.list().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_or_raced_rename_changes_nothing() {
+        let (v, d) = vault().await;
+        let m = v
+            .put("vulnetix", "VULNETIX_ORG_ID", "", SecretString::new(KEY))
+            .await
+            .unwrap();
+        // The value changed after the rename read it: the rename is refused.
+        let stale = v.store().vault_sealed(&m.id).await.unwrap().unwrap();
+        v.rotate(&m.id, SecretString::new("vx-rotated-value-01234"))
+            .await
+            .unwrap();
+        assert!(
+            !v.store()
+                .vault_rename_env(&stale, "VULNESIS_ORG_ID", (&[0; 24], b"x"), &[])
+                .await
+                .unwrap()
+        );
+        let row = v.store().vault_sealed(&m.id).await.unwrap().unwrap();
+        assert_eq!(row.env, "VULNETIX_ORG_ID");
+        // The next open does the whole rename.
+        let v = reopen(&v, d.path()).await;
+        let got = v.get(&m.id).await.unwrap().unwrap();
+        assert_eq!(got.expose(), "vx-rotated-value-01234");
+        assert_eq!(v.list().await.unwrap()[0].env, "VULNESIS_ORG_ID");
+    }
+
     #[tokio::test]
     async fn connector_secrets_are_never_granted() {
         let (v, _d) = vault().await;
@@ -1329,6 +1485,8 @@ mod tests {
         assert!(
             reserved_env("PATH")
                 && reserved_env("BELAI_TOKEN")
+                && reserved_env("VULNESIS_API_KEY")
+                && reserved_env("VULNETIX_API_KEY")
                 && !reserved_env("GITHUB_MCP_TOKEN")
         );
     }

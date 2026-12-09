@@ -3222,7 +3222,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "kls-app"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3246,6 +3246,7 @@ dependencies = [
  "kls-scan",
  "kls-store",
  "kls-ui",
+ "kls-update",
  "notify-rust",
  "pem 3.0.6",
  "rcgen",
@@ -3262,9 +3263,10 @@ dependencies = [
 
 [[package]]
 name = "kls-broker"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "base64 0.22.1",
  "bytes",
@@ -3278,6 +3280,7 @@ dependencies = [
  "kls-llm-presets",
  "kls-proto",
  "kls-scan",
+ "kls-update",
  "libc",
  "pem 3.0.6",
  "prost",
@@ -3303,11 +3306,11 @@ dependencies = [
 
 [[package]]
 name = "kls-builtin"
-version = "0.4.0"
+version = "0.5.0"
 
 [[package]]
 name = "kls-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3322,6 +3325,7 @@ dependencies = [
  "kls-llm-presets",
  "kls-scan",
  "kls-store",
+ "kls-update",
  "kls-vault",
  "rand 0.9.5",
  "regex",
@@ -3339,7 +3343,7 @@ dependencies = [
 
 [[package]]
 name = "kls-engine"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3364,7 +3368,7 @@ dependencies = [
 
 [[package]]
 name = "kls-forge"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3403,14 +3407,14 @@ dependencies = [
 
 [[package]]
 name = "kls-github"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "kls-forge",
 ]
 
 [[package]]
 name = "kls-libsearch"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3438,7 +3442,7 @@ dependencies = [
 
 [[package]]
 name = "kls-llm-presets"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "kls-builtin",
@@ -3449,7 +3453,7 @@ dependencies = [
 
 [[package]]
 name = "kls-node"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3480,7 +3484,7 @@ dependencies = [
 
 [[package]]
 name = "kls-proto"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "prost",
  "tonic",
@@ -3490,7 +3494,7 @@ dependencies = [
 
 [[package]]
 name = "kls-readiness"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3514,7 +3518,7 @@ dependencies = [
 
 [[package]]
 name = "kls-recommend"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3535,7 +3539,7 @@ dependencies = [
 
 [[package]]
 name = "kls-router"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3555,7 +3559,7 @@ dependencies = [
 
 [[package]]
 name = "kls-scan"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3575,7 +3579,7 @@ dependencies = [
 
 [[package]]
 name = "kls-store"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "hex",
@@ -3591,7 +3595,7 @@ dependencies = [
 
 [[package]]
 name = "kls-ui"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -3609,6 +3613,7 @@ dependencies = [
  "kls-readiness",
  "kls-router",
  "kls-store",
+ "kls-update",
  "png",
  "serde_json",
  "similar",
@@ -3619,8 +3624,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "kls-update"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "hex",
+ "rand 0.9.5",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "kls-vault"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "chacha20poly1305",

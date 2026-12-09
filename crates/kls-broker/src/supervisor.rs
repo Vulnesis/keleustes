@@ -310,6 +310,8 @@ pub struct Supervisor {
     /// Set (under the `servers` lock) when the broker is going away, so a
     /// start that races the stop cannot leave a server behind.
     closed: AtomicBool,
+    /// Set while the broker waits to relaunch: new requests are turned away.
+    pub draining: AtomicBool,
     logs: LogHub,
     audit: Arc<Chain>,
     dirs: Dirs,
@@ -338,6 +340,7 @@ impl Supervisor {
         Arc::new(Supervisor {
             servers: Mutex::default(),
             closed: AtomicBool::new(false),
+            draining: AtomicBool::new(false),
             logs,
             audit,
             dirs,

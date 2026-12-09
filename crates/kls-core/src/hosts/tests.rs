@@ -85,6 +85,8 @@ fn params_for(kind: &str) -> Vec<(&'static str, &'static str)> {
         }
         "product_configure" => vec![("product", "package_firewall"), ("on", "npm")],
         "product_auth" => vec![("product", "cli")],
+        COMPONENT_UPDATE => vec![("component", "belai"), ("version", "v0.6.0")],
+        COMPONENT_RELAUNCH => vec![("component", "belai")],
         "config_set" => vec![("key", "agents.max_workers"), ("value", "2")],
         _ => vec![],
     }
@@ -1232,4 +1234,105 @@ fn telemetry_values_are_checked_before_they_leave() {
         ..Default::default()
     };
     assert!(sync.is_console() && !sync.is_click());
+}
+
+/// The narrow update right (docs/updates.md): admitted at the read gate with
+/// no typed name, and only from the updater or a click.
+#[tokio::test]
+async fn updates_pass_the_read_gate_and_only_from_the_updater_or_a_click() {
+    let t = setup("read").await;
+    for (kind, origin) in [
+        (COMPONENT_UPDATE, Origin::updates()),
+        (COMPONENT_UPDATE, Origin::fleet("updates")),
+        (COMPONENT_RELAUNCH, Origin::fleet("updates")),
+    ] {
+        let row = request_action(&t.core, req(kind, origin.clone()))
+            .await
+            .unwrap_or_else(|e| panic!("{kind} from {}: {e}", origin.label()));
+        assert_eq!(
+            (row.state.as_str(), row.class.as_str()),
+            ("queued", "update")
+        );
+    }
+    let from = |surface: &str, set: fn(&mut Origin)| {
+        let mut o = Origin::fleet("updates");
+        o.surface = surface.into();
+        set(&mut o);
+        o
+    };
+    for (kind, origin) in [
+        (COMPONENT_RELAUNCH, Origin::updates()),
+        (
+            COMPONENT_RELAUNCH,
+            from("plan:p1", |o| o.plan_id = "p1".into()),
+        ),
+        (
+            COMPONENT_UPDATE,
+            from("plan:p1", |o| o.plan_id = "p1".into()),
+        ),
+        (
+            COMPONENT_UPDATE,
+            from("workflow:w1", |o| o.workflow_id = "w1".into()),
+        ),
+        (COMPONENT_UPDATE, from("library.sync", |_| {})),
+        // The updater's origin opens nothing else.
+        ("inventory_refresh", Origin::updates()),
+        ("config_set", Origin::updates()),
+        ("belai_upgrade", Origin::updates()),
+        ("shell_exec", Origin::updates()),
+    ] {
+        let e = request_action(&t.core, req(kind, origin.clone()))
+            .await
+            .expect_err(&format!("{kind} from {}", origin.label()));
+        assert_eq!(refusal_of(&e).unwrap().code(), "not_console", "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn updates_respect_the_host_switch_and_the_gate() {
+    let t = setup("off").await;
+    let e = request_action(&t.core, req(COMPONENT_UPDATE, Origin::updates()))
+        .await
+        .unwrap_err();
+    assert_eq!(refusal_of(&e).unwrap().code(), "host_gate");
+    // A host with updates off, or older than them, does not list the kinds.
+    let mut inv = full_inventory("provision", true);
+    inv.manage
+        .host_actions
+        .retain(|k| class_of(k) != Some(Class::Update));
+    report_inventory(&t.core, NODE, &inv).await.unwrap();
+    for (kind, origin) in [
+        (COMPONENT_UPDATE, Origin::updates()),
+        (COMPONENT_RELAUNCH, Origin::fleet("updates")),
+    ] {
+        let e = request_action(&t.core, req(kind, origin))
+            .await
+            .unwrap_err();
+        assert_eq!(refusal_of(&e).unwrap().code(), "not_offered");
+    }
+}
+
+#[tokio::test]
+async fn an_update_names_a_known_component_and_a_stable_release() {
+    let t = setup("read").await;
+    for (component, version) in [
+        ("sensor", "v1.2.3"),
+        ("", "v1.2.3"),
+        ("belai", ""),
+        ("belai", "latest"),
+        ("belai", "1.2.3"),
+        ("belai", "v1.2"),
+        ("belai", "v1.2.3-rc.1"),
+        ("belai", "v1.2.3/../v0.0.1"),
+    ] {
+        let r = ActionRequest::new(NODE, COMPONENT_UPDATE, Origin::updates())
+            .param("component", component)
+            .param("version", version);
+        let e = request_action(&t.core, r).await.unwrap_err();
+        assert_eq!(
+            refusal_of(&e).unwrap().code(),
+            "invalid",
+            "{component} {version}"
+        );
+    }
 }

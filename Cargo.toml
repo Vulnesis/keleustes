@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.95"
@@ -25,6 +25,7 @@ kls-scan = { path = "crates/kls-scan" }
 kls-readiness = { path = "crates/kls-readiness" }
 kls-recommend = { path = "crates/kls-recommend" }
 kls-router = { path = "crates/kls-router" }
+kls-update = { path = "crates/kls-update" }
 
 anyhow = "1"
 thiserror = "2"

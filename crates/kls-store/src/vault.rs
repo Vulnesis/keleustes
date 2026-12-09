@@ -580,6 +580,53 @@ impl Store {
         Ok(res.rows_affected() == 1)
     }
 
+    /// Renames the variable of secret `s` to `env`, with its value and the
+    /// retired `versions` (version, nonce, ciphertext) resealed for that name,
+    /// in one transaction. False, with nothing changed, when the row is gone or
+    /// its value changed since `s` was read, or when `env` is already held.
+    pub async fn vault_rename_env(
+        &self,
+        s: &SealedSecret,
+        env: &str,
+        sealed: (&[u8], &[u8]),
+        versions: &[(i64, Vec<u8>, Vec<u8>)],
+    ) -> Result<bool> {
+        let mut tx = self.begin_write().await?;
+        let res = sqlx::query(self.sql(
+            "UPDATE vault_secrets SET env = ?, nonce = ?, ciphertext = ? \
+             WHERE id = ? AND env = ? AND nonce = ? AND NOT EXISTS \
+             (SELECT 1 FROM vault_secrets o WHERE o.provider = ? AND o.env = ?)",
+        ))
+        .bind(env)
+        .bind(sealed.0.to_vec())
+        .bind(sealed.1.to_vec())
+        .bind(&s.id)
+        .bind(&s.env)
+        .bind(s.nonce.clone())
+        .bind(&s.provider)
+        .bind(env)
+        .execute(&mut *tx)
+        .await?;
+        if res.rows_affected() != 1 {
+            return Ok(false);
+        }
+        for (version, nonce, ciphertext) in versions {
+            // A version shredded meanwhile stays shredded.
+            sqlx::query(self.sql(
+                "UPDATE vault_secret_versions SET nonce = ?, ciphertext = ? \
+                 WHERE secret_id = ? AND version = ? AND ciphertext IS NOT NULL",
+            ))
+            .bind(nonce.clone())
+            .bind(ciphertext.clone())
+            .bind(&s.id)
+            .bind(*version)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
     pub async fn vault_set_label(&self, id: &str, label: &str) -> Result<bool> {
         let res = sqlx::query(self.sql("UPDATE vault_secrets SET label = ? WHERE id = ?"))
             .bind(label)

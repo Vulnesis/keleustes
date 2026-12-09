@@ -254,6 +254,18 @@ async fn forward(
     handle(&p, method, uri.path(), &h, body).await
 }
 
+/// The answer while the broker waits to relaunch.
+fn relaunching() -> Response {
+    let mut r = oai_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "server_error",
+        "the broker is relaunching; try again shortly",
+    );
+    r.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
+    r
+}
+
 /// The whole pipeline, shared with the relay so both paths are identical.
 pub async fn handle(
     p: &Proxy,
@@ -308,6 +320,10 @@ pub async fn handle(
         );
     }
 
+    if p.sup.draining.load(Ordering::SeqCst) {
+        return relaunching();
+    }
+
     let mode_hdr = h.get(NONCE_MODE).and_then(|v| v.to_str().ok());
     let report = if mode_hdr.is_some() {
         let mode = Mode::from_header(mode_hdr);
@@ -354,11 +370,16 @@ pub async fn handle(
             );
         }
     };
-    server.stats.in_flight.fetch_add(1, Ordering::Relaxed);
+    server.stats.in_flight.fetch_add(1, Ordering::SeqCst);
     let slot = Slot {
         _permit: permit,
         server: server.clone(),
     };
+    // After counting itself: a relaunch either sees this request or has
+    // already closed the door on it.
+    if p.sup.draining.load(Ordering::SeqCst) {
+        return relaunching();
+    }
 
     let mut rb = p
         .client

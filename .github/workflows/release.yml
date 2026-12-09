@@ -244,7 +244,7 @@ jobs:
           cat checksums.txt
 
       # As in the CLI's release: checksums.txt is signed with the Ed25519 key
-      # whose public half is the VULNETIX_RELEASE_PUBLIC_KEY variable (base64
+      # whose public half is the VULNESIS_RELEASE_PUBLIC_KEY variable (base64
       # of the raw 32 bytes). install.sh pins the same public key and refuses a
       # release whose checksums.txt.sig is missing or does not verify, so the
       # pinned value must equal the variable: a mismatch, or a variable set
@@ -252,13 +252,13 @@ jobs:
       # secret is the private key as PEM (openssl genpkey -algorithm ed25519).
       - name: Sign checksums
         env:
-          RELEASE_PUBLIC_KEY: ${{ vars.VULNETIX_RELEASE_PUBLIC_KEY }}
+          RELEASE_PUBLIC_KEY: ${{ vars.VULNESIS_RELEASE_PUBLIC_KEY }}
           RELEASE_SIGNING_KEY: ${{ secrets.VULNETIX_RELEASE_SIGNING_KEY }}
         run: |
           set -euo pipefail
           PINNED=$(sed -n 's/^RELEASE_PUBLIC_KEY="\([^"]*\)"$/\1/p' install.sh)
           if [ "$PINNED" != "$RELEASE_PUBLIC_KEY" ]; then
-            echo "::error::install.sh pins RELEASE_PUBLIC_KEY=\"$PINNED\" but vars.VULNETIX_RELEASE_PUBLIC_KEY is \"$RELEASE_PUBLIC_KEY\"; installs would refuse this release" >&2
+            echo "::error::install.sh pins RELEASE_PUBLIC_KEY=\"$PINNED\" but vars.VULNESIS_RELEASE_PUBLIC_KEY is \"$RELEASE_PUBLIC_KEY\"; installs would refuse this release" >&2
             exit 1
           fi
           if [ -z "$RELEASE_PUBLIC_KEY" ]; then
@@ -266,7 +266,7 @@ jobs:
             exit 0
           fi
           if [ -z "$RELEASE_SIGNING_KEY" ]; then
-            echo "::error::VULNETIX_RELEASE_PUBLIC_KEY is set but the VULNETIX_RELEASE_SIGNING_KEY secret is not" >&2
+            echo "::error::VULNESIS_RELEASE_PUBLIC_KEY is set but the VULNETIX_RELEASE_SIGNING_KEY secret is not" >&2
             exit 1
           fi
           umask 077
@@ -335,6 +335,36 @@ jobs:
       version: ${{ needs.release.outputs.version }}
       release_id: ${{ needs.release.outputs.release_id }}
 
+  # `nix profile install github:Vulnesis/keleustes/release` follows this
+  # branch, so a profile upgrade builds the latest stable release and never an
+  # unreleased main. Forward only: a release of an older line leaves it alone.
+  # A failure here shows on the run but does not hold Homebrew and Scoop, which
+  # wait for the run to succeed.
+  nix-release-branch:
+    needs: release
+    if: ${{ !contains(needs.release.outputs.version, '-') }}
+    continue-on-error: true
+    runs-on: ${{ fromJSON(vars.RELEASE_RUNS_ON || '["self-hosted","Linux","X64","vulnesis-cf"]') }}
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.release.outputs.version }}
+          fetch-depth: 0
+
+      - name: Move the release branch to this version
+        run: |
+          set -euo pipefail
+          new=$(git rev-parse HEAD)
+          old=$(git ls-remote origin refs/heads/release | cut -f1)
+          if [ -n "$old" ] && ! git merge-base --is-ancestor "$old" "$new"; then
+            echo "::notice::the release branch ($old) is not behind $new; left where it is"
+            exit 0
+          fi
+          git push origin "$new:refs/heads/release"
+
   # Publish the release to the Transparency Exchange API, as belai's release
   # does. Homebrew and Scoop are not updated from here: Vulnesis/homebrew-tap
   # and Vulnesis/scoop-bucket follow the published releases with their own
@@ -349,8 +379,8 @@ jobs:
       contents: write
       id-token: write
     env:
-      VULNETIX_ORG_ID: ${{ secrets.VULNETIX_ORG_ID }}
-      VULNETIX_API_KEY: ${{ secrets.VULNETIX_API_KEY }}
+      VULNETIX_ORG_ID: ${{ secrets.VULNESIS_ORG_ID }}
+      VULNETIX_API_KEY: ${{ secrets.VULNESIS_API_KEY }}
       # Pinned, as in belai's release: a CLI regression must not stop
       # releases publishing with no way to roll back short of a CLI release.
       CLI_VERSION: v0.1.0
@@ -358,7 +388,7 @@ jobs:
       - name: Require the Vulnetix credentials
         run: |
           if [ -z "$VULNETIX_ORG_ID" ] || [ -z "$VULNETIX_API_KEY" ]; then
-            echo "::error::VULNETIX_ORG_ID and VULNETIX_API_KEY are not set for this repository; nothing can be published to TEA"
+            echo "::error::VULNESIS_ORG_ID and VULNESIS_API_KEY are not set for this repository; nothing can be published to TEA"
             exit 1
           fi
 

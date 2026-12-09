@@ -549,11 +549,26 @@ pub static SECTIONS: &[Section] = &[
                 .hint("Mon-Fri 23:00-01:00")
                 .help("Schedule and event triggers are held inside it and fire on release."),
             f(crate::belai::bootstrap::keys::AUTO_INSTALL, "Install belai when missing", Kind::Bool, "true")
-                .help("At start, install belai and the Vulnesis CLI if either is missing: with Homebrew or Scoop when Keleustes came from one, else the checked GitHub release. An installed binary is never replaced. Off also stops the model broker's download."),
+                .help("At start, install belai and the Vulnesis CLI if either is missing: with Homebrew or Scoop when Keleustes came from one, else the checked GitHub release. Newer versions come under Updates. Off also stops the model broker's download."),
             f(crate::belai::bootstrap::keys::RC_AUTOSTART, "Start belai rc on this machine", Kind::Bool, "true")
                 .help("At start, run belai rc on this machine, joining it to this Keleustes first when it has no node profile. Uses the options last launched from Fleet. A profile joined elsewhere or revoked is left alone."),
             f(crate::llm::bootstrap::keys::AUTOSTART, "Set up the model broker on this machine", Kind::Bool, "true")
                 .help("At start, install kls-broker if it is missing, join it to this Keleustes and run it as your service. It loads no model on its own. One you stopped, or that is joined elsewhere, is left alone. Linux and macOS."),
+        ],
+    },
+    Section {
+        id: "updates",
+        title: "Updates",
+        desc: "Keleustes, its model broker, belai and the Vulnesis CLI update through the channel each was installed from. A running program changes only when you relaunch it.",
+        fields: &[
+            f(crate::updates::keys::AUTO_INSTALL, "Install updates on this machine", Kind::Bool, "true")
+                .help("With Homebrew, Scoop or Nix when a program came from one, else the signed GitHub release. Off: new versions are only shown."),
+            f(crate::updates::keys::HOSTS, "Update joined hosts", Kind::Bool, "true")
+                .help("belai, the CLI and brokers on other machines. A host can refuse with belai rc --keleustes-updates=false."),
+            f(crate::updates::keys::CHECK_HOURS, "Check every", Kind::Int, "6")
+                .unit("hours").range(1.0, 168.0),
+            f(crate::updates::keys::HEADLESS, "Install when headless", Kind::Bool, "false")
+                .help("A Keleustes running with --headless only reports updates unless this is on."),
         ],
     },
     Section {
@@ -861,6 +876,7 @@ pub fn notify_allows(level: &str, kind: &str) -> bool {
             | "credit.exhausted"
     );
     let hold_or_budget = kind.starts_with("budget.")
+        || kind == crate::updates::kinds::READY
         || kind == "credit.low"
         || matches!(kind, "run.held" | "factory.refused" | "run.notify")
         || kind == "run.failed";

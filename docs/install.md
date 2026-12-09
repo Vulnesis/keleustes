@@ -14,6 +14,9 @@ Every release on GitHub carries one binary per platform, `install.sh`,
 
 Homebrew, Scoop and the installer all install these same binaries.
 
+Once installed, Keleustes updates itself through the same channel
+([updates.md](updates.md)).
+
 ## Shell installer (Linux, macOS)
 
 ```sh
@@ -42,7 +45,7 @@ What it checks, in order:
 1. The download is complete (size against the server's `Content-Length`).
 2. `checksums.txt` is signed by the release key. `install.sh` pins the
    Ed25519 public key (`RELEASE_PUBLIC_KEY`, the same value as the
-   repository variable `VULNETIX_RELEASE_PUBLIC_KEY`), as the CLI embeds
+   repository variable `VULNESIS_RELEASE_PUBLIC_KEY`), as the CLI embeds
    it in the sensor. With a key pinned, a missing or bad
    `checksums.txt.sig` stops the install. The check needs `openssl` with
    Ed25519 (OpenSSL 3 or newer; the LibreSSL in macOS cannot). Without
@@ -165,8 +168,8 @@ is missing, by the channel Keleustes came from: `brew install
 vulnesis/tap/belai vulnesis/tap/vulnesis` for a Homebrew install (or any
 machine with brew), `scoop install vulnesis/belai vulnesis/vulnesis` for
 Scoop, otherwise the GitHub release binary, checked against the release's
-`checksums.txt` and saved beside `keleustes` (or in `~/.local/bin`). An
-installed binary is never replaced. It then starts `belai rc --detach`,
+`checksums.txt` and saved beside `keleustes` (or in `~/.local/bin`). Later
+versions come as [updates](updates.md). It then starts `belai rc --detach`,
 first joining this machine as a node when belai has no profile here. A
 belai joined to another Keleustes, or a revoked node, is left alone. Each
 install and start is in the audit ledger, and the output of every command
@@ -218,8 +221,17 @@ secret until it has run or the tokens have expired.
 
 ```sh
 nix run github:Vulnesis/keleustes                  # try it
-nix profile install github:Vulnesis/keleustes      # install
+nix profile install github:Vulnesis/keleustes/release   # install, following releases
 nix develop github:Vulnesis/keleustes              # toolchain, protoc, GTK for `cargo build`
+```
+
+The `release` branch is moved to each stable release, and Keleustes updates a
+profile entry that follows it. An entry without `/release` follows `main`,
+which would build unreleased code, so it is left alone. To switch:
+
+```sh
+nix profile remove keleustes
+nix profile install github:Vulnesis/keleustes/release
 ```
 
 The flake has `packages.<system>.keleustes` (also `default`),
@@ -317,6 +329,13 @@ into the new one (refusing a backend that already holds a key), then opens the
 database with the new backend and checks the sealed key check before it
 reports success. The old copy is left in place for you to remove.
 
+Keys stored under `VULNETIX_*` names (the CLI sign-in that Keleustes lends to a
+host) move to `VULNESIS_*` the first time v0.5.0 opens the vault, together with
+any earlier values still inside their rotation grace. If a `VULNESIS_*` key is
+already there, it is the one used, and the old one stays listed until you delete
+it. Keleustes reads only the new names. Opening the same database with an older
+Keleustes afterwards finds no CLI sign-in to lend.
+
 ## From source
 
 ```sh
@@ -384,15 +403,17 @@ Linux, `~/Library/Application Support/is.vulnes.keleustes` on macOS,
    release run succeeded, and never to an older version. A release candidate
    (`-rc.N`) is a GitHub pre-release, so the channels stay where they are. The
    entry has to exist in the tap and bucket before it is followed.
+5. The `nix-release-branch` job moves the `release` branch forward to a stable
+   version's commit, which Nix profiles follow.
 
 ### Secrets and variables
 
 | Name | Kind | Used by |
 |---|---|---|
-| `VULNETIX_ORG_ID` | secret | `publish-tea`: the organisation the TEA release is published under |
-| `VULNETIX_API_KEY` | secret | `publish-tea`: the CLI's credentials for that organisation |
+| `VULNESIS_ORG_ID` | secret | `publish-tea`: the organisation the TEA release is published under |
+| `VULNESIS_API_KEY` | secret | `publish-tea`: the CLI's credentials for that organisation |
 | `VULNETIX_RELEASE_SIGNING_KEY` | secret | `release`: the Ed25519 private key as PEM (`openssl genpkey -algorithm ed25519`) that signs `checksums.txt` into `checksums.txt.sig` |
-| `VULNETIX_RELEASE_PUBLIC_KEY` | variable | `release`: base64 of the raw 32-byte public key (`openssl pkey -in key.pem -pubout -outform DER \| tail -c 32 \| base64`) |
+| `VULNESIS_RELEASE_PUBLIC_KEY` | variable | `release`: base64 of the raw 32-byte public key (`openssl pkey -in key.pem -pubout -outform DER \| tail -c 32 \| base64`) |
 
 Signing follows the CLI's release. With the variable empty, `checksums.txt`
 is not signed. With it set, the secret must be set too, and

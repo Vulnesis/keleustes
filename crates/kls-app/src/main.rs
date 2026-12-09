@@ -22,10 +22,12 @@ mod llm_cmd;
 mod mcp_cmd;
 mod menu_entry;
 mod readiness_cmd;
+mod relaunch;
 mod route_cmd;
 mod satellite;
 mod startup;
 mod tray;
+mod update_cmd;
 mod vault_cmd;
 mod webhooks_cmd;
 
@@ -151,6 +153,12 @@ enum Cmd {
     Llm {
         #[command(subcommand)]
         cmd: llm_cmd::LlmCmd,
+    },
+    /// New versions of Keleustes, its broker, belai and the Vulnesis CLI on
+    /// this machine: status, check, install.
+    Update {
+        #[command(subcommand)]
+        cmd: update_cmd::UpdateCmd,
     },
     /// The vault master key's backend: status, keygen, migrate-backend.
     Vault {
@@ -386,6 +394,7 @@ fn kind_of(cmd: &Cmd) -> (String, bool) {
         Cmd::Route { cmd } => (sub("route"), cmd.mutating()),
         Cmd::Credit { cmd } => (sub("credit"), cmd.mutating()),
         Cmd::Llm { .. } => (sub("llm"), false),
+        Cmd::Update { cmd } => (cmd.kind().into(), cmd.mutating()),
         Cmd::Vault { .. } => (sub("vault"), false),
         Cmd::Contract { .. } => ("contract".into(), false),
         Cmd::InstallDesktop { .. } => ("install-desktop".into(), true),
@@ -404,6 +413,7 @@ async fn run_verb(cmd: &Cmd, core: &Core, hub: &kls_node::Hub, ctx: &ax::Ctx) ->
         Cmd::Webhooks { cmd } => webhooks_cmd::run(core, cmd, ctx).await,
         Cmd::Route { cmd } => route_cmd::run(core, cmd, ctx).await,
         Cmd::Credit { cmd } => route_cmd::run_credit(core, cmd, ctx).await,
+        Cmd::Update { cmd } => update_cmd::run(core, cmd, ctx).await,
         Cmd::Join { token, replace } => satellite::join(core, token.clone(), *replace, ctx).await,
         Cmd::Token {
             cmd:
@@ -566,6 +576,11 @@ fn data_dir(cli: &Cli) -> Result<PathBuf> {
 }
 
 fn main() -> Result<()> {
+    // Where this binary is, before an update can move it.
+    let _ = kls_update::own_exe();
+    if let Some(r) = relaunch::helper(std::env::args_os().skip(1)) {
+        return r;
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -802,6 +817,12 @@ fn main() -> Result<()> {
         });
     }
 
+    // New versions of the programs on this machine (docs/updates.md).
+    {
+        let _g = rt.enter();
+        kls_core::updates::start(&core, cli.headless);
+    }
+
     if cli.headless {
         tracing::info!(data = %data.display(), "running headless; Ctrl-C to stop");
         rt.block_on(async {
@@ -825,9 +846,12 @@ fn main() -> Result<()> {
         }
         desktop::start_notifications(core.clone(), links_tx.clone());
     });
+    let args = relaunch::args(std::env::args_os().skip(1), open_url.as_deref());
     if let Some(url) = open_url.filter(|u| !u.is_empty()) {
         let _ = links_tx.send(url);
     }
+    let relaunch = relaunch::Request::default();
+    let asked = relaunch.clone();
     let handle = rt.handle().clone();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -879,10 +903,21 @@ fn main() -> Result<()> {
                 active: tray.is_some(),
                 quitting: false,
                 tray,
+                relaunch: asked,
             }))
         }),
     );
     desktop::stop_listening(&data);
+    let next = relaunch.lock().unwrap().take();
+    if let Some(exe) = next {
+        relaunch::stop(rt, stop_tx, server);
+        if let Err(e) = relaunch::next(&data, &exe, &args) {
+            tracing::error!("relaunch: {e:#}");
+            std::process::exit(1);
+        }
+        // Not a return: what is left to drop expects the runtime just stopped.
+        std::process::exit(0);
+    }
     let _ = stop_tx.send(());
     result.map_err(|e| anyhow::anyhow!("window: {e}"))
 }

@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 kls-core.workspace = true
+kls-update.workspace = true
 kls-store.workspace = true
 kls-llm-presets.workspace = true
 kls-node.workspace = true

@@ -13,6 +13,7 @@ path = "src/main.rs"
 kls-proto.workspace = true
 kls-llm-presets.workspace = true
 kls-scan.workspace = true
+kls-update.workspace = true
 anyhow.workspace = true
 tokio = { workspace = true, features = ["process", "io-util"] }
 tokio-stream.workspace = true
@@ -46,4 +47,5 @@ regex.workspace = true
 clap.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 tempfile.workspace = true

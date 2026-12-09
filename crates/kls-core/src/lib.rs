@@ -40,6 +40,7 @@ pub mod repo_profile;
 pub mod selfops;
 pub mod sessions;
 pub mod sweeps;
+pub mod updates;
 pub mod vault;
 
 pub use gateway::{DispatchSpec, JobNeeds, JobOutcome, NodeGateway};
