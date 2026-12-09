@@ -23,6 +23,7 @@ pub mod fleet;
 pub mod forge;
 pub mod initdraft;
 pub mod knowledge;
+pub mod launch;
 pub mod library;
 pub mod plan;
 pub mod review;

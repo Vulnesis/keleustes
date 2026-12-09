@@ -205,6 +205,11 @@ How results are found, folded and ranked is not configurable.
 
 ## Set up a broker
 
+On the machine Keleustes runs on, the broker is set up when the window opens
+([install.md](install.md#the-model-broker)). For another machine, **Fleet → Add
+node → Remote host** gives one command that installs, joins and starts it, with
+belai or alone. Step by step:
+
 1. On the model machine:
 
    ```sh
@@ -226,10 +231,10 @@ How results are found, folded and ranked is not configurable.
 
 Two shortcuts skip the copying:
 
-- **This machine.** When `kls-broker` is installed beside `keleustes` (Homebrew
-  and Nix install both) or on PATH, the Add broker panel offers **Install on
-  this machine**. It runs `kls-broker join` with the token on stdin, then
-  `kls-broker service install`.
+- **This machine.** The Add broker panel offers **Install on this machine**,
+  and **Fleet → Add node → This host** does the same with a choice of address.
+  Keleustes downloads `kls-broker` if it is missing, runs `kls-broker join` with
+  a token it makes itself on stdin, then `kls-broker service install`.
 - **A belai host.** On a host joined with `--keleustes-manage=provision`, the
   host's Products list has **Model broker** → **Install**. The host downloads
   the `kls-broker` asset of the version you pin (this server's by default),

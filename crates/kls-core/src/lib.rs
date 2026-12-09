@@ -320,3 +320,18 @@ mod tests {
         assert_eq!(core.store().recent_events(5).await.unwrap().len(), 1);
     }
 }
+
+#[cfg(all(test, unix))]
+pub(crate) mod testing {
+    /// An executable script. Another process writes it: a test that forks
+    /// meanwhile would inherit our open file, and the script could not run
+    /// ("text file busy").
+    pub fn script(path: &std::path::Path, text: &str) {
+        let wrote = std::process::Command::new("sh")
+            .args(["-c", r#"printf %s "$2" > "$1" && chmod 755 "$1""#, "sh"])
+            .arg(path)
+            .arg(text)
+            .status();
+        assert!(wrote.unwrap().success());
+    }
+}

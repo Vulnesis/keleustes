@@ -75,11 +75,14 @@ each through the method it was installed with. You choose when to relaunch:
 
 ## Quick start
 
-1. Run `keleustes`. It installs belai and the Vulnesis CLI if they are missing,
-   joins this machine as the first host and serves others on port 7443.
+1. Run `keleustes`. It installs belai, the Vulnesis CLI and the model broker if
+   they are missing, joins this machine as the first host and serves others on
+   port 7443. **Fleet → Add node → This host** changes the options they run with.
 2. Open **Sessions → New session**, pick an agent and a folder, and write a prompt.
 
-**Add another host.** Choose **Fleet → Add node** or run
+**Add another host.** Choose **Fleet → Add node → Remote host**, set the
+options, choose **Create token** and paste the copied command on that host. It
+installs, joins and starts belai, the model broker or both. By hand, run
 `keleustes token new --label build-box`, then on that host:
 
 ```sh

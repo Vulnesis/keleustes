@@ -549,9 +549,11 @@ pub static SECTIONS: &[Section] = &[
                 .hint("Mon-Fri 23:00-01:00")
                 .help("Schedule and event triggers are held inside it and fire on release."),
             f(crate::belai::bootstrap::keys::AUTO_INSTALL, "Install belai when missing", Kind::Bool, "true")
-                .help("At start, install belai and the Vulnesis CLI if either is missing: with Homebrew or Scoop when Keleustes came from one, else the checked GitHub release. Newer versions come under Updates."),
+                .help("At start, install belai and the Vulnesis CLI if either is missing: with Homebrew or Scoop when Keleustes came from one, else the checked GitHub release. Newer versions come under Updates. Off also stops the model broker's download."),
             f(crate::belai::bootstrap::keys::RC_AUTOSTART, "Start belai rc on this machine", Kind::Bool, "true")
-                .help("At start, run belai rc on this machine, joining it to this Keleustes first when it has no node profile. A profile joined elsewhere or revoked is left alone."),
+                .help("At start, run belai rc on this machine, joining it to this Keleustes first when it has no node profile. Uses the options last launched from Fleet. A profile joined elsewhere or revoked is left alone."),
+            f(crate::llm::bootstrap::keys::AUTOSTART, "Set up the model broker on this machine", Kind::Bool, "true")
+                .help("At start, install kls-broker if it is missing, join it to this Keleustes and run it as your service. It loads no model on its own. One you stopped, or that is joined elsewhere, is left alone. Linux and macOS."),
         ],
     },
     Section {

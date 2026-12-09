@@ -13,7 +13,9 @@ use crate::loader::Loader;
 use crate::model::{Model, Notice};
 use crate::theme::{palette, primary_button};
 use egui::RichText;
+use kls_core::belai::launch;
 use kls_core::hosts::Origin;
+use kls_core::llm::bootstrap as local_broker;
 use kls_core::llm::models::{self, ModelCard};
 use kls_core::llm::providers::{self, ProviderInput};
 use kls_core::llm::rollout;
@@ -95,8 +97,6 @@ pub struct Screen {
     wizard: Wizard,
     minted: Arc<Mutex<Option<(String, i64)>>>,
     key_once: Arc<Mutex<Option<(String, String)>>>,
-    /// What "Install on this machine" reported (Ok text or an error).
-    local: Arc<Mutex<Option<Result<String, String>>>>,
     library: Library,
     flow: flow::Flow,
     /// The broker on this machine, if one is installed.
@@ -178,7 +178,6 @@ impl Screen {
             },
             minted: Arc::default(),
             key_once: Arc::default(),
-            local: Arc::default(),
             library: Library::default(),
             flow: flow::Flow::default(),
             here: Loader::new(model, &["node.", "host.action.finished"], |_| power::here()),
@@ -248,8 +247,16 @@ impl Screen {
             true,
             |ui| done = kit::ghost_button(ui, "Done").clicked(),
             |ui| {
-                ui.label("On the GPU host, install kls-broker (`install.sh --broker`, or Homebrew with keleustes), then paste this token into `kls-broker join` and install its service.");
-                let cmd = format!("echo {token} | kls-broker join && kls-broker service install");
+                ui.label("Run this on the GPU host. It installs kls-broker, joins it and starts its service. Fleet → Add node has more options.");
+                let opts = launch::RemoteOptions {
+                    belai: false,
+                    ..Default::default()
+                };
+                let tokens = launch::Tokens {
+                    broker: Some(&token),
+                    ..Default::default()
+                };
+                let cmd = launch::remote_command(&opts, tokens);
                 ui.horizontal_wrapped(|ui| {
                     ui.add(
                         egui::Label::new(kit::mono(&cmd, 12.0, p.text))
@@ -260,40 +267,24 @@ impl Screen {
                         ui.ctx().copy_text(cmd.clone());
                     }
                 });
-                // "This machine": the kls-broker installed beside keleustes.
-                if let Some(exe) = kls_core::llm::local::find() {
+                // "This machine" needs no token from here: the launch makes its own.
+                let here = local_broker::status();
+                if here.phase != local_broker::Phase::Unsupported {
+                    let busy = here.phase == local_broker::Phase::Working;
                     ui.horizontal_wrapped(|ui| {
-                        if kit::ghost_button(
-                            ui,
-                            &icons::label(icons::DOWNLOAD_SIMPLE, "Install on this machine"),
-                        )
-                        .on_hover_text(exe.display().to_string())
-                        .clicked()
-                        {
-                            let out = self.local.clone();
-                            let token = token.clone();
-                            *out.lock().unwrap() = Some(Ok("joining…".into()));
-                            model.act(move |_m| async move {
-                                let r = tokio::task::spawn_blocking(move || {
-                                    kls_core::llm::local::enroll(&exe, &token)
-                                })
-                                .await
-                                .map_err(|e| anyhow::anyhow!("{e}"))
-                                .and_then(|r| r);
-                                *out.lock().unwrap() = Some(r.map_err(|e| format!("{e:#}")));
+                        let b = icons::label(icons::DOWNLOAD_SIMPLE, "Install on this machine");
+                        if kit::ghost_button(ui, &b).clicked() && !busy {
+                            model.act(|m| async move {
+                                let o = local_broker::saved_options(m.core()).await;
+                                local_broker::launch(m.core(), &m.hub, &o).await?;
                                 Ok(None)
                             });
                         }
-                        match self.local.lock().unwrap().as_ref() {
-                            Some(Ok(t)) => {
-                                ui.label(RichText::new(t).size(12.0).color(p.muted));
-                            }
-                            Some(Err(e)) => {
-                                ui.colored_label(ui.visuals().error_fg_color, e);
-                            }
-                            None => {}
-                        }
                     });
+                    crate::fleet::broker_state(ui, &here);
+                    if here.elsewhere {
+                        ui.label("Fleet → Add node → This host can take it over.");
+                    }
                 }
                 ui.label(
                     RichText::new(format!("single use · expires {}", fmt::when(exp)))

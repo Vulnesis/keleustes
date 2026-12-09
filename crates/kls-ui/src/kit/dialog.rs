@@ -164,9 +164,30 @@ impl Parts<'_> {
         self.ui
     }
 
+    /// What stays in view above the body while that scrolls.
+    pub fn pinned<R>(&mut self, add: impl FnOnce(&mut Ui) -> R) -> R {
+        let r = Frame::new()
+            .inner_margin(Margin {
+                left: 22,
+                right: 22,
+                top: 14,
+                bottom: 4,
+            })
+            .show(self.ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = GAP;
+                add(ui)
+            });
+        self.max_body = (self.max_body - r.response.rect.height()).max(120.0);
+        r.inner
+    }
+
     pub fn body<R>(&mut self, add: impl FnOnce(&mut Ui) -> R) -> R {
         egui::ScrollArea::vertical()
             .max_height(self.max_body)
+            // Its full height at once. egui otherwise grows it 64px a frame,
+            // and the footer slides away from the pointer.
+            .min_scrolled_height(self.max_body)
             .auto_shrink([false, true])
             .show(self.ui, |ui| {
                 Frame::new()

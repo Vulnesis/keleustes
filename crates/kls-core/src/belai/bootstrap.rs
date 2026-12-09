@@ -20,7 +20,8 @@
 //!    live daemon, `belai rc --detach`. With no profile at all, a single-use
 //!    join token is minted and redeemed locally (`belai connect <token>`)
 //!    first. A profile paired with another server, or a revoked one, is left
-//!    alone: the owner decides.
+//!    alone: the owner decides. The options last launched from Fleet
+//!    ([`keys::RC_OPTIONS`]) are passed on; only [`launch`] restarts a live rc.
 //!
 //! Every command runs from an argv (no shell); its output goes to
 //! `<data>/belai-bootstrap.log`. Installs and rc starts are audited
@@ -33,6 +34,7 @@
 //! The planning functions are pure; the machine is behind [`Sys`] so tests
 //! drive every branch with a fake.
 
+use super::launch::{self, RcOptions};
 use crate::Core;
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -51,6 +53,9 @@ pub mod keys {
     /// Start `belai rc` on this machine, joining it first when it has no
     /// profile (default on).
     pub const RC_AUTOSTART: &str = "belai.rc_autostart";
+    /// The `belai rc` options last launched from Fleet (JSON
+    /// [`RcOptions`](super::RcOptions)). Unset: belai's own defaults.
+    pub const RC_OPTIONS: &str = "belai.rc_options";
 }
 
 /// The oldest belai Keleustes fully drives: harness adverts on every link,
@@ -68,7 +73,7 @@ const MIN_ASSET: usize = 1024;
 const MAX_LINE: usize = 300;
 const QUICK: Duration = Duration::from_secs(60);
 const INSTALL: Duration = Duration::from_secs(20 * 60);
-const SCOOP_BUCKET: &str = "https://github.com/Vulnesis/scoop-bucket";
+pub(super) const SCOOP_BUCKET: &str = "https://github.com/Vulnesis/scoop-bucket";
 
 /// The two binaries Keleustes looks after.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +81,22 @@ pub enum Tool {
     Belai,
     /// The Vulnesis CLI (`vulnesis`; `vulnetix` before the rename).
     Cli,
+}
+
+/// The release names of Rust's `std::env::consts` `os` and `arch`.
+pub(crate) fn platform(os: &str, arch: &str) -> Option<(&'static str, &'static str)> {
+    let os = match os {
+        "linux" => "linux",
+        "macos" => "darwin",
+        "windows" => "windows",
+        _ => return None,
+    };
+    let arch = match arch {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        _ => return None,
+    };
+    Some((os, arch))
 }
 
 impl Tool {
@@ -127,17 +148,7 @@ impl Tool {
 
     /// The release asset for `os`/`arch` (Rust's `std::env::consts` names).
     pub fn asset(self, os: &str, arch: &str) -> Option<String> {
-        let os = match os {
-            "linux" => "linux",
-            "macos" => "darwin",
-            "windows" => "windows",
-            _ => return None,
-        };
-        let arch = match arch {
-            "x86_64" => "amd64",
-            "aarch64" => "arm64",
-            _ => return None,
-        };
+        let (os, arch) = platform(os, arch)?;
         let ext = if os == "windows" { ".exe" } else { "" };
         Some(match self {
             Tool::Belai => format!("belai-bert-guardrails-{os}-{arch}{ext}"),
@@ -598,6 +609,8 @@ pub trait Sys: Send + Sync {
     async fn fetch(&self, url: &str, max: usize) -> Result<Option<Vec<u8>>>;
     /// Writes `bytes` to `dest` atomically (temp file + rename), mode 0755.
     fn install(&self, dest: &Path, bytes: &[u8]) -> Result<()>;
+    /// Makes a directory and its parents; one that is there is fine.
+    fn make_dir(&self, p: &Path) -> Result<()>;
 }
 
 /// Mints a single-use join token for this server (kls-node's hub).
@@ -605,6 +618,8 @@ pub trait Sys: Send + Sync {
 pub trait JoinMinter: Send + Sync {
     /// (token id, token text). The text is a secret: never log it.
     async fn mint_join(&self, label: &str) -> Result<(String, String)>;
+    /// The same for a model broker on this machine.
+    async fn mint_broker_join(&self, label: &str) -> Result<(String, String)>;
 }
 
 fn path_of(sys: &dyn Sys, env: &Env, tool: Tool) -> Option<PathBuf> {
@@ -743,19 +758,21 @@ pub enum Trigger {
     Startup,
     /// The owner pressed Install or Start: runs whatever the settings say.
     Owner,
+    /// The owner launched it with options: as `Owner`, and a live rc restarts.
+    Launch,
 }
 
 impl Trigger {
     fn actor(self) -> (&'static str, &'static str) {
         match self {
             Trigger::Startup => ("keleustes", "system"),
-            Trigger::Owner => ("owner", "user"),
+            Trigger::Owner | Trigger::Launch => ("owner", "user"),
         }
     }
 }
 
 /// A boolean setting, default on.
-async fn setting_on(core: &Core, key: &str) -> bool {
+pub(crate) async fn setting_on(core: &Core, key: &str) -> bool {
     match core.store().setting(key).await {
         Ok(Some(raw)) => crate::audit::config::field(key)
             .map(|f| crate::audit::config::decode(f, &raw))
@@ -766,6 +783,17 @@ async fn setting_on(core: &Core, key: &str) -> bool {
 }
 
 async fn audit(core: &Core, trigger: Trigger, kind: &str, msg: String, payload: Value) {
+    audit_tool(core, trigger, "belai", kind, msg, payload).await
+}
+
+pub(crate) async fn audit_tool(
+    core: &Core,
+    trigger: Trigger,
+    tool: &str,
+    kind: &str,
+    msg: String,
+    payload: Value,
+) {
     let (actor, actor_kind) = trigger.actor();
     let r = core
         .audit_record(LedgerDraft {
@@ -773,7 +801,7 @@ async fn audit(core: &Core, trigger: Trigger, kind: &str, msg: String, payload: 
             actor: actor.into(),
             actor_kind: actor_kind.into(),
             msg,
-            subject: json!({ "tool": "belai" }),
+            subject: json!({ "tool": tool }),
             payload,
             origin: "factory".into(),
             ..Default::default()
@@ -808,18 +836,102 @@ pub async fn local_node_id(core: &Core) -> Option<String> {
 /// Runs the bootstrap on this machine once (a second call while one runs
 /// returns at once). Never fails: the outcome is in [`status`].
 pub async fn run(core: &Core, minter: &dyn JoinMinter, trigger: Trigger) {
-    struct Release;
-    impl Drop for Release {
-        fn drop(&mut self) {
-            RUNNING.store(false, AtomicOrdering::SeqCst);
-        }
-    }
-    if RUNNING.swap(true, AtomicOrdering::SeqCst) {
+    let Some(_claim) = Claim::take(&RUNNING) else {
         return;
-    }
-    let _release = Release;
+    };
     let sys = RealSys::new(core.data_dir());
     run_with(core, &sys, minter, trigger, shared()).await;
+}
+
+/// One run at a time: held while it lasts.
+pub(crate) struct Claim(&'static AtomicBool);
+
+impl Claim {
+    pub(crate) fn take(flag: &'static AtomicBool) -> Option<Self> {
+        (!flag.swap(true, AtomicOrdering::SeqCst)).then_some(Self(flag))
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.0.store(false, AtomicOrdering::SeqCst);
+    }
+}
+
+/// The options last launched here, None before the first launch.
+pub async fn saved_options(core: &Core) -> Option<RcOptions> {
+    let raw = core.store().setting(keys::RC_OPTIONS).await.ok()??;
+    serde_json::from_str(&raw)
+        .inspect_err(|e| tracing::warn!("{}: {e}", keys::RC_OPTIONS))
+        .ok()
+}
+
+/// Asks whether belai rc runs on this machine and changes nothing.
+pub async fn check(core: &Core) {
+    let Some(_claim) = Claim::take(&RUNNING) else {
+        return;
+    };
+    check_with(&RealSys::new(core.data_dir()), shared()).await;
+}
+
+async fn check_with(sys: &dyn Sys, st: &Mutex<BootstrapStatus>) {
+    let env = sys.env();
+    let belai = find(sys, &env, Tool::Belai).await;
+    let live = match &belai.path {
+        Some(p) => sys
+            .run(&[s(p), "rc".into(), "--status".into()], QUICK)
+            .await
+            .is_ok_and(|r| r.ok()),
+        None => false,
+    };
+    set(st, |s| {
+        s.belai = found_text(&belai);
+        s.rc_running = live;
+        if live {
+            s.phase = Phase::Done;
+            s.message = "belai rc is running".into();
+            s.manual.clear();
+        } else if s.phase != Phase::Failed {
+            // Why the last launch failed stays in view.
+            s.phase = Phase::Idle;
+            s.message = match belai.path {
+                Some(_) => "belai rc is not running",
+                None => "belai is not installed",
+            }
+            .into();
+        }
+    });
+}
+
+/// Launches belai on this machine with `opts`, restarting a live rc, and
+/// keeps them for later starts once it runs. An error is about the request;
+/// how the launch went is in [`status`].
+pub async fn launch(core: &Core, minter: &dyn JoinMinter, opts: &RcOptions) -> Result<()> {
+    let Some(_claim) = Claim::take(&RUNNING) else {
+        bail!("belai is already being set up on this machine");
+    };
+    let sys = RealSys::new(core.data_dir());
+    launch_with(core, &sys, minter, opts, shared()).await
+}
+
+async fn launch_with(
+    core: &Core,
+    sys: &dyn Sys,
+    minter: &dyn JoinMinter,
+    opts: &RcOptions,
+    st: &Mutex<BootstrapStatus>,
+) -> Result<()> {
+    let opts = opts
+        .resolved(sys.env().home.as_deref())
+        .map_err(|e| anyhow!(e))?;
+    run_opts(core, sys, minter, Trigger::Launch, &opts, st).await;
+    let done = st.lock().unwrap_or_else(|e| e.into_inner()).phase == Phase::Done;
+    if done {
+        core.store()
+            .set_setting(keys::RC_OPTIONS, &serde_json::to_string(&opts)?)
+            .await?;
+    }
+    Ok(())
 }
 
 /// [`run`] on an injected machine and status.
@@ -830,8 +942,32 @@ pub async fn run_with(
     trigger: Trigger,
     st: &Mutex<BootstrapStatus>,
 ) {
+    let mut opts = saved_options(core).await.unwrap_or_default();
+    // belai refuses to start at all over one directory that is gone.
+    let mut gone = Vec::new();
+    opts.dirs.retain(|d| {
+        let there = Path::new(d).is_dir();
+        if !there {
+            gone.push(format!("{d} is gone, so belai does not offer it"));
+        }
+        there
+    });
+    run_opts(core, sys, minter, trigger, &opts, st).await;
+    if !gone.is_empty() {
+        set(st, |s| s.notes.extend(gone));
+    }
+}
+
+async fn run_opts(
+    core: &Core,
+    sys: &dyn Sys,
+    minter: &dyn JoinMinter,
+    trigger: Trigger,
+    opts: &RcOptions,
+    st: &Mutex<BootstrapStatus>,
+) {
     let (auto_install, rc_autostart) = match trigger {
-        Trigger::Owner => (true, true),
+        Trigger::Owner | Trigger::Launch => (true, true),
         Trigger::Startup => (
             setting_on(core, keys::AUTO_INSTALL).await,
             setting_on(core, keys::RC_AUTOSTART).await,
@@ -944,7 +1080,7 @@ pub async fn run_with(
         });
         return;
     }
-    start_rc(core, sys, &env, minter, trigger, &belai_path, st).await;
+    start_rc(core, sys, &env, minter, trigger, &belai_path, opts, st).await;
 }
 
 fn s_path(p: &Path) -> String {
@@ -967,6 +1103,33 @@ fn fail(st: &Mutex<BootstrapStatus>, message: String, manual: Vec<String>) {
     });
 }
 
+/// Downloads `asset` from the release at `base`, checks it and writes it to
+/// `dest`. Returns its `sha256  asset` line.
+pub(crate) async fn install_asset(
+    sys: &dyn Sys,
+    what: &str,
+    base: &str,
+    asset: &str,
+    dest: &Path,
+) -> Result<String> {
+    let bin = sys
+        .fetch(&format!("{base}/{asset}"), MAX_ASSET)
+        .await?
+        .ok_or_else(|| anyhow!("{what} has no {asset} release asset"))?;
+    let sums = sys
+        .fetch(&format!("{base}/checksums.txt"), MAX_CHECKSUMS)
+        .await?
+        .ok_or_else(|| anyhow!("could not fetch checksums.txt, refusing to install"))?;
+    let sums = String::from_utf8(sums).context("checksums.txt is not text")?;
+    let sig = sys
+        .fetch(&format!("{base}/checksums.txt.sig"), MAX_CHECKSUMS)
+        .await?
+        .map(|b| String::from_utf8_lossy(&b).into_owned());
+    let sha = verify_release(asset, &bin, &sums, sig.as_deref(), RELEASE_PUBLIC_KEY)?;
+    sys.install(dest, &bin)?;
+    Ok(format!("{sha}  {asset}"))
+}
+
 /// Runs the plan's steps in order; returns `asset sha256` lines for the
 /// release channel.
 async fn apply(sys: &dyn Sys, plan: &Plan) -> Result<Vec<String>> {
@@ -985,28 +1148,17 @@ async fn apply(sys: &dyn Sys, plan: &Plan) -> Result<Vec<String>> {
                 asset,
                 dest,
             } => {
-                let bin = sys
-                    .fetch(&format!("{base}/{asset}"), MAX_ASSET)
-                    .await?
-                    .ok_or_else(|| anyhow!("{} has no {asset} release asset", tool.bin()))?;
-                let sums = sys
-                    .fetch(&format!("{base}/checksums.txt"), MAX_CHECKSUMS)
-                    .await?
-                    .ok_or_else(|| anyhow!("could not fetch checksums.txt, refusing to install"))?;
-                let sums = String::from_utf8(sums).context("checksums.txt is not text")?;
-                let sig = sys
-                    .fetch(&format!("{base}/checksums.txt.sig"), MAX_CHECKSUMS)
-                    .await?
-                    .map(|b| String::from_utf8_lossy(&b).into_owned());
-                let sha = verify_release(asset, &bin, &sums, sig.as_deref(), RELEASE_PUBLIC_KEY)?;
-                sys.install(dest, &bin)?;
-                hashes.push(format!("{sha}  {asset}"));
+                hashes.push(install_asset(sys, tool.bin(), base, asset, dest).await?);
             }
         }
     }
     Ok(hashes)
 }
 
+/// belai's preflight when it trusts no project and got no `--dir`.
+const NO_DIRS: &str = "no directory to offer";
+
+#[allow(clippy::too_many_arguments)]
 async fn start_rc(
     core: &Core,
     sys: &dyn Sys,
@@ -1014,10 +1166,17 @@ async fn start_rc(
     minter: &dyn JoinMinter,
     trigger: Trigger,
     belai: &Path,
+    opts: &RcOptions,
     st: &Mutex<BootstrapStatus>,
 ) {
     let b = s(belai);
-    let rc_cmd = format!("{} rc --detach", s_path(belai));
+    let mut args = opts.args();
+    let rc_cmd = |args: &[String]| {
+        std::iter::once(format!("{} rc --detach", s_path(belai)))
+            .chain(args.iter().map(|a| launch::sh_quote(a)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
     let server_id = core.server_id().await.unwrap_or_default();
     let mut connected = None;
     match read_profile(sys, env, &server_id) {
@@ -1098,7 +1257,7 @@ async fn start_rc(
         .run(&[b.clone(), "rc".into(), "--status".into()], QUICK)
         .await
         .unwrap_or_default();
-    if status.ok() {
+    if status.ok() && trigger != Trigger::Launch {
         set(st, |s| {
             s.phase = Phase::Done;
             s.message = "belai rc is running".into();
@@ -1110,14 +1269,50 @@ async fn start_rc(
     set(st, |s| {
         s.phase = Phase::StartingRc;
         s.message = "Starting belai rc…".into();
+        s.rc_running = status.ok();
     });
-    let ran = sys
-        .run(&[b, "rc".into(), "--detach".into()], QUICK)
-        .await
-        .unwrap_or_else(|e| Ran {
+    if status.ok() {
+        let ran = sys
+            .run(&[b.clone(), "rc".into(), "--stop".into()], QUICK)
+            .await
+            .unwrap_or_default();
+        if !ran.ok() {
+            fail(
+                st,
+                format!("belai rc did not stop: {}", ran.last_line()),
+                vec![format!("{} rc --stop", s_path(belai)), rc_cmd(&args)],
+            );
+            return;
+        }
+        set(st, |s| s.rc_running = false);
+    }
+    let detach = async |args: &[String]| {
+        let mut argv = vec![b.clone(), "rc".into(), "--detach".into()];
+        argv.extend(args.iter().cloned());
+        sys.run(&argv, QUICK).await.unwrap_or_else(|e| Ran {
             code: None,
             out: format!("{e:#}"),
-        });
+        })
+    };
+    let mut ran = detach(&args).await;
+    // A host where belai trusts no project yet: give it an empty folder of its
+    // own. belai trusts it from then on, so this happens once.
+    let mut made = None;
+    if !ran.ok()
+        && opts.dirs.is_empty()
+        && ran.out.contains(NO_DIRS)
+        && let Some(home) = &env.home
+    {
+        let dir = home.join(launch::WORKSPACE.trim_start_matches("~/"));
+        match sys.make_dir(&dir) {
+            Ok(()) => {
+                args.extend(["--dir".into(), s(&dir)]);
+                ran = detach(&args).await;
+                made = Some(dir);
+            }
+            Err(e) => ran.out = format!("cannot make {}: {e:#}", dir.display()),
+        }
+    }
     let ok = ran.ok();
     audit(
         core,
@@ -1127,7 +1322,7 @@ async fn start_rc(
             "belai.rc_autostart started belai rc: {}",
             if ok { "ok" } else { "failed" }
         ),
-        json!({ "step": "rc", "outcome": if ok { "ok" } else { "failed" },
+        json!({ "step": "rc", "args": args, "restarted": status.ok(), "outcome": if ok { "ok" } else { "failed" },
                 "joined": connected, "error": (!ok).then(|| ran.last_line()) }),
     )
     .await;
@@ -1137,12 +1332,18 @@ async fn start_rc(
             s.message = "belai rc started".into();
             s.manual.clear();
             s.rc_running = true;
+            s.notes.extend(made.map(|d| {
+                format!(
+                    "belai had no project to offer here, so it has {}",
+                    d.display()
+                )
+            }));
         });
     } else {
         fail(
             st,
             format!("belai rc did not start: {}", ran.last_line()),
-            vec![rc_cmd],
+            vec![rc_cmd(&args)],
         );
     }
 }
@@ -1263,6 +1464,9 @@ fn belai_dir(home: &Path) -> PathBuf {
 
 #[async_trait]
 impl Sys for RealSys {
+    fn make_dir(&self, p: &Path) -> Result<()> {
+        Ok(std::fs::create_dir_all(p)?)
+    }
     fn env(&self) -> Env {
         let exe = kls_update::own_exe();
         let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })

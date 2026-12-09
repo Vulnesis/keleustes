@@ -20,6 +20,10 @@ struct State {
     rc_live: bool,
     scoop_buckets: String,
     connect_fails: bool,
+    rc_fails: bool,
+    /// belai trusts nothing here yet.
+    no_projects: bool,
+    made: Vec<PathBuf>,
 }
 
 struct Fake {
@@ -54,6 +58,10 @@ impl Fake {
 
 #[async_trait]
 impl Sys for Fake {
+    fn make_dir(&self, p: &Path) -> Result<()> {
+        self.st.lock().unwrap().made.push(p.to_path_buf());
+        Ok(())
+    }
     fn env(&self) -> Env {
         self.env.clone()
     }
@@ -114,7 +122,25 @@ impl Sys for Fake {
                 code: Some(if st.rc_live { 0 } else { 1 }),
                 out: String::new(),
             },
-            ["rc", "--detach"] => {
+            ["rc", "--stop"] => {
+                st.rc_live = false;
+                ok("stopped belai rc (pid 42)")
+            }
+            ["rc", "--detach", ..] if st.rc_live => Ran {
+                code: Some(1),
+                out: "belai rc is already running".into(),
+            },
+            ["rc", "--detach", rest @ ..] if st.no_projects && !rest.contains(&"--dir") => Ran {
+                code: Some(1),
+                out: "  ✗ Directories  no directory to offer: nothing is trusted yet\n\
+                      belai rc did not start"
+                    .into(),
+            },
+            ["rc", "--detach", ..] if st.rc_fails => Ran {
+                code: Some(2),
+                out: "belai rc: refused".into(),
+            },
+            ["rc", "--detach", ..] => {
                 st.rc_live = true;
                 ok("started belai rc (pid 42)")
             }
@@ -142,6 +168,9 @@ impl JoinMinter for Minter {
     async fn mint_join(&self, _label: &str) -> Result<(String, String)> {
         *self.0.lock().unwrap() += 1;
         Ok(("tok-1".into(), "kls1.secret".into()))
+    }
+    async fn mint_broker_join(&self, _label: &str) -> Result<(String, String)> {
+        unreachable!("belai never joins as a broker")
     }
 }
 
@@ -752,4 +781,112 @@ fn belai_home_follows_the_rename() {
     assert_eq!(belai_dir(d.path()), old);
     std::fs::create_dir_all(&new).unwrap();
     assert_eq!(belai_dir(d.path()), new);
+}
+
+#[tokio::test]
+async fn a_launch_restarts_rc_and_later_starts_keep_its_options() {
+    let (core, d) = core().await;
+    let fake = paired(Fake::new(linux()), true);
+    let minter = Minter(StdMutex::new(0));
+    let st = Mutex::default();
+    let dir = d.path().join("src");
+    std::fs::create_dir(&dir).unwrap();
+    let opts = RcOptions {
+        dirs: vec![dir.to_string_lossy().into_owned()],
+        ..RcOptions::this_host()
+    };
+    launch_with(&core, &fake, &minter, &opts, &st)
+        .await
+        .unwrap();
+    assert_eq!(st.lock().unwrap().phase, Phase::Done);
+    let want = format!(
+        "/u/bin/belai rc --detach --dir {} --keleustes-manage provision",
+        dir.display()
+    );
+    let runs = fake.runs();
+    assert_eq!(
+        runs[runs.len() - 2..],
+        ["/u/bin/belai rc --stop".to_string(), want.clone()]
+    );
+    assert_eq!(saved_options(&core).await, Some(opts));
+
+    // The next app start uses them, and leaves a live rc alone.
+    let n = fake.runs().len();
+    run_with(&core, &fake, &minter, Trigger::Startup, &st).await;
+    assert!(!fake.runs()[n..].iter().any(|r| r.contains("--detach")));
+    fake.st.lock().unwrap().rc_live = false;
+    run_with(&core, &fake, &minter, Trigger::Startup, &st).await;
+    assert_eq!(fake.runs().last(), Some(&want));
+
+    // A directory removed since does not keep belai from starting.
+    std::fs::remove_dir(&dir).unwrap();
+    fake.st.lock().unwrap().rc_live = false;
+    run_with(&core, &fake, &minter, Trigger::Startup, &st).await;
+    assert_eq!(
+        fake.runs().last().unwrap(),
+        "/u/bin/belai rc --detach --keleustes-manage provision"
+    );
+    assert!(st.lock().unwrap().notes[0].contains("is gone"));
+}
+
+#[tokio::test]
+async fn a_host_with_no_projects_gets_a_folder() {
+    let (core, _d) = core().await;
+    let fake = paired(Fake::new(linux()), false).with(|st| st.no_projects = true);
+    let minter = Minter(StdMutex::new(0));
+    let st = Mutex::default();
+    run_with(&core, &fake, &minter, Trigger::Startup, &st).await;
+    let dir = fake.env.home.clone().unwrap().join("keleustes-work");
+    assert_eq!(fake.st.lock().unwrap().made, std::slice::from_ref(&dir));
+    assert_eq!(
+        fake.runs().last().unwrap(),
+        &format!("/u/bin/belai rc --detach --dir {}", dir.display())
+    );
+    let s = st.lock().unwrap().clone();
+    assert_eq!((s.phase, s.rc_running), (Phase::Done, true));
+    assert!(s.notes.iter().any(|n| n.contains("keleustes-work")));
+}
+
+#[tokio::test]
+async fn a_look_only_asks_belai() {
+    let fake = paired(Fake::new(linux()), true);
+    let st = Mutex::default();
+    check_with(&fake, &st).await;
+    assert!(st.lock().unwrap().rc_running);
+    fake.st.lock().unwrap().rc_live = false;
+    check_with(&fake, &st).await;
+    let s = st.lock().unwrap().clone();
+    assert_eq!((s.phase, s.rc_running), (Phase::Idle, false));
+    assert!(
+        fake.runs()
+            .iter()
+            .all(|r| r.ends_with("--version") || r.ends_with("rc --status"))
+    );
+}
+
+#[tokio::test]
+async fn a_failed_launch_keeps_the_earlier_options() {
+    let (core, _d) = core().await;
+    let fake = paired(Fake::new(linux()), false).with(|st| st.rc_fails = true);
+    let minter = Minter(StdMutex::new(0));
+    let st = Mutex::default();
+    let opts = RcOptions::this_host();
+    launch_with(&core, &fake, &minter, &opts, &st)
+        .await
+        .unwrap();
+    let s = st.lock().unwrap().clone();
+    assert_eq!(s.phase, Phase::Failed);
+    assert_eq!(
+        s.manual,
+        ["/u/bin/belai rc --detach --keleustes-manage provision"]
+    );
+    assert_eq!(saved_options(&core).await, None);
+
+    let n = fake.runs().len();
+    let bad = RcOptions {
+        dirs: vec!["/no/such/dir".into()],
+        ..opts
+    };
+    assert!(launch_with(&core, &fake, &minter, &bad, &st).await.is_err());
+    assert_eq!(fake.runs().len(), n, "nothing ran");
 }
