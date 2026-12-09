@@ -14,6 +14,9 @@ Every release on GitHub carries one binary per platform, `install.sh`,
 
 Homebrew, Scoop and the installer all install these same binaries.
 
+Once installed, Keleustes updates itself through the same channel
+([updates.md](updates.md)).
+
 ## Shell installer (Linux, macOS)
 
 ```sh
@@ -165,8 +168,8 @@ is missing, by the channel Keleustes came from: `brew install
 vulnesis/tap/belai vulnesis/tap/vulnesis` for a Homebrew install (or any
 machine with brew), `scoop install vulnesis/belai vulnesis/vulnesis` for
 Scoop, otherwise the GitHub release binary, checked against the release's
-`checksums.txt` and saved beside `keleustes` (or in `~/.local/bin`). An
-installed binary is never replaced. It then starts `belai rc --detach`,
+`checksums.txt` and saved beside `keleustes` (or in `~/.local/bin`). Later
+versions come as [updates](updates.md). It then starts `belai rc --detach`,
 first joining this machine as a node when belai has no profile here. A
 belai joined to another Keleustes, or a revoked node, is left alone. Each
 install and start is in the audit ledger, and the output of every command
@@ -183,8 +186,17 @@ keleustes config belai.rc_autostart false
 
 ```sh
 nix run github:Vulnesis/keleustes                  # try it
-nix profile install github:Vulnesis/keleustes      # install
+nix profile install github:Vulnesis/keleustes/release   # install, following releases
 nix develop github:Vulnesis/keleustes              # toolchain, protoc, GTK for `cargo build`
+```
+
+The `release` branch is moved to each stable release, and Keleustes updates a
+profile entry that follows it. An entry without `/release` follows `main`,
+which would build unreleased code, so it is left alone. To switch:
+
+```sh
+nix profile remove keleustes
+nix profile install github:Vulnesis/keleustes/release
 ```
 
 The flake has `packages.<system>.keleustes` (also `default`),
@@ -356,6 +368,8 @@ Linux, `~/Library/Application Support/is.vulnes.keleustes` on macOS,
    release run succeeded, and never to an older version. A release candidate
    (`-rc.N`) is a GitHub pre-release, so the channels stay where they are. The
    entry has to exist in the tap and bucket before it is followed.
+5. The `nix-release-branch` job moves the `release` branch forward to a stable
+   version's commit, which Nix profiles follow.
 
 ### Secrets and variables
 

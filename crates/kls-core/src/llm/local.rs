@@ -17,10 +17,7 @@ pub fn find() -> Option<PathBuf> {
     if cfg!(windows) {
         return None;
     }
-    let beside = std::env::current_exe()
-        .ok()
-        .and_then(|e| e.canonicalize().ok())
-        .and_then(|e| e.parent().map(|d| d.join(BIN)));
+    let beside = kls_update::own_exe().and_then(|e| e.parent().map(|d| d.join(BIN)));
     if let Some(p) = beside.filter(|p| p.is_file()) {
         return Some(p);
     }
@@ -96,6 +93,13 @@ pub fn status(exe: &Path) -> Result<Local> {
 /// the next start loads nothing.
 pub fn stop(exe: &Path) -> Result<()> {
     run(exe, &["service", "stop", "--forget"]).map(|_| ())
+}
+
+/// Stops and starts its service on the binary installed now. Its models load
+/// again.
+pub fn restart(exe: &Path) -> Result<()> {
+    run(exe, &["service", "stop"])?;
+    start(exe)
 }
 
 pub fn start(exe: &Path) -> Result<()> {

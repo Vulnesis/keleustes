@@ -263,11 +263,7 @@ impl Gates {
             return GateState::Disabled("Offline".into());
         }
         let have = self.level.unwrap_or(Level::Off);
-        let need = match class {
-            Class::Read => Level::Read,
-            Class::Config => Level::Config,
-            Class::Provision | Class::Shell => Level::Provision,
-        };
+        let need = class.needs_level();
         if have < need {
             return GateState::Disabled(format!("Host gate: {}", have.as_str()));
         }

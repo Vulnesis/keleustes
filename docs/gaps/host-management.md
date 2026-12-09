@@ -736,6 +736,7 @@ New `ProjectPrefs` wildcard keys:
 | Class | Kinds | Host gate (`manage_level`) | Keleustes confirmation |
 |---|---|---|---|
 | read | `inventory_refresh`, `product_probe`, `config_get`, `preflight`, `log_tail` | ≥ read | none; audited |
+| update | `component_update`, `component_relaunch` (docs/updates.md) | ≥ read, and the host's `--keleustes-updates` (on by default) | none: an update comes from the owner's updater or a click, a relaunch only from a click; the host takes a newer, verified release from its own install channel and nothing else |
 | config | `config_set`, `project_prefs_set`, `repo_trust`, `repo_untrust`, `worktree_drop`, `session_prune`, `agents_set` (HM-6) | ≥ config | dialog with the preview diff and a `Save` click |
 | provision | `product_install`, `product_upgrade`, `product_uninstall`, `product_configure`, `product_auth`, `belai_upgrade`, `rc_restart`, `repo_clone` | provision | host-side dry run, then a preview, then the host name typed to confirm; `preview_sha256` must match |
 | shell | `shell_exec` (HM-15) | provision + `--keleustes-shell` | typed confirmation per command; argv shown in full; 60 s cap; output ≤ 64 KiB; off by default |

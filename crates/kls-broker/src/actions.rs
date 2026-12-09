@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -28,6 +28,8 @@ use crate::{Broker, Download};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Class {
     Read,
+    /// The broker's own version (`update.rs`).
+    Update,
     Config,
     Provision,
 }
@@ -36,6 +38,7 @@ impl Class {
     pub fn as_str(self) -> &'static str {
         match self {
             Class::Read => "read",
+            Class::Update => "update",
             Class::Config => "config",
             Class::Provision => "provision",
         }
@@ -43,7 +46,9 @@ impl Class {
 }
 
 /// The closed list. Keleustes's `hosts::KINDS` carries the same entries.
-pub const KINDS: [(&str, Class); 12] = [
+pub const KINDS: [(&str, Class); 14] = [
+    (crate::update::UPDATE, Class::Update),
+    (crate::update::RELAUNCH, Class::Update),
     ("card_fetch", Class::Read),
     ("log_bundle", Class::Read),
     ("model_remove", Class::Config),
@@ -204,8 +209,17 @@ pub async fn run(b: Arc<Broker>, a: pb::HostAction, tx: mpsc::Sender<pb::HostAct
     if let Some(t) = &token {
         b.logs.redact(t);
     }
+    // A relaunch waits for pulls and installs.
+    let work = class == Class::Provision || a.kind == crate::update::UPDATE;
+    if work {
+        b.working.fetch_add(1, Ordering::SeqCst);
+    }
     let res = dispatch(&b, &a, class, token.clone(), &mut up).await;
+    if work {
+        b.working.fetch_sub(1, Ordering::SeqCst);
+    }
     let quit = a.kind == "broker_stop" && !a.dry_run;
+    let relaunch = a.kind == crate::update::RELAUNCH && !a.dry_run && res.is_ok();
     if let Some(t) = &token {
         b.logs.unredact(t);
     }
@@ -257,6 +271,10 @@ pub async fn run(b: Arc<Broker>, a: pb::HostAction, tx: mpsc::Sender<pb::HostAct
         tokio::time::sleep(LAST_WORDS).await;
         b.quit.notify_one();
     }
+    if relaunch {
+        tokio::time::sleep(LAST_WORDS).await;
+        b.relaunch.notify_one();
+    }
 }
 
 /// Stops every server and forgets them, so a later start of the broker does
@@ -294,6 +312,8 @@ async fn dispatch(
     up: &mut Updater,
 ) -> Result<Done> {
     match a.kind.as_str() {
+        crate::update::UPDATE => crate::update::update(b, a).await,
+        crate::update::RELAUNCH => crate::update::relaunch(b, a).await,
         "card_fetch" => {
             let repo = param(a, "repo");
             let rev = download::checked_revision(param(a, "revision"))?;

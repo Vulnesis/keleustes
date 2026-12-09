@@ -3246,6 +3246,7 @@ dependencies = [
  "kls-scan",
  "kls-store",
  "kls-ui",
+ "kls-update",
  "notify-rust",
  "pem 3.0.6",
  "rcgen",
@@ -3265,6 +3266,7 @@ name = "kls-broker"
 version = "0.5.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "base64 0.22.1",
  "bytes",
@@ -3278,6 +3280,7 @@ dependencies = [
  "kls-llm-presets",
  "kls-proto",
  "kls-scan",
+ "kls-update",
  "libc",
  "pem 3.0.6",
  "prost",
@@ -3322,6 +3325,7 @@ dependencies = [
  "kls-llm-presets",
  "kls-scan",
  "kls-store",
+ "kls-update",
  "kls-vault",
  "rand 0.9.5",
  "regex",
@@ -3609,6 +3613,7 @@ dependencies = [
  "kls-readiness",
  "kls-router",
  "kls-store",
+ "kls-update",
  "png",
  "serde_json",
  "similar",
@@ -3616,6 +3621,25 @@ dependencies = [
  "tokio",
  "tracing",
  "vt100",
+]
+
+[[package]]
+name = "kls-update"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "hex",
+ "rand 0.9.5",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

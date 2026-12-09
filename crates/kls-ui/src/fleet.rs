@@ -24,6 +24,7 @@ pub struct Fleet {
     rename: Option<(String, String)>,
     /// Node policy and requests waiting for approval (WP-I); built on first draw.
     cross: Option<crate::loader::Loader<CrossHost>>,
+    updates: Option<crate::fleet_updates::Updates>,
     new_schedule: Option<ScheduleForm>,
     /// The library install being prepared: (node, item id), and a pending
     /// confirm for a hook or MCP server.
@@ -320,7 +321,13 @@ impl Fleet {
         self.minted = None;
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, model: &Model, snap: &Snapshot) {
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        model: &Model,
+        snap: &Snapshot,
+        relaunch: &crate::relaunch::Relaunch,
+    ) {
         // An open host view replaces the list (screens/host.rs).
         if crate::screens::host::show(ui, model, snap) {
             return;
@@ -338,6 +345,11 @@ impl Fleet {
             self.add_panel(ui, model, snap);
             ui.add_space(18.0);
         }
+
+        self.updates
+            .get_or_insert_with(|| crate::fleet_updates::Updates::new(model))
+            .here(ui, model, relaunch);
+        ui.add_space(18.0);
 
         self.cross_ui(ui, model, snap);
 
@@ -372,7 +384,7 @@ impl Fleet {
         self.rename_dialog(ui.ctx(), model, snap);
     }
 
-    fn table(&mut self, ui: &mut egui::Ui, _model: &Model, snap: &Snapshot) {
+    fn table(&mut self, ui: &mut egui::Ui, model: &Model, snap: &Snapshot) {
         let ctx = ui.ctx().clone();
         let now = kls_store::now_ms();
         let p = palette(ui.ctx());
@@ -388,12 +400,13 @@ impl Fleet {
                         .column(Column::auto().at_least(90.0))
                         .column(Column::auto().at_least(120.0))
                         .column(Column::auto().at_least(160.0))
+                        .column(Column::auto().at_least(60.0))
+                        .column(Column::auto().at_least(150.0))
                         .column(Column::auto().at_least(70.0))
-                        .column(Column::auto().at_least(80.0))
                         // Only a column that cannot be dragged follows the page width.
                         .column(
                             Column::remainder()
-                                .at_least(140.0)
+                                .at_least(90.0)
                                 .clip(true)
                                 .resizable(false),
                         )
@@ -403,7 +416,8 @@ impl Fleet {
                                 "Status",
                                 "Name",
                                 "Host",
-                                "belai",
+                                "Version",
+                                "Update",
                                 "Last seen",
                                 "Capabilities",
                                 "",
@@ -455,7 +469,18 @@ impl Fleet {
                                     });
                                     row.col(|ui| {
                                         kit::rule(ui);
-                                        ui.label(kit::mono(&n.host.belai_version, 12.0, p.text));
+                                        let v = &n.host.belai_version;
+                                        let v = v.strip_prefix("kls-broker ").unwrap_or(v);
+                                        ui.label(kit::mono(v, 12.0, p.text))
+                                            .on_hover_text(&n.host.belai_version);
+                                    });
+                                    row.col(|ui| {
+                                        kit::rule(ui);
+                                        if let Some(u) = &self.updates
+                                            && n.revoked_at.is_none()
+                                        {
+                                            ui.horizontal(|ui| u.cell(ui, model, &n.id, is_online));
+                                        }
                                     });
                                     row.col(|ui| {
                                         kit::rule(ui);

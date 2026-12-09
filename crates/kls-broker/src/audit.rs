@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 pub const CANONICAL_VERSION: &str = "belai-audit-v1";
 
 /// The broker's event kinds (scope "host").
-pub const KINDS: [&str; 12] = [
+pub const KINDS: [&str; 14] = [
     "broker.started",
     "broker.card_fetched",
     "broker.model_pulled",
@@ -32,6 +32,8 @@ pub const KINDS: [&str; 12] = [
     "broker.auth_refused",
     "broker.nonce_tampered",
     "broker.key_rotated",
+    "broker.updated",
+    "broker.relaunched",
 ];
 
 /// Data keys an event may carry.

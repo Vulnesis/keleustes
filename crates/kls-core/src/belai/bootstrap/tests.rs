@@ -1,6 +1,8 @@
 //! Bootstrap planning and the run, on a fake machine.
 
 use super::*;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use std::collections::HashMap;
 use std::sync::Mutex as StdMutex;
 

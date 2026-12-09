@@ -459,6 +459,11 @@ pub fn event_note(ev: &kls_store::Event) -> Option<Note> {
             s("reason"),
             "keleustes://budgets".into(),
         ),
+        kls_core::updates::kinds::READY => (
+            format!("{} {} is ready", s("label"), s("version")),
+            "Relaunch it to use the new version.".into(),
+            "keleustes://fleet".into(),
+        ),
         "factory.mode" => (
             match s("mode").as_str() {
                 "pause" => "Factory paused",

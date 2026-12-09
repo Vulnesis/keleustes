@@ -14,6 +14,9 @@ pub const UNIT: &str = "kls-broker.service";
 /// The launchd label.
 pub const LABEL: &str = "is.vulnes.kls-broker";
 
+/// Where the proxy listens unless told otherwise.
+pub const LISTEN: &str = "127.0.0.1:18090";
+
 /// Where the service stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -167,6 +170,19 @@ impl Manager<'_> {
             ),
             _ => None,
         }
+    }
+
+    /// The address the installed service listens on, so installing again
+    /// after an upgrade keeps it.
+    pub fn listen(&self) -> Option<String> {
+        let text = std::fs::read_to_string(self.file()?).ok()?;
+        let after = text.split_once("--listen")?.1;
+        // `--listen ADDR` in the unit, the next <string> in the agent.
+        let addr = match self.os {
+            "linux" => after.split_whitespace().next()?,
+            _ => after.split_once("<string>")?.1.split_once('<')?.0,
+        };
+        plain_listen(addr).is_ok().then(|| addr.to_string())
     }
 
     fn domain(&self) -> String {
@@ -443,6 +459,26 @@ mod tests {
             m.start().unwrap();
             m.stop().unwrap();
             assert_eq!(*fake.0.lock().unwrap(), want);
+        }
+    }
+
+    #[test]
+    fn a_reinstall_can_keep_the_address() {
+        for os in ["linux", "macos"] {
+            let d = tempfile::tempdir().unwrap();
+            let fake = Fake(Mutex::new(Vec::new()), true);
+            let m = Manager {
+                os,
+                home: d.path().to_path_buf(),
+                uid: 501,
+                run: &fake,
+            };
+            assert_eq!(m.listen(), None);
+            for a in ["0.0.0.0:9000", "[::1]:9001"] {
+                m.install(Path::new("/x/kls-broker"), Path::new("/d"), a)
+                    .unwrap();
+                assert_eq!(m.listen().as_deref(), Some(a), "{os}");
+            }
         }
     }
 

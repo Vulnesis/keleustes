@@ -39,6 +39,7 @@ pub struct Model {
     pub snap: Arc<Mutex<Snapshot>>,
     notices: Arc<Mutex<Vec<Notice>>>,
     nav: Arc<Mutex<Option<NavRequest>>>,
+    relaunch: Arc<Mutex<Option<std::path::PathBuf>>>,
     ctx: egui::Context,
 }
 
@@ -52,6 +53,7 @@ impl Model {
             snap: Arc::default(),
             notices: Arc::default(),
             nav: Arc::default(),
+            relaunch: Arc::default(),
             ctx,
         };
         m.start();
@@ -113,6 +115,16 @@ impl Model {
     pub fn go(&self, screen: crate::Screen, focus: Option<String>) {
         *self.nav.lock().unwrap() = Some((screen, focus));
         self.ctx.request_repaint();
+    }
+
+    /// Asks the app to close and start `exe` in its place.
+    pub fn relaunch(&self, exe: std::path::PathBuf) {
+        *self.relaunch.lock().unwrap() = Some(exe);
+        self.ctx.request_repaint();
+    }
+
+    pub fn take_relaunch(&self) -> Option<std::path::PathBuf> {
+        self.relaunch.lock().unwrap().take()
     }
 
     pub(crate) fn take_nav(&self) -> Option<NavRequest> {

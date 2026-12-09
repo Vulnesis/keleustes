@@ -36,13 +36,10 @@
 use crate::Core;
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
 use kls_store::audit::LedgerDraft;
 use kls_store::now_ms;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Mutex, OnceLock};
@@ -60,11 +57,6 @@ pub mod keys {
 /// announces with acks and native session adoption (belai v0.1.0). belai
 /// restarted its versions at 0.0.1; the retired 0.1xx line ranks below it.
 pub const MIN_BELAI: &str = "0.1.0";
-
-/// The release signing key (install.sh's `RELEASE_PUBLIC_KEY`): the base64 of
-/// the raw Ed25519 public key that signs `checksums.txt` into
-/// `checksums.txt.sig`.
-pub const RELEASE_PUBLIC_KEY: &str = "Xo9QjUnzvYeW1ifTmxORoEjP+koOJc3NSd0gXGGk0W4=";
 
 /// Largest release asset taken (the guardrails build carries a model).
 const MAX_ASSET: usize = 512 * 1024 * 1024;
@@ -172,72 +164,7 @@ impl Tool {
 
 // ---- Versions ---------------------------------------------------------------
 
-/// A release version. Ordering follows the "retired line" rule: `0.MINOR`
-/// with MINOR >= 100 is the line before the restart at 0.0.1 and ranks below
-/// every version of the new line; a pre-release ranks below its release.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Version {
-    pub major: u64,
-    pub minor: u64,
-    pub patch: u64,
-    pub pre: bool,
-}
-
-impl Version {
-    pub fn parse(s: &str) -> Option<Self> {
-        let s = s.trim().trim_start_matches(['v', 'V']);
-        let (core, pre) = match s.split_once(['-', '+']) {
-            Some((c, rest)) => (c, s[c.len()..].starts_with('-') && !rest.is_empty()),
-            None => (s, false),
-        };
-        let mut it = core.split('.');
-        let n = |p: Option<&str>| p.and_then(|x| x.parse::<u64>().ok());
-        let v = Self {
-            major: n(it.next())?,
-            minor: n(it.next())?,
-            patch: n(it.next())?,
-            pre,
-        };
-        it.next().is_none().then_some(v)
-    }
-
-    pub fn retired(&self) -> bool {
-        self.major == 0 && self.minor >= 100
-    }
-}
-
-impl Ord for Version {
-    fn cmp(&self, o: &Self) -> Ordering {
-        o.retired()
-            .cmp(&self.retired())
-            .then((self.major, self.minor, self.patch).cmp(&(o.major, o.minor, o.patch)))
-            .then(o.pre.cmp(&self.pre))
-    }
-}
-
-impl PartialOrd for Version {
-    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
-        Some(self.cmp(o))
-    }
-}
-
-impl std::fmt::Display for Version {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)?;
-        if self.pre {
-            f.write_str("-pre")?;
-        }
-        Ok(())
-    }
-}
-
-/// The first version-shaped word of a `--version` output (a banner may come
-/// first).
-pub fn version_in(out: &str) -> Option<Version> {
-    out.split_whitespace()
-        .map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric()))
-        .find_map(Version::parse)
-}
+pub use kls_update::version::{Version, version_in};
 
 /// One binary as detected.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -535,35 +462,7 @@ pub fn plan(env: &Env, belai: &Found, cli: &Found) -> Result<Plan> {
 
 // ---- Release verification ---------------------------------------------------
 
-/// The SHA-256 `checksums.txt` lists for `asset` (`<hex>  [*]<asset>`).
-pub fn expected_sha256(checksums: &str, asset: &str) -> Option<String> {
-    checksums.lines().find_map(|l| {
-        let mut it = l.split_whitespace();
-        let (hash, name) = (it.next()?, it.next()?);
-        (it.next().is_none()
-            && name.trim_start_matches('*') == asset
-            && hash.len() == 64
-            && hash.bytes().all(|b| b.is_ascii_hexdigit()))
-        .then(|| hash.to_ascii_lowercase())
-    })
-}
-
-/// Checks `checksums.txt` against its signature when there is one.
-pub fn verify_signature(checksums: &[u8], sig_b64: &str, key_b64: &str) -> Result<()> {
-    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-    let key: [u8; 32] = STANDARD
-        .decode(key_b64.trim())?
-        .try_into()
-        .map_err(|_| anyhow!("the release key is not 32 bytes"))?;
-    let sig: [u8; 64] = STANDARD
-        .decode(sig_b64.trim())
-        .context("checksums.txt.sig is not base64")?
-        .try_into()
-        .map_err(|_| anyhow!("checksums.txt.sig is not a 64-byte signature"))?;
-    VerifyingKey::from_bytes(&key)?
-        .verify(checksums, &Signature::from_bytes(&sig))
-        .map_err(|_| anyhow!("checksums.txt does not match its signature"))
-}
+pub use kls_update::release::{RELEASE_PUBLIC_KEY, expected_sha256, verify_signature};
 
 /// Verifies a downloaded asset the way install.sh does: refuses when it
 /// cannot check (no entry) as when it checked and found a mismatch. Returns
@@ -708,20 +607,22 @@ pub trait JoinMinter: Send + Sync {
     async fn mint_join(&self, label: &str) -> Result<(String, String)>;
 }
 
-/// Finds `tool` on PATH or where a release install put it, and asks it its
-/// version.
-async fn find(sys: &dyn Sys, env: &Env, tool: Tool) -> Found {
+fn path_of(sys: &dyn Sys, env: &Env, tool: Tool) -> Option<PathBuf> {
     let on_path = std::iter::once(tool.bin())
         .chain(tool.legacy().iter().copied())
         .find_map(|b| sys.which(b));
-    let path = on_path.or_else(|| {
+    on_path.or_else(|| {
         install_dir(env)
             .into_iter()
             .chain(env.home.as_ref().map(|h| h.join(".local").join("bin")))
             .map(|d| d.join(tool.file_name(&env.os)))
             .find(|p| sys.is_file(p))
-    });
-    let Some(path) = path else {
+    })
+}
+
+/// Finds `tool` ([`path_of`]) and asks it its version.
+async fn find(sys: &dyn Sys, env: &Env, tool: Tool) -> Found {
+    let Some(path) = path_of(sys, env, tool) else {
         return Found::default();
     };
     let ran = sys
@@ -883,6 +784,27 @@ async fn audit(core: &Core, trigger: Trigger, kind: &str, msg: String, payload: 
     }
 }
 
+/// Held while anything installs a program on this machine: this bootstrap or
+/// an update ([`crate::updates`]).
+pub(crate) static MACHINE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Where `tool` is on this machine: on PATH, or where a release install put it.
+pub fn locate(tool: Tool) -> Option<PathBuf> {
+    let sys = RealSys::new(Path::new(""));
+    path_of(&sys, &sys.env(), tool)
+}
+
+/// The node id this machine's belai has in this Keleustes, when it is joined
+/// to it.
+pub async fn local_node_id(core: &Core) -> Option<String> {
+    let sys = RealSys::new(Path::new(""));
+    let server = core.server_id().await.ok()?;
+    match read_profile(&sys, &sys.env(), &server) {
+        Profile::Ours { node_id } => Some(node_id).filter(|id| !id.is_empty()),
+        _ => None,
+    }
+}
+
 /// Runs the bootstrap on this machine once (a second call while one runs
 /// returns at once). Never fails: the outcome is in [`status`].
 pub async fn run(core: &Core, minter: &dyn JoinMinter, trigger: Trigger) {
@@ -970,7 +892,10 @@ pub async fn run_with(
                 s.phase = Phase::Installing;
                 s.message = format!("Installing {}…", names(&plan.install));
             });
-            let r = apply(sys, &plan).await;
+            let r = {
+                let _machine = MACHINE.lock().await;
+                apply(sys, &plan).await
+            };
             let (b2, c2) = (
                 find(sys, &env, Tool::Belai).await,
                 find(sys, &env, Tool::Cli).await,
@@ -1339,9 +1264,7 @@ fn belai_dir(home: &Path) -> PathBuf {
 #[async_trait]
 impl Sys for RealSys {
     fn env(&self) -> Env {
-        let exe = std::env::current_exe()
-            .ok()
-            .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+        let exe = kls_update::own_exe();
         let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
             .map(PathBuf::from)
             .filter(|p| !p.as_os_str().is_empty());
