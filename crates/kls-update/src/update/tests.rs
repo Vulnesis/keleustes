@@ -90,6 +90,7 @@ impl Fake {
             .insert(self.url(c, tag, "checksums.txt"), sums.into());
     }
 
+    #[cfg(unix)]
     fn ran(&self, what: &str) -> bool {
         self.ran.lock().unwrap().iter().any(|c| c.contains(what))
     }
