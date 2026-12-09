@@ -354,3 +354,15 @@ async fn a_broker_install_carries_a_fresh_broker_join_token() {
             .all(|t| t.kind == "broker" && t.label == "host-install:n1")
     );
 }
+
+/// The CLI's credentials go out under both names while Belai hosts older than
+/// v0.6.0 exist; nothing else is doubled.
+#[test]
+fn cli_credentials_are_sent_under_both_names() {
+    assert_eq!(
+        sent_as("VULNESIS_API_KEY"),
+        ["VULNESIS_API_KEY", "VULNETIX_API_KEY"]
+    );
+    assert_eq!(sent_as("VVD_SECRET"), ["VVD_SECRET"]);
+    assert_eq!(sent_as("HF_TOKEN"), ["HF_TOKEN"]);
+}

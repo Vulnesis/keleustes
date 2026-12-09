@@ -24,7 +24,7 @@ REQUIRE_PROVENANCE="${KELEUSTES_REQUIRE_PROVENANCE:-0}"
 REQUIRE_SIGNATURE="${KELEUSTES_REQUIRE_SIGNATURE:-0}"
 
 # The release signing key, as the CLI pins it: the base64 of the raw 32-byte
-# Ed25519 public key, the repository variable VULNETIX_RELEASE_PUBLIC_KEY.
+# Ed25519 public key, the repository variable VULNESIS_RELEASE_PUBLIC_KEY.
 # The release workflow signs checksums.txt with the matching private key
 # (secret VULNETIX_RELEASE_SIGNING_KEY) into checksums.txt.sig, the base64 of
 # the raw 64-byte signature, and refuses to publish when this value and the

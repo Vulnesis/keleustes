@@ -1,7 +1,7 @@
 # belai features and their Keleustes counterparts
 
 Audit date: 2026-11-21. Scope: every belai feature that talks to the Vulnetix
-cloud (`$VULNETIX_WEB_URL`, `/api/site/v1/belai/...`), or that would gain from
+cloud (`$VULNESIS_WEB_URL`, `/api/site/v1/belai/...`), or that would gain from
 a central coordinator. For each one: what Keleustes carries today
 (`proto/keleustes/node/v1/node.proto`, `crates/kls-node`,
 `belai/internal/factorylink`) and what is missing before Keleustes can
