@@ -179,6 +179,41 @@ keleustes config belai.auto_install false
 keleustes config belai.rc_autostart false
 ```
 
+On a machine where belai trusts no project yet, `belai rc` has nothing to offer
+and does not start, so Keleustes makes an empty `~/keleustes-work` for it.
+
+### The model broker
+
+On Linux and macOS the window also sets up `kls-broker` on this machine. If it
+is missing, Keleustes downloads the one from its own release and checks it the
+same way. It joins the broker to this Keleustes and runs it as your service on
+`127.0.0.1:18090`. No model is loaded until you choose one. A broker you
+stopped stays stopped, and one joined to another Keleustes, or revoked, is left
+alone. Turn it off with:
+
+```sh
+keleustes config broker.autostart false
+```
+
+`belai.auto_install false` stops the broker's download too. `--headless` sets up
+neither belai nor the broker.
+
+### Options for this machine
+
+**Fleet → Add node → This host** launches both with the options you choose.
+Keleustes makes the join tokens and passes them on itself, so there is nothing
+to copy. The options are saved and used at each later start.
+
+Until you choose **Launch** there, `belai rc` starts with its own defaults, which
+let Keleustes read this host but not change it. The window preselects
+**Provision**, which also lets Keleustes install, upgrade and remove products
+here. Launching belai again with other options restarts it and ends the sessions
+it is running, so the window asks first.
+
+**Remote host** in the same window turns the options into one command to paste
+on another machine. The command holds single-use join tokens, so treat it as a
+secret until it has run or the tokens have expired.
+
 ## Nix
 
 ```sh

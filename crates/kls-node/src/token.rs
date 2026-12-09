@@ -140,13 +140,20 @@ pub fn advertise_addrs(configured: Option<&str>, listen: &str) -> Vec<String> {
     out
 }
 
-/// The belai bootstrap's local join (`kls_core::belai::bootstrap`): a
-/// short-lived single-use token, minted as `keleustes:bootstrap`.
+/// The local joins of belai and the model broker
+/// (`kls_core::{belai, llm}::bootstrap`): short-lived single-use tokens,
+/// minted as `keleustes:bootstrap`.
 #[tonic::async_trait]
 impl kls_core::belai::bootstrap::JoinMinter for crate::Hub {
     async fn mint_join(&self, label: &str) -> Result<(String, String)> {
         let m = self
             .mint_token_by(label, BOOTSTRAP_TTL_MS, "keleustes:bootstrap")
+            .await?;
+        Ok((m.id, m.token))
+    }
+    async fn mint_broker_join(&self, label: &str) -> Result<(String, String)> {
+        let m = self
+            .mint_token_kind(label, BOOTSTRAP_TTL_MS, "keleustes:bootstrap", "broker")
             .await?;
         Ok((m.id, m.token))
     }

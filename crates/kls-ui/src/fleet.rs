@@ -1,5 +1,8 @@
-//! Fleet: connected belai nodes, joining (the Add node panel), renaming
-//! and revoking.
+//! Fleet: connected belai nodes, adding one here or elsewhere (the launch
+//! window), renaming and revoking.
+
+mod launch;
+pub(crate) use launch::broker_state;
 
 use crate::fmt;
 use crate::icons;
@@ -11,15 +14,12 @@ use crate::theme::{palette, primary_button};
 use egui::RichText;
 use egui_extras::{Column, TableBuilder};
 use kls_core::belai::{self, schedules::cron_shape};
-use kls_node::token::DEFAULT_TTL_MS;
 use kls_store::belai::HostSchedule;
 
 #[derive(Default)]
 pub struct Fleet {
-    add_open: bool,
-    label: String,
-    ttl_minutes: String,
-    pub minted: Option<(String, i64)>,
+    /// The open Add node window. Closing it drops the tokens it shows.
+    add: Option<launch::Launch>,
     confirm_revoke: Option<(String, String)>,
     rename: Option<(String, String)>,
     /// Node policy and requests waiting for approval (WP-I); built on first draw.
@@ -309,15 +309,14 @@ fn capability_tags(c: &kls_store::Capabilities) -> Vec<String> {
 
 impl Fleet {
     pub fn new() -> Self {
-        Self {
-            ttl_minutes: (DEFAULT_TTL_MS / 60_000).to_string(),
-            ..Default::default()
-        }
+        Self::default()
     }
 
-    fn open_add(&mut self) {
-        self.add_open = true;
-        self.minted = None;
+    /// Shows the command for a belai token minted elsewhere (the tray).
+    pub fn show_token(&mut self, model: &Model, token: String, expires_at: i64) {
+        self.add
+            .insert(launch::Launch::open(model))
+            .show_token(token, expires_at);
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, model: &Model, snap: &Snapshot) {
@@ -327,17 +326,10 @@ impl Fleet {
         }
         let p = palette(ui.ctx());
         kit::page_header(ui, icons::HARD_DRIVES, "Fleet", |ui| {
-            // The open form has its own gold button.
-            let open = self.add_open && self.minted.is_none();
-            if !open && primary_button(ui, &icons::label(icons::PLUS, "Add node")).clicked() {
-                self.open_add();
+            if primary_button(ui, &icons::label(icons::PLUS, "Add node")).clicked() {
+                self.add = Some(launch::Launch::open(model));
             }
         });
-
-        if self.add_open || self.minted.is_some() {
-            self.add_panel(ui, model, snap);
-            ui.add_space(18.0);
-        }
 
         self.cross_ui(ui, model, snap);
 
@@ -351,12 +343,13 @@ impl Fleet {
                             RichText::new(icons::label(icons::HARD_DRIVES, "No nodes"))
                                 .color(p.muted),
                         );
-                        if !self.add_open
-                            && primary_button(ui, &icons::label(icons::PLUS, "Add node")).clicked()
-                        {
-                            self.open_add();
+                        if primary_button(ui, &icons::label(icons::PLUS, "Add node")).clicked() {
+                            self.add = Some(launch::Launch::open(model));
                         }
                     });
+                    // Both start on this host by themselves: say how that goes.
+                    launch::belai_state(ui, &kls_core::belai::bootstrap::status());
+                    launch::broker_state(ui, &kls_core::llm::bootstrap::status());
                 });
         } else {
             egui::ScrollArea::horizontal()
@@ -370,6 +363,11 @@ impl Fleet {
 
         self.revoke_dialog(ui.ctx(), model);
         self.rename_dialog(ui.ctx(), model, snap);
+        if let Some(l) = &mut self.add
+            && !l.ui(ui.ctx(), model, &snap.listen_addr)
+        {
+            self.add = None;
+        }
     }
 
     fn table(&mut self, ui: &mut egui::Ui, _model: &Model, snap: &Snapshot) {
@@ -546,100 +544,6 @@ impl Fleet {
                         });
                 });
         });
-    }
-
-    /// The highlighted Add node panel: name and expiry, then the single-use
-    /// `/connect` command once a token is minted.
-    fn add_panel(&mut self, ui: &mut egui::Ui, model: &Model, snap: &Snapshot) {
-        let p = palette(ui.ctx());
-        let mut close = false;
-        kit::section(
-            ui,
-            icons::PLUS,
-            "Add node",
-            true,
-            |ui| {
-                if kit::ghost_button(ui, &icons::label(icons::CHECK, "Done")).clicked() {
-                    close = true;
-                }
-            },
-            |ui| {
-                ui.spacing_mut().item_spacing.y = 10.0;
-                if let Some((token, exp)) = self.minted.clone() {
-                    let cmd = format!("/connect {token}");
-                    ui.horizontal_wrapped(|ui| {
-                        let w = (ui.available_width() - 300.0).max(260.0);
-                        egui::Frame::new()
-                            .fill(p.bg)
-                            .stroke(egui::Stroke::new(1.0, p.line))
-                            .inner_margin(egui::Margin::symmetric(14, 12))
-                            .show(ui, |ui| {
-                                ui.set_width(w);
-                                ui.add(
-                                    egui::Label::new(kit::mono(&cmd, 13.0, p.text))
-                                        .wrap_mode(egui::TextWrapMode::Wrap)
-                                        .selectable(true),
-                                );
-                            });
-                        if primary_button(ui, &icons::label(icons::COPY, "Copy")).clicked() {
-                            ui.ctx().copy_text(cmd.clone());
-                        }
-                        if kit::ghost_button(ui, &icons::label(icons::TERMINAL, "Copy headless"))
-                            .on_hover_text("belai connect <token>")
-                            .clicked()
-                        {
-                            ui.ctx().copy_text(format!("belai connect {token}"));
-                        }
-                    });
-                    ui.label(
-                        RichText::new(format!(
-                            "single use · expires {} · {}",
-                            fmt::when(exp),
-                            snap.listen_addr
-                        ))
-                        .size(12.0)
-                        .color(p.muted),
-                    )
-                    .on_hover_text("Shown once");
-                } else {
-                    field::row(ui, 220.0, 2, |ui, i| {
-                        if i == 0 {
-                            Field::new("Name").optional().text(ui, &mut self.label);
-                        } else {
-                            Field::new("Token expires after").number(
-                                ui,
-                                &mut self.ttl_minutes,
-                                ttl_num(),
-                            );
-                        }
-                    });
-                    let ttl = ttl_ms(&self.ttl_minutes);
-                    let create = icons::label(icons::KEY, "Create token");
-                    if dialog::go_button(ui, &create, ttl.is_some()).clicked()
-                        && let Some(ttl) = ttl
-                    {
-                        let label = self.label.trim().to_string();
-                        model.act(move |m| async move {
-                            let t = m.hub.mint_token(&label, ttl).await?;
-                            Ok(Some(Notice::Token {
-                                token: t.token,
-                                expires_at: t.expires_at,
-                            }))
-                        });
-                        self.label.clear();
-                    }
-                    field::help_line(
-                        ui,
-                        &format!("Nodes connect to {}", snap.listen_addr),
-                        p.muted,
-                    );
-                }
-            },
-        );
-        if close {
-            self.add_open = false;
-            self.minted = None;
-        }
     }
 
     fn revoke_dialog(&mut self, ctx: &egui::Context, model: &Model) {
@@ -1393,7 +1297,7 @@ mod tests {
 
     #[test]
     fn a_token_keeps_the_sliders_range_and_default() {
-        assert_eq!(ttl_ms(&Fleet::new().ttl_minutes), Some(DEFAULT_TTL_MS));
+        assert_eq!(ttl_ms("15"), Some(kls_node::token::DEFAULT_TTL_MS));
         assert_eq!(ttl_ms("5"), Some(300_000));
         assert_eq!(ttl_ms("1440"), Some(86_400_000));
         for bad in ["", "4", "1441", "x"] {

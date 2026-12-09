@@ -470,7 +470,7 @@ impl eframe::App for App {
         for n in self.model.take_notices() {
             match n {
                 Notice::Token { token, expires_at } => {
-                    self.fleet.minted = Some((token, expires_at))
+                    self.fleet.show_token(&self.model, token, expires_at)
                 }
                 other => self.toasts.push((other, now + 5.0)),
             }

@@ -1,8 +1,9 @@
-//! A broker on the machine Keleustes runs on ("This machine" in Add broker):
+//! A broker on the machine Keleustes runs on (set up by [`super::bootstrap`]):
 //! the `kls-broker` installed beside `keleustes` (Homebrew and Nix install
 //! both) or on PATH joins with a broker token written to its stdin, never
 //! argv, then installs itself as the user's service.
 
+use crate::belai::launch::BrokerOptions;
 use anyhow::{Context, Result, bail};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -11,7 +12,8 @@ use std::process::{Command, Stdio};
 /// The broker binary's name.
 pub const BIN: &str = "kls-broker";
 
-/// The `kls-broker` beside this executable, else on PATH. None on Windows,
+/// The `kls-broker` beside this executable, else on PATH, else in
+/// `~/.local/bin` where an install may put it. None on Windows,
 /// where the broker does not run.
 pub fn find() -> Option<PathBuf> {
     if cfg!(windows) {
@@ -24,17 +26,19 @@ pub fn find() -> Option<PathBuf> {
     if let Some(p) = beside.filter(|p| p.is_file()) {
         return Some(p);
     }
-    kls_scan::which(BIN)
+    kls_scan::which(BIN).or_else(|| {
+        let home = PathBuf::from(std::env::var_os("HOME")?);
+        Some(home.join(".local/bin").join(BIN)).filter(|p| kls_scan::which::executable(p))
+    })
 }
 
-/// Joins the broker at `exe` with `token` and starts it as a service.
-/// Returns what the broker printed, for the person who asked.
-pub fn enroll(exe: &Path, token: &str) -> Result<String> {
+/// Joins the broker at `exe` with `token`, written to its stdin.
+pub fn join(exe: &Path, token: &str, opts: &BrokerOptions) -> Result<()> {
     if !token.starts_with("kls1.") || token.chars().any(|c| c.is_whitespace()) {
         bail!("not a join token");
     }
     let mut child = Command::new(exe)
-        .arg("join")
+        .args(opts.join_args())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -45,23 +49,18 @@ pub fn enroll(exe: &Path, token: &str) -> Result<String> {
         .take()
         .context("kls-broker stdin")?
         .write_all(token.as_bytes())?;
-    let join = child.wait_with_output()?;
-    if !join.status.success() {
-        bail!("kls-broker join: {}", first_line(&join.stderr));
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        bail!("kls-broker join: {}", first_line(&out.stderr));
     }
-    let svc = Command::new(exe)
-        .args(["service", "install"])
-        .stdin(Stdio::null())
-        .output()
-        .with_context(|| format!("start {}", exe.display()))?;
-    if !svc.status.success() {
-        bail!("kls-broker service install: {}", first_line(&svc.stderr));
-    }
-    Ok(format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&join.stdout).trim(),
-        String::from_utf8_lossy(&svc.stdout).trim()
-    ))
+    Ok(())
+}
+
+/// Writes its service and starts it, replacing one that runs.
+pub fn install_service(exe: &Path, opts: &BrokerOptions) -> Result<()> {
+    let args = opts.run_args().unwrap_or_default();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    run(exe, &args).map(|_| ())
 }
 
 /// The broker installed on this machine, as `kls-broker status` tells it.
@@ -127,30 +126,35 @@ fn first_line(b: &[u8]) -> String {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     /// A stand-in broker records its argv and stdin; the token reaches stdin
     /// only.
     #[test]
-    fn enroll_writes_the_token_to_stdin_then_installs_the_service() {
+    fn join_writes_the_token_to_stdin_then_the_service_is_installed() {
         let d = tempfile::tempdir().unwrap();
         let log = d.path().join("log");
         let exe = d.path().join("kls-broker");
-        std::fs::write(
+        crate::testing::script(
             &exe,
-            format!(
+            &format!(
                 "#!/bin/sh\necho \"argv: $*\" >> {log}\nif [ \"$1\" = join ]; then cat >> {log}; echo >> {log}; echo joined; else echo installed; fi\n",
                 log = log.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let out = enroll(&exe, "kls1.abc").unwrap();
-        assert_eq!(out, "joined\ninstalled");
+        );
+        let opts = BrokerOptions {
+            listen: "127.0.0.1:9000".into(),
+            replace: true,
+            ..Default::default()
+        };
+        join(&exe, "kls1.abc", &opts).unwrap();
+        install_service(&exe, &opts).unwrap();
         let log = std::fs::read_to_string(&log).unwrap();
-        assert_eq!(log, "argv: join\nkls1.abc\nargv: service install\n");
-        assert!(enroll(&exe, "kls1.a b").is_err());
-        assert!(enroll(&exe, "nope").is_err());
+        assert_eq!(
+            log,
+            "argv: join --replace\nkls1.abc\nargv: service install --listen 127.0.0.1:9000\n"
+        );
+        assert!(join(&exe, "kls1.a b", &opts).is_err());
+        assert!(join(&exe, "nope", &opts).is_err());
     }
 
     #[test]
@@ -158,15 +162,13 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let log = d.path().join("log");
         let exe = d.path().join("kls-broker");
-        std::fs::write(
+        crate::testing::script(
             &exe,
-            format!(
+            &format!(
                 "#!/bin/sh\necho \"$*\" >> {}\nif [ \"$1\" = status ]; then echo 'gui/501 = {{'; echo '{{\"node_id\":\"b1\",\"service\":\"active\"}}'; fi\nif [ \"$2\" = start ]; then echo 'no service' >&2; exit 1; fi\n",
                 log.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let l = status(&exe).unwrap();
         assert_eq!(
             (l.node_id.as_str(), l.active, l.installed),

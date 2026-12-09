@@ -16,6 +16,7 @@
 //!   session title drawn from the first prompt.
 
 pub mod advice;
+pub mod bootstrap;
 pub mod client;
 pub mod local;
 pub mod logs;
