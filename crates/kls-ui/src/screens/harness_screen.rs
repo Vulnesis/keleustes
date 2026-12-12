@@ -359,6 +359,60 @@ mod tests {
         assert!(s.text().starts_with("abcde"), "{:?}", s.text());
     }
 
+    /// A harness controls these bytes, so no mix of them may panic the app.
+    #[test]
+    fn arbitrary_terminal_output_never_panics() {
+        const PARTS: [&str; 24] = [
+            "text",
+            "\u{754c}",
+            "\u{1f680}",
+            "e\u{301}",
+            "\r\n",
+            "\n",
+            "\t",
+            "\x08",
+            "\x1b[H",
+            "\x1b[999;999H",
+            "\x1b[2J",
+            "\x1b[K",
+            "\x1b[1K",
+            "\x1b[3;9r",
+            "\x1b[r",
+            "\x1bM",
+            "\x1b[5L",
+            "\x1b[5M",
+            "\x1b[7P",
+            "\x1b[7@",
+            "\x1b[7X",
+            "\x1b[?1049h",
+            "\x1b[?1049l",
+            "\x1b[48;5;250;38;5;231;7m",
+        ];
+        let mut x = 0x9e37_79b9_u32;
+        let mut next = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as usize % n
+        };
+        let ctx = egui::Context::default();
+        for _ in 0..200 {
+            let mut bytes = Vec::new();
+            for _ in 0..400 {
+                match next(8) {
+                    0 => bytes.push(next(256) as u8),
+                    _ => bytes.extend_from_slice(PARTS[next(PARTS.len())].as_bytes()),
+                }
+            }
+            let mut s = ScreenView::default();
+            let (rows, cols) = (next(50) as u16, next(150) as u16);
+            s.open(rows, cols, &bytes, bytes.len() as u64);
+            let _ = s.text();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| s.ui(ui));
+            out.textures_delta.clear();
+        }
+    }
+
     #[test]
     fn key_labels() {
         assert_eq!(key_label("enter"), "⏎");
