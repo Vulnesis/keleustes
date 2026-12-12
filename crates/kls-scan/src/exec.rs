@@ -57,7 +57,7 @@ pub fn version_in(s: &str) -> String {
             p.is_some_and(|p| !p.is_empty() && p.chars().next().is_some_and(|c| c.is_ascii_digit()))
         };
         if numeric(parts.next()) && numeric(parts.next()) {
-            return w.chars().take(40).collect();
+            return w.trim_end_matches('.').chars().take(40).collect();
         }
     }
     String::new()
@@ -70,6 +70,7 @@ mod tests {
     #[test]
     fn versions() {
         assert_eq!(version_in("git version 2.47.1"), "2.47.1");
+        assert_eq!(version_in("GitHub Copilot CLI 1.0.124."), "1.0.124");
         assert_eq!(version_in("gh version 2.62.0 (2024-11-14)"), "2.62.0");
         assert_eq!(version_in("go version go1.23.4 linux/amd64"), "1.23.4");
         assert_eq!(version_in("OpenSSH_9.9p1, OpenSSL 3.4.0"), "9.9p1");

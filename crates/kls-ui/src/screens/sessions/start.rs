@@ -171,7 +171,8 @@ enum Phase {
     Started,
 }
 
-const WITHOUT_BELAI: &str = "belai is not running here, so prompts are not screened and the session has no Screen tab. The agent runs in its JSON (print) mode, which its vendor may bill differently.";
+const WITHOUT_BELAI: &str =
+    "belai is not running here, so prompts are not screened and there is no belai sandbox.";
 
 /// What the form is drawn from.
 struct Facts<'a> {

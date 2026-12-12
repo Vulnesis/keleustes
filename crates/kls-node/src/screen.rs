@@ -29,6 +29,79 @@ struct State {
 
 static SCREENS: LazyLock<Mutex<HashMap<String, Arc<State>>>> = LazyLock::new(Mutex::default);
 
+impl State {
+    fn new(
+        node_id: &str,
+        offset: u64,
+        down: mpsc::Sender<Result<pb::ScreenDown, Status>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            node_id: node_id.into(),
+            replay: Mutex::new((Vec::new(), offset, None)),
+            tx: broadcast::channel(256).0,
+            down,
+        })
+    }
+
+    /// Keeps `b`, which starts at `at`, and shows it; false when nobody
+    /// watches.
+    fn output(&self, b: Vec<u8>, at: u64) -> bool {
+        {
+            let mut r = self.replay.lock().unwrap();
+            r.0.extend_from_slice(&b);
+            let over = r.0.len().saturating_sub(MAX_REPLAY);
+            r.0.drain(..over);
+            r.1 = at.max(r.1) + b.len() as u64;
+        }
+        self.tx.send(b).is_ok()
+    }
+}
+
+/// Takes a session's screen off the list, unless another took its place.
+fn remove(sid: &str, st: &Arc<State>) {
+    let mut all = SCREENS.lock().unwrap();
+    if all.get(sid).is_some_and(|s| Arc::ptr_eq(s, st)) {
+        all.remove(sid);
+    }
+}
+
+/// The screen of a session that runs in this process. Dropping it ends it.
+pub struct LocalScreen {
+    sid: String,
+    st: Arc<State>,
+    down: mpsc::Receiver<Result<pb::ScreenDown, Status>>,
+}
+
+impl LocalScreen {
+    pub fn output(&self, bytes: &[u8]) {
+        for b in bytes.chunks(MAX_CHUNK) {
+            self.st.output(b.to_vec(), 0);
+        }
+    }
+
+    /// The next size a viewer asks for. May be dropped and called again.
+    pub async fn resized(&mut self) -> (u16, u16) {
+        loop {
+            match self.down.recv().await {
+                Some(Ok(pb::ScreenDown {
+                    body: Some(screen_down::Body::Resize(s)),
+                })) => {
+                    self.st.replay.lock().unwrap().2 = Some(s);
+                    return (s.cols as u16, s.rows as u16);
+                }
+                Some(_) => {}
+                None => std::future::pending().await,
+            }
+        }
+    }
+}
+
+impl Drop for LocalScreen {
+    fn drop(&mut self) {
+        remove(&self.sid, &self.st);
+    }
+}
+
 /// What a viewer gets: the replay, the offset after it, its size, and the
 /// live output.
 pub struct Attached {
@@ -62,6 +135,25 @@ impl Hub {
             size: size.map(|s| (s.cols, s.rows)),
             rx,
         })
+    }
+
+    /// Opens the screen of a session this process runs itself.
+    pub fn local_screen(
+        &self,
+        node_id: &str,
+        session_id: &str,
+        cols: u16,
+        rows: u16,
+    ) -> LocalScreen {
+        let (down, rx) = mpsc::channel(16);
+        let st = State::new(node_id, 0, down);
+        st.replay.lock().unwrap().2 = Some(pb::ScreenSize {
+            cols: cols.into(),
+            rows: rows.into(),
+        });
+        let sid = session_id.to_string();
+        SCREENS.lock().unwrap().insert(sid.clone(), st.clone());
+        LocalScreen { sid, st, down: rx }
     }
 
     /// Asks the node to resize a session's terminal.
@@ -112,13 +204,7 @@ impl Screen for Svc {
             .await
             .map_err(status)?;
         let (down, rx) = mpsc::channel(16);
-        let (tx, _) = broadcast::channel(256);
-        let st = Arc::new(State {
-            node_id: node.clone(),
-            replay: Mutex::new((Vec::new(), first.offset, None)),
-            tx,
-            down: down.clone(),
-        });
+        let st = State::new(&node, first.offset, down.clone());
         if let Some(old) = SCREENS.lock().unwrap().insert(sid.clone(), st.clone())
             && old.node_id != node
         {
@@ -150,14 +236,7 @@ impl Screen for Svc {
                         r.2 = o.size;
                     }
                     Some(screen_up::Body::Output(b)) if b.len() <= MAX_CHUNK => {
-                        {
-                            let mut r = st.replay.lock().unwrap();
-                            r.0.extend_from_slice(&b);
-                            let over = r.0.len().saturating_sub(MAX_REPLAY);
-                            r.0.drain(..over);
-                            r.1 = m.offset.max(r.1) + b.len() as u64;
-                        }
-                        if st.tx.send(b).is_err() {
+                        if !st.output(b, m.offset) {
                             let _ = st.down.try_send(Ok(pb::ScreenDown {
                                 body: Some(screen_down::Body::Pause(true)),
                             }));
@@ -168,10 +247,7 @@ impl Screen for Svc {
                     _ => {}
                 }
             }
-            let mut all = SCREENS.lock().unwrap();
-            if all.get(&sid).is_some_and(|s| Arc::ptr_eq(s, &st)) {
-                all.remove(&sid);
-            }
+            remove(&sid, &st);
         });
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
@@ -180,6 +256,26 @@ impl Screen for Svc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_screen_of_this_process_is_shown_and_resized() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = kls_core::Core::open(dir.path(), None).await.unwrap();
+        let hub = crate::hub(core).await.unwrap();
+        let rt = tokio::runtime::Handle::current();
+        let sid = "screen-local";
+        let mut s = hub.local_screen("n", sid, 120, 40);
+        s.output(b"before");
+        let mut a = hub.screen(&rt, sid).unwrap();
+        assert_eq!((a.replay.as_slice(), a.offset), (&b"before"[..], 6));
+        assert_eq!(a.size, Some((120, 40)));
+        s.output(b"after");
+        assert_eq!(a.rx.recv().await.unwrap(), b"after");
+        assert!(hub.screen_resize(sid, 90, 30));
+        assert_eq!(s.resized().await, (90, 30));
+        drop(s);
+        assert!(!hub.screen_live(sid));
+    }
 
     /// The UI thread is not in the runtime: attaching from it must not
     /// panic, and must still be audited.

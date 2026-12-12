@@ -3,6 +3,7 @@
 //! places in it, and every prompt goes in on stdin.
 
 use crate::env;
+use crate::launch::{self, Launch, numbers};
 use kls_store::{HarnessCaveat, HarnessInfo, now_ms};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -74,7 +75,6 @@ pub const PROFILES: &[Profile] = &[
     },
 ];
 
-#[cfg(test)]
 pub fn by_id(id: &str) -> Option<&'static Profile> {
     PROFILES.iter().find(|p| p.id == id)
 }
@@ -222,7 +222,8 @@ impl Profile {
             }
         }
         Some(Found {
-            profile: self,
+            profile: Some(self),
+            launch: None,
             info: HarnessInfo {
                 id: self.id.into(),
                 name: self.name.into(),
@@ -232,7 +233,8 @@ impl Profile {
                 resume: true,
                 logged_in,
                 modes: self.modes.iter().map(|(m, _)| (*m).into()).collect(),
-                transcript: "json".into(),
+                transcript: JSON.into(),
+                runs: vec![JSON.into()],
                 path: path.display().to_string(),
                 probed_at_ms: now_ms(),
                 kill: true,
@@ -254,9 +256,17 @@ impl Profile {
     }
 }
 
+/// The two ways a harness runs: `HarnessInfo::runs`, the setting and the
+/// choice of one session.
+pub const JSON: &str = "json";
+pub const TERMINAL: &str = "terminal";
+
 #[derive(Clone)]
 pub struct Found {
-    pub profile: &'static Profile,
+    /// Set when it can run in its JSON mode.
+    pub profile: Option<&'static Profile>,
+    /// Set when it can run in a terminal.
+    pub launch: Option<&'static Launch>,
     pub path: PathBuf,
     /// Arguments before the profile's own. Only the tests have any: they run
     /// a script through `sh`.
@@ -264,12 +274,109 @@ pub struct Found {
     pub info: HarnessInfo,
 }
 
+impl Found {
+    /// Adds what a terminal brings to what is known of it.
+    fn in_terminal(mut self, l: &'static Launch) -> Self {
+        self.launch = Some(l);
+        let i = &mut self.info;
+        i.runs.push(TERMINAL.into());
+        i.allow_keys = l.keys.allow.clone();
+        i.asks |= !l.dialogs.is_empty();
+        i.resume |= l.resumes();
+        for m in l.modes.keys() {
+            if !i.modes.contains(m) {
+                i.modes.push(m.clone());
+            }
+        }
+        self
+    }
+
+    /// The flags of `mode` in a terminal. A mode only the JSON runs name
+    /// has the same flags there.
+    pub fn flags(&self, mode: &str) -> Result<Vec<String>, String> {
+        let mode = if mode.is_empty() { "default" } else { mode };
+        if let Some(f) = self.launch.and_then(|l| l.modes.get(mode)) {
+            return Ok(f.clone());
+        }
+        let own = self.profile.into_iter().flat_map(|p| p.modes);
+        match own.into_iter().find(|(m, _)| *m == mode) {
+            Some((_, f)) => Ok(f.iter().map(|f| (*f).into()).collect()),
+            None if mode == "default" => Ok(Vec::new()),
+            None => Err(format!("{} has no mode {mode}", self.info.name)),
+        }
+    }
+}
+
+/// A harness that runs in a terminal only.
+async fn look(l: &'static Launch) -> Option<Found> {
+    let path = l.bins.iter().find_map(|b| kls_scan::which::which(b))?;
+    let args: Vec<&str> = l.version_args.iter().map(String::as_str).collect();
+    let args = if args.is_empty() {
+        vec!["--version"]
+    } else {
+        args
+    };
+    let said = ask(&path, &args).await;
+    let version = said.map(|(_, s)| kls_scan::exec::version_in(&s));
+    let version = version.unwrap_or_default();
+    let mut fit = l.takes(&version);
+    if fit.is_ok()
+        && let Some(args) = l.help()
+    {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let help = ask(&path, &args).await.unwrap_or_default().1;
+        fit = l.named_in(&help);
+    }
+    let name = kls_scan::harness::by_id(&l.id).map_or(l.id.as_str(), |h| h.name.as_str());
+    let found = Found {
+        profile: None,
+        launch: None,
+        info: HarnessInfo {
+            id: l.id.clone(),
+            name: name.into(),
+            version,
+            state: if fit.is_ok() { "launch" } else { "unverified" }.into(),
+            detail: fit.err().unwrap_or_default(),
+            modes: vec!["default".into()],
+            transcript: "screen".into(),
+            path: path.display().to_string(),
+            probed_at_ms: now_ms(),
+            kill: true,
+            caveats: vec![HarnessCaveat {
+                code: "sign_in_unknown".into(),
+                note: "Keleustes cannot tell whether it is signed in: the Screen tab shows it"
+                    .into(),
+            }],
+            ..Default::default()
+        },
+        path,
+        pre: Vec::new(),
+    };
+    Some(found.in_terminal(l))
+}
+
 /// The harnesses installed here, and whether each can be started.
 pub async fn find(home: &Path) -> Vec<Found> {
     let mut out = Vec::new();
     for p in PROFILES {
-        out.extend(p.look(home).await);
+        let Some(f) = p.look(home).await else {
+            continue;
+        };
+        let l = launch::by_id(p.id).filter(|l| l.takes(&f.info.version).is_ok());
+        out.push(match l {
+            Some(l) => f.in_terminal(l),
+            None => f,
+        });
     }
+    let others = launch::all().iter().filter(|l| l.runs());
+    let others = others.filter(|l| by_id(&l.id).is_none());
+    let mut looks: tokio::task::JoinSet<_> = others.map(look).collect();
+    let mut more = Vec::new();
+    while let Some(f) = looks.join_next().await {
+        more.extend(f.ok().flatten());
+    }
+    more.sort_by(|a, b| a.info.name.cmp(&b.info.name));
+    out.extend(more);
     out
 }
 
@@ -286,14 +393,6 @@ async fn ask(bin: &Path, args: &[&str]) -> Option<(bool, String)> {
     let out = out.await.ok()?.ok()?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     Some((out.status.success(), text))
-}
-
-fn numbers(v: &str) -> [u32; 3] {
-    let mut n = v
-        .trim_start_matches('v')
-        .split(|c: char| !c.is_ascii_digit())
-        .map(|p| p.parse().unwrap_or(0));
-    std::array::from_fn(|_| n.next().unwrap_or(0))
 }
 
 #[cfg(test)]

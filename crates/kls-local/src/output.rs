@@ -37,7 +37,7 @@ pub enum Event {
     Done(Result<(), String>),
 }
 
-fn entry(role: &'static str, text: &str, tool: &str) -> Event {
+pub fn entry(role: &'static str, text: &str, tool: &str) -> Event {
     Event::Entry {
         role,
         text: clean_block(text, MAX_TEXT),
@@ -45,16 +45,16 @@ fn entry(role: &'static str, text: &str, tool: &str) -> Event {
     }
 }
 
-fn s(v: &Value) -> String {
+pub fn s(v: &Value) -> String {
     v.as_str().unwrap_or_default().to_string()
 }
 
-fn n(v: &Value) -> i64 {
+pub fn n(v: &Value) -> i64 {
     v.as_i64().unwrap_or(0)
 }
 
 /// What a tool was asked to do, its main argument first.
-fn call(input: &Value) -> String {
+pub fn call(input: &Value) -> String {
     let main = ["command", "file_path", "path", "pattern", "url", "query"];
     match main.iter().find_map(|k| input[k].as_str()) {
         Some(m) if input.as_object().is_some_and(|o| o.len() == 1) => m.to_string(),
@@ -76,7 +76,7 @@ fn asked(tool: &str, input: &Value) -> String {
 }
 
 /// The text of a content that is a string or a list of parts.
-fn text(content: &Value) -> String {
+pub fn text(content: &Value) -> String {
     match content {
         Value::String(t) => t.clone(),
         Value::Array(parts) => {
@@ -98,7 +98,7 @@ pub fn read(kind: Kind, line: &str) -> Vec<Event> {
     }
 }
 
-fn claude(v: &Value) -> Vec<Event> {
+pub fn claude(v: &Value) -> Vec<Event> {
     match v["type"].as_str().unwrap_or_default() {
         "system" if v["subtype"] == "init" => vec![
             Event::Native(s(&v["session_id"])),
@@ -213,7 +213,7 @@ fn codex(v: &Value) -> Vec<Event> {
     }
 }
 
-fn pi(v: &Value) -> Vec<Event> {
+pub fn pi(v: &Value) -> Vec<Event> {
     match v["type"].as_str().unwrap_or_default() {
         "session" => vec![Event::Native(s(&v["id"]))],
         "message_end" => {

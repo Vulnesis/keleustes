@@ -296,7 +296,8 @@ pub fn resume_ui(
     let Some(native) = resumable(nodes, s, h) else {
         return;
     };
-    let Some(harness) = h.map(|h| h.harness.clone()) else {
+    let Some((harness, source)) = h.map(|h| (h.harness.clone(), h.transcript_source.clone()))
+    else {
         return;
     };
     if ui
@@ -314,7 +315,15 @@ pub fn resume_ui(
             let keys = kls_core::vault::list_secrets(m.core())
                 .await
                 .unwrap_or_default();
+            // The way it ran before, where there are two.
+            let json = source == "json";
+            let run = if json { "json" } else { "terminal" }.to_string();
+            let here = n.host.harnesses.iter().find(|h| h.id == harness);
             let req = kls_core::harness::HarnessRequest {
+                run: match here.is_some_and(|h| h.runs.contains(&run)) {
+                    true => run,
+                    false => String::new(),
+                },
                 node_id: node,
                 harness,
                 cwd,

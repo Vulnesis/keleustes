@@ -1,5 +1,7 @@
 //! Sessions against a stand-in harness, through the real hub and store.
 
+mod terminal;
+
 use super::*;
 use kls_core::harness::HarnessRequest;
 use kls_core::sessions::{Entry, Session};
@@ -12,12 +14,15 @@ struct Rig {
     work: PathBuf,
     tmp: tempfile::TempDir,
     harness: String,
+    /// How the sessions run, if not as it is set.
+    run: String,
 }
 
 fn found() -> Found {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-claude.sh");
     Found {
-        profile: profile::by_id("claude-code").unwrap(),
+        profile: profile::by_id("claude-code"),
+        launch: None,
         path: "/bin/sh".into(),
         pre: vec![script.display().to_string()],
         info: kls_store::HarnessInfo {
@@ -85,6 +90,7 @@ impl Rig {
             work,
             tmp,
             harness: "claude-code".into(),
+            run: String::new(),
         };
         r.node().await;
         r
@@ -102,6 +108,7 @@ impl Rig {
         let req = HarnessRequest {
             node_id: n.id.clone(),
             harness: self.harness.clone(),
+            run: self.run.clone(),
             cwd: cwd.display().to_string(),
             prompt: prompt.into(),
             actor: "owner".into(),
@@ -306,7 +313,8 @@ async fn a_revoked_host_stops_and_stays_away() {
 }
 
 /// One tiny prompt and one more to each harness installed here, on its own
-/// sign-in: `cargo test -p kls-local -- --ignored --nocapture`.
+/// sign-in: `cargo test -p kls-local -- --ignored --nocapture`. HARNESS names
+/// one, RUN=terminal runs it in its window, WORK is a folder they trust.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "uses the harnesses and accounts of this machine"]
 async fn the_real_ones() {
@@ -319,10 +327,20 @@ async fn the_real_ones() {
     let only = std::env::var("HARNESS").unwrap_or_default();
     let able = found
         .iter()
-        .filter(|f| f.info.launchable() && (only.is_empty() || f.info.id == only));
+        .filter(|f| f.info.launchable())
+        .filter(|f| f.info.id == only || (only.is_empty() && f.profile.is_some()));
     for id in able.map(|f| f.info.id.clone()) {
         let mut r = Rig::with(found.clone(), Some(home.clone())).await;
         r.harness = id.clone();
+        r.run = std::env::var("RUN").unwrap_or_default();
+        if let Some(dir) = std::env::var_os("WORK") {
+            // A folder the harnesses trust already, so none asks first.
+            r.work = std::fs::canonicalize(dir).unwrap();
+            std::fs::create_dir_all(r.work.join("repo")).unwrap();
+            let dirs = r.work.display().to_string();
+            r.core.store().set_setting(keys::DIRS, &dirs).await.unwrap();
+            tokio::time::sleep(BEAT + Duration::from_secs(1)).await;
+        }
         let s = r
             .start("Reply with the single word yes. Use no tools.", "idle")
             .await;

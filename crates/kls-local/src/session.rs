@@ -1,79 +1,29 @@
-//! One harness session: its queue of prompts, a run of the harness for each,
-//! the questions it asks, and what it says, kept as the session's transcript.
+//! A session in a harness's JSON mode: its queue of prompts, a run of the
+//! harness for each, the questions it asks and what it says.
 
+use crate::book::{self, Book, End, Now, Start};
 use crate::output::{self, Event};
 use crate::process::{Process, Said, Signal};
-use crate::profile::{Profile, Turn};
+use crate::profile::{Kind, Profile, Turn};
 use anyhow::Result;
 use kls_core::Core;
-use kls_core::belai::{Accepts, AskOption, ExtrasUpdate, ModelUsage, PendingAsk, SessionHarness};
-use kls_core::harness::{clean_block, clean_line, kinds};
+use kls_core::belai::{AskOption, ModelUsage, PendingAsk};
+use kls_core::harness::clean_line;
 use kls_core::sessions::{InboxBody, kinds as skinds};
 use kls_store::now_ms;
-use kls_store::sessions::{Entry, InboxItem, Session};
+use kls_store::sessions::InboxItem;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::{HashSet, VecDeque};
-use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::{broadcast, watch};
 use tokio::time::Instant;
 
 /// A session with nothing to do ends after this; it can be resumed.
-const IDLE: Duration = Duration::from_secs(30 * 60);
+pub const IDLE: Duration = Duration::from_secs(30 * 60);
 /// A question nobody answers is a no.
-const ASK_WAIT: Duration = Duration::from_secs(30 * 60);
+pub const ASK_WAIT: Duration = Duration::from_secs(30 * 60);
 /// Prompts another process queued are found by this.
-const LOOK: Duration = Duration::from_secs(2);
-const MAX_PROMPT: usize = 100 * 1024;
-const MAX_QUEUE: usize = 16;
-
-/// Why a session must end now.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub enum End {
-    #[default]
-    No,
-    /// Keleustes closes.
-    Closing,
-    /// The factory was stopped, or the machine's node revoked.
-    Halted,
-}
-
-pub struct Start {
-    pub id: String,
-    pub dispatch_id: String,
-    pub profile: &'static Profile,
-    pub bin: PathBuf,
-    pub pre: Vec<String>,
-    pub version: String,
-    pub cwd: PathBuf,
-    pub prompt: String,
-    pub mode: String,
-    pub model: String,
-    /// A native session to go on with.
-    pub resume: String,
-    pub trusted: bool,
-    pub card_id: String,
-    pub run_id: String,
-    pub repo: String,
-    pub branch: String,
-}
-
-/// A prompt fit to hand over, or why not. One that a harness would read as a
-/// command of its own is refused, as belai does.
-pub fn check_prompt(text: &str) -> Result<String, String> {
-    if text.len() > MAX_PROMPT {
-        return Err("the prompt is too long".into());
-    }
-    let text = clean_block(text, MAX_PROMPT).trim().to_string();
-    if text.is_empty() {
-        return Err("the prompt is empty".into());
-    }
-    if text.starts_with(['/', '!', '#']) {
-        return Err("a prompt cannot start with /, ! or #".into());
-    }
-    Ok(text)
-}
+pub const LOOK: Duration = Duration::from_secs(2);
 
 struct Ask {
     id: String,
@@ -85,15 +35,9 @@ struct Ask {
 }
 
 pub struct Live {
-    core: Core,
-    node: String,
-    s: Start,
-    native: String,
+    book: Book,
+    profile: &'static Profile,
     begun: bool,
-    started_at: i64,
-    model: String,
-    next: i64,
-    inbox_seen: i64,
     /// Prompts to run, with the inbox item each came as.
     queue: VecDeque<(Option<String>, String)>,
     run: Option<Process>,
@@ -103,47 +47,39 @@ pub struct Live {
     interrupted: bool,
     /// Notes shown already: a harness repeats its warnings every run.
     notes: HashSet<String>,
-    usage: Vec<ModelUsage>,
     /// Earlier use of a native session that reports running totals: None
     /// until it is known.
     before: Option<ModelUsage>,
 }
 
 impl Live {
-    pub fn new(core: Core, node: String, s: Start) -> Self {
+    pub fn new(core: Core, node: String, s: Start, profile: &'static Profile) -> Self {
         let begun = !s.resume.is_empty();
         let native = if begun {
             s.resume.clone()
-        } else if s.profile.kind == crate::profile::Kind::Codex {
+        } else if profile.kind == Kind::Codex {
             String::new()
         } else {
             uuid::Uuid::new_v4().to_string()
         };
         Self {
-            core,
-            node,
-            native,
+            book: Book::new(core, node, s, native),
+            profile,
             begun,
-            started_at: now_ms(),
-            model: s.model.clone(),
-            next: 0,
-            inbox_seen: 0,
             queue: VecDeque::new(),
             run: None,
             asks: VecDeque::new(),
             said: None,
             interrupted: false,
             notes: HashSet::new(),
-            usage: Vec::new(),
             before: (!begun).then(ModelUsage::default),
-            s,
         }
     }
 
     /// Records the session; its dispatch counts as started from here.
     pub async fn open(&mut self) -> Result<()> {
-        if !self.s.prompt.is_empty() {
-            self.queue.push_back((None, self.s.prompt.clone()));
+        if !self.book.s.prompt.is_empty() {
+            self.queue.push_back((None, self.book.s.prompt.clone()));
         }
         self.save().await
     }
@@ -153,7 +89,7 @@ impl Live {
         let reason = match self.live(&mut end).await {
             Ok(r) => r,
             Err(e) => {
-                tracing::warn!(session = %self.s.id, "harness session: {e:#}");
+                tracing::warn!(session = %self.book.s.id, "harness session: {e:#}");
                 "error"
             }
         };
@@ -162,35 +98,23 @@ impl Live {
             drain(run).await;
         }
         for (item, _) in std::mem::take(&mut self.queue) {
-            self.ack(item.as_deref(), "refused", "the session ended")
+            self.book
+                .ack(item.as_deref(), "refused", "the session ended")
                 .await;
         }
         if let Err(e) = self.close(reason).await {
-            tracing::warn!(session = %self.s.id, "ending a harness session: {e:#}");
+            tracing::warn!(session = %self.book.s.id, "ending a harness session: {e:#}");
         }
     }
 
     async fn close(&mut self, reason: &str) -> Result<()> {
         self.asks.clear();
-        let cause = match reason {
-            "user_stop" => "owner",
-            "host_shutdown" => "Keleustes closed",
-            r => r,
-        };
         self.save().await?;
-        self.core
-            .session_end(&self.node, &self.s.id, now_ms(), reason)
-            .await?;
-        self.audit(
-            kinds::HARNESS_STOPPED,
-            "harness session ended",
-            json!({"reason": cause}),
-        )
-        .await
+        self.book.end(reason).await
     }
 
     async fn live(&mut self, end: &mut watch::Receiver<End>) -> Result<&'static str> {
-        let mut bus = self.core.subscribe();
+        let mut bus = self.book.core.subscribe();
         let mut look = tokio::time::interval(LOOK);
         let mut idle = Instant::now() + IDLE;
         loop {
@@ -230,7 +154,7 @@ impl Live {
                 }
                 ev = bus.recv() => {
                     let mine = match ev {
-                        Ok(e) => e.kind == skinds::SESSION_INBOX && e.subject == self.s.id,
+                        Ok(e) => e.kind == skinds::SESSION_INBOX && e.subject == self.book.s.id,
                         Err(broadcast::error::RecvError::Lagged(_)) => true,
                         Err(broadcast::error::RecvError::Closed) => return Ok("host_shutdown"),
                     };
@@ -255,50 +179,41 @@ impl Live {
     }
 
     async fn begin(&mut self, item: Option<String>, prompt: String) -> Result<()> {
-        let from = if item.is_some() { "remote" } else { "dispatch" };
         // Again here: the switch may have been thrown since it was queued.
         let checked =
-            kls_core::control::check(&self.core, "prompt", &self.s.id, "local harness").await;
+            kls_core::control::check(&self.book.core, "prompt", &self.book.s.id, "local harness")
+                .await;
         let turn = Turn {
-            mode: &self.s.mode,
-            model: &self.s.model,
-            native: &self.native,
+            mode: &self.book.s.mode,
+            model: &self.book.s.model,
+            native: &self.book.native,
             resume: self.begun,
-            trusted: self.s.trusted,
+            trusted: self.book.s.trusted,
         };
         let run = match checked {
             Err(e) => Err(e.to_string()),
-            Ok(()) => self.s.profile.args(&turn).and_then(|own| {
-                let args = [self.s.pre.clone(), own].concat();
-                Process::start(&self.s.bin, &args, &self.s.cwd).map_err(|e| format!("{e:#}"))
+            Ok(()) => self.profile.args(&turn).and_then(|own| {
+                let args = [self.book.s.pre.clone(), own].concat();
+                Process::start(&self.book.s.bin, &args, &self.book.s.cwd)
+                    .map_err(|e| format!("{e:#}"))
             }),
         };
-        let hash = hex::encode(Sha256::digest(prompt.as_bytes()));
         let mut run = match run {
             Ok(run) => run,
-            Err(why) => {
-                self.ack(item.as_deref(), "refused", &why).await;
-                self.say("error", &why, "").await?;
-                let p = json!({"prompt": hash, "from": from, "reason": why});
-                return self
-                    .audit(kinds::HARNESS_PROMPT_REFUSED, "harness prompt refused", p)
-                    .await;
-            }
+            Err(why) => return self.book.refuse(item.as_deref(), &prompt, &why).await,
         };
         if let Some(input) = &run.input {
-            let _ = input.send(output::prompt(self.s.profile.kind, &prompt));
+            let _ = input.send(output::prompt(self.profile.kind, &prompt));
         }
-        if !self.s.profile.answers() {
+        if !self.profile.answers() {
             run.input = None;
         }
         self.run = Some(run);
         (self.said, self.interrupted) = (None, false);
-        self.say("user", &prompt, "").await?;
-        self.ack(item.as_deref(), "done", "").await;
+        self.book.say("user", &prompt, "").await?;
+        self.book.ack(item.as_deref(), "done", "").await;
         self.save().await?;
-        let p = json!({"prompt": hash, "from": from, "verdict": "not screened"});
-        self.audit(kinds::HARNESS_PROMPT_TYPED, "harness prompt sent", p)
-            .await
+        self.book.sent(item.is_some(), &prompt).await
     }
 
     async fn heard(&mut self, said: Said) -> Result<()> {
@@ -307,21 +222,21 @@ impl Live {
             Said::Gone { ok, stderr } => return self.turn_over(ok, &stderr).await,
         };
         let mut changed = false;
-        for ev in output::read(self.s.profile.kind, &line) {
+        for ev in output::read(self.profile.kind, &line) {
             match ev {
                 Event::Native(id) => {
-                    changed |= self.native != id;
-                    self.native = id;
+                    changed |= self.book.native != id;
+                    self.book.native = id;
                     self.begun = true;
                 }
                 Event::Model(m) => {
-                    changed |= self.model != m;
-                    self.model = m;
+                    changed |= self.book.model != m;
+                    self.book.model = m;
                 }
                 Event::Entry { role, text, tool } => {
                     let again = role == "system" && !self.notes.insert(text.clone());
                     if !again && !text.trim().is_empty() {
-                        self.say(role, &text, &tool).await?;
+                        self.book.say(role, &text, &tool).await?;
                     }
                 }
                 Event::Ask {
@@ -344,7 +259,7 @@ impl Live {
                     self.asks.retain(|a| a.id != id);
                     changed = true;
                 }
-                Event::Used(u) => self.used(u),
+                Event::Used(u) => self.book.used(&u, 1),
                 Event::Total(t) => self.total(t),
                 Event::Done(r) => {
                     self.said = Some(r);
@@ -373,7 +288,7 @@ impl Live {
                 let lines = stderr.lines().map(str::trim).filter(|l| !l.is_empty());
                 let mut last: Vec<&str> = lines.rev().take(4).collect();
                 last.reverse();
-                let name = self.s.profile.name;
+                let name = self.profile.name;
                 Some(match last.join(" ") {
                     why if why.is_empty() => format!("{name} stopped without an answer"),
                     why => format!("{name} stopped: {}", clean_line(&why, 600)),
@@ -382,17 +297,9 @@ impl Live {
         };
         if let Some(why) = why {
             let role = if self.interrupted { "system" } else { "error" };
-            self.say(role, &why, "").await?;
+            self.book.say(role, &why, "").await?;
         }
         self.save().await
-    }
-
-    fn used(&mut self, u: ModelUsage) {
-        let same = |x: &&mut ModelUsage| x.provider == u.provider && x.model == u.model;
-        match self.usage.iter_mut().find(same) {
-            Some(x) => add(x, &u, 1),
-            None => self.usage.push(u),
-        }
     }
 
     /// A harness that counts the whole native session: what was used before
@@ -403,24 +310,18 @@ impl Live {
             self.before = Some(t);
             return;
         };
-        add(&mut t, before, -1);
-        t.model = if self.model.is_empty() {
+        book::add(&mut t, before, -1);
+        t.model = if self.book.model.is_empty() {
             "default".into()
         } else {
-            self.model.clone()
+            self.book.model.clone()
         };
-        self.usage = vec![t];
+        self.book.usage = vec![t];
     }
 
     /// Takes what was queued for the session. True: it was told to stop.
     async fn inbox(&mut self) -> Result<bool> {
-        let store = self.core.store().clone();
-        for i in store
-            .inbox_unacked_after(&self.s.id, self.inbox_seen)
-            .await?
-        {
-            self.inbox_seen = i.seq;
-            self.core.inbox_delivered(&self.s.id, i.seq).await?;
+        for i in self.book.news().await? {
             if self.take(&i).await? {
                 return Ok(true);
             }
@@ -433,18 +334,12 @@ impl Live {
         let refused = match InboxBody::of(i) {
             Err(e) => format!("{e:#}"),
             Ok(InboxBody::Prompt { text, attachments }) => {
-                if !attachments.is_empty() {
-                    "files need belai".into()
-                } else if self.queue.len() >= MAX_QUEUE {
-                    "too many prompts wait already".into()
-                } else {
-                    match check_prompt(&text) {
-                        Ok(p) => {
-                            self.queue.push_back((Some(i.id.clone()), p));
-                            return Ok(false);
-                        }
-                        Err(why) => why,
+                match book::queued(&text, &attachments, self.queue.len()) {
+                    Ok(p) => {
+                        self.queue.push_back((Some(i.id.clone()), p));
+                        return Ok(false);
                     }
+                    Err(why) => why,
                 }
             }
             Ok(InboxBody::Answer {
@@ -459,7 +354,7 @@ impl Live {
                     .answer(&question_id, decision == "allow_once", "")
                     .await?
                 {
-                    self.ack(id, "done", "").await;
+                    self.book.ack(id, "done", "").await;
                     return Ok(false);
                 } else {
                     "that question is closed".into()
@@ -467,7 +362,7 @@ impl Live {
             }
             Ok(InboxBody::Command { name, .. }) => match name.as_str() {
                 "stop" => {
-                    self.ack(id, "done", "").await;
+                    self.book.ack(id, "done", "").await;
                     return Ok(true);
                 }
                 "interrupt" | "cancel" => {
@@ -475,13 +370,13 @@ impl Live {
                         self.interrupted = true;
                         run.signal(Signal::Interrupt);
                     }
-                    self.ack(id, "done", "").await;
+                    self.book.ack(id, "done", "").await;
                     return Ok(false);
                 }
                 other => format!("{} needs belai", clean_line(other, 40)),
             },
         };
-        self.ack(id, "refused", &refused).await;
+        self.book.ack(id, "refused", &refused).await;
         Ok(false)
     }
 
@@ -499,51 +394,10 @@ impl Live {
         let outcome = if allow { "allowed" } else { "denied" };
         self.save().await?;
         let p = json!({"tool": a.tool, "outcome": outcome, "reason": why});
-        self.audit("harness.ask.answered", "harness question answered", p)
+        self.book
+            .audit("harness.ask.answered", "harness question answered", p)
             .await?;
         Ok(true)
-    }
-
-    async fn ack(&self, item: Option<&str>, status: &str, detail: &str) {
-        if let Some(item) = item
-            && let Err(e) = self
-                .core
-                .inbox_ack(&self.node, &self.s.id, item, status, detail)
-                .await
-        {
-            tracing::warn!(session = %self.s.id, "inbox ack: {e:#}");
-        }
-    }
-
-    async fn say(&mut self, role: &str, text: &str, tool: &str) -> Result<()> {
-        let mut meta = json!({"harness": self.s.profile.id});
-        if !tool.is_empty() {
-            meta["tool"] = tool.into();
-        }
-        if role == "user" {
-            meta["origin"] = "keleustes".into();
-        }
-        let e = Entry {
-            idx: self.next,
-            role: role.into(),
-            text: text.into(),
-            at: now_ms(),
-            meta_json: json!({"type": role, "name": tool, "meta": meta}).to_string(),
-        };
-        self.core
-            .session_append(&self.node, &self.s.id, &[e])
-            .await?;
-        self.next += 1;
-        Ok(())
-    }
-
-    async fn audit(&self, kind: &str, action: &str, mut payload: Value) -> Result<()> {
-        payload["harness"] = self.s.profile.id.into();
-        payload["node"] = self.node.as_str().into();
-        payload["session"] = self.s.id.as_str().into();
-        self.core
-            .harness_audit(kind, action, payload, &self.node, &self.s.id, "keleustes")
-            .await
     }
 
     async fn save(&self) -> Result<()> {
@@ -554,78 +408,27 @@ impl Live {
             (None, None) if !self.queue.is_empty() => "live",
             (None, None) => "idle",
         };
-        let sum = |f: fn(&ModelUsage) -> i64| self.usage.iter().map(f).sum::<i64>();
-        let title = match self.s.prompt.lines().next() {
-            Some(l) if !l.is_empty() => clean_line(l, 80),
-            _ => format!("{} session", self.s.profile.name),
-        };
-        self.core
-            .session_upsert(
-                &self.node,
-                Session {
-                    id: self.s.id.clone(),
-                    title,
-                    cwd: self.s.cwd.display().to_string(),
-                    repo: self.s.repo.clone(),
-                    branch: self.s.branch.clone(),
-                    // As belai's harness sessions: the provider is the harness.
-                    provider: self.s.profile.id.into(),
-                    model: self.model.clone(),
-                    kind: "harness".into(),
-                    state: state.into(),
-                    mode: self.s.mode.clone(),
-                    dispatch_id: self.s.dispatch_id.clone(),
-                    card_id: self.s.card_id.clone(),
-                    run_id: self.s.run_id.clone(),
-                    started_at: self.started_at,
-                    updated_at: now_ms(),
-                    input_tokens: sum(|u| u.input_tokens),
-                    output_tokens: sum(|u| u.output_tokens),
-                    cost_usd: self.usage.iter().map(|u| u.cost_usd).sum(),
-                    pending_question_id: ask.map(|a| a.id.clone()).unwrap_or_default(),
-                    pending_question: ask.map(|a| a.title.clone()).unwrap_or_default(),
-                    ..Default::default()
-                },
-            )
-            .await?;
         let option = |id: &str, label: &str| AskOption {
             id: id.into(),
             label: label.into(),
         };
-        self.core
-            .session_extras_apply(
-                &self.node,
-                &self.s.id,
-                ExtrasUpdate {
-                    pending_ask: ask.map(|a| PendingAsk {
-                        id: a.id.clone(),
-                        kind: "permission".into(),
-                        title: a.title.clone(),
-                        tool: a.tool.clone(),
-                        options: vec![option("allow_once", "Allow once"), option("deny", "Deny")],
-                        asked_at: a.at,
-                        ..Default::default()
-                    }),
-                    accepts: Some(Accepts {
-                        prompts: true,
-                        answers: self.s.profile.answers(),
-                        controls: true,
-                        controls_allowed: vec!["stop".into(), "interrupt".into()],
-                        ..Default::default()
-                    }),
-                    usage: self.usage.clone(),
-                    harness: Some(SessionHarness {
-                        harness: self.s.profile.id.into(),
-                        version: self.s.version.clone(),
-                        session_id: self.native.clone(),
-                        transcript_source: "json".into(),
-                        end: None,
-                    }),
-                    ..Default::default()
-                },
-            )
-            .await?;
-        Ok(())
+        let ask = ask.map(|a| PendingAsk {
+            id: a.id.clone(),
+            kind: "permission".into(),
+            title: a.title.clone(),
+            tool: a.tool.clone(),
+            options: vec![option("allow_once", "Allow once"), option("deny", "Deny")],
+            asked_at: a.at,
+            ..Default::default()
+        });
+        self.book
+            .save(Now {
+                state,
+                ask,
+                answers: self.profile.answers(),
+                source: "json",
+            })
+            .await
     }
 }
 
@@ -633,14 +436,4 @@ impl Live {
 async fn drain(mut run: Process) {
     let gone = async { while let Some(Said::Line(_)) = run.said.recv().await {} };
     let _ = tokio::time::timeout(Duration::from_secs(8), gone).await;
-}
-
-/// Adds `b` to `a`, `sign` times, never below nothing.
-fn add(a: &mut ModelUsage, b: &ModelUsage, sign: i64) {
-    let f = |x: &mut i64, y: i64| *x = (*x + sign * y).max(0);
-    f(&mut a.input_tokens, b.input_tokens);
-    f(&mut a.output_tokens, b.output_tokens);
-    f(&mut a.cache_read_tokens, b.cache_read_tokens);
-    f(&mut a.cache_write_tokens, b.cache_write_tokens);
-    a.cost_usd = (a.cost_usd + sign as f64 * b.cost_usd).max(0.0);
 }

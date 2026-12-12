@@ -1,32 +1,45 @@
 //! Harness sessions on this machine without belai.
 //!
 //! Keleustes serves one node of its own, in this process, while belai is not
-//! here: it runs Claude Code, Codex and pi in their JSON modes and keeps each
-//! as an ordinary session. It takes harness sessions and no other work
+//! here. Claude Code, Codex and pi run in their JSON modes; they and others
+//! also run in a terminal of their own. Each is an ordinary session. It takes harness sessions and no other work
 //! (`Capabilities.harness_only`), steps aside when belai is back, and stops
 //! for the kill switch and a revoked node like any host.
 //!
 //! What belai adds and this has not: the screening of prompts, a sandbox,
-//! vault keys, the Screen tab and A2A. See docs/harness-sessions.md.
+//! vault keys and A2A. See docs/harness-sessions.md.
 
+mod book;
+#[cfg_attr(not(unix), allow(dead_code))]
 mod env;
+// What only the terminal uses has no user on Windows.
+#[cfg_attr(not(unix), allow(dead_code))]
+mod launch;
 mod output;
 mod process;
 mod profile;
+#[cfg(unix)]
+mod pty;
 mod session;
+#[cfg(unix)]
+mod tail;
+#[cfg(unix)]
+mod terminal;
 #[cfg(all(test, unix))]
 mod tests;
 
 use anyhow::{Context, Result};
+use book::{End, How, Start};
 use kls_core::Core;
 use kls_core::belai::bootstrap::{self, setting_on};
 use kls_core::belai::launch::WORKSPACE;
+use kls_core::harness::OPT_HARNESS_RUN;
 use kls_core::sessions::{Completion, SessionQuery};
 use kls_node::{Hub, LocalLink};
 use kls_proto::v1::{self as pb, node_frame, server_frame};
 use kls_store::{Capabilities, HostInfo, Node, now_ms};
-use profile::Found;
-use session::{End, Live, Start};
+use profile::{Found, JSON, TERMINAL};
+use session::Live;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -38,6 +51,9 @@ pub mod keys {
     /// The folders such a session may work in, comma separated. Unset: those
     /// belai here offered.
     pub const DIRS: &str = "harness.local_dirs";
+    /// "json" (default) or "terminal": how a harness that can do both runs
+    /// when a session does not say.
+    pub const MODE: &str = "harness.local_mode";
 }
 
 const MAX_SESSIONS: usize = 3;
@@ -55,10 +71,13 @@ pub fn register() {
     register_extra(
         "harness_local",
         "Harnesses without belai",
-        "Claude Code, Codex and pi run on this machine when belai does not. Each runs in its JSON (print) mode with its own sign-in, which its vendor may bill differently from its window. Prompts are not screened and there is no belai sandbox.",
+        "Claude Code, Codex, pi and other harnesses run on this machine when belai does not, each with its own sign-in. Prompts are not screened and there is no belai sandbox.",
         vec![
             Field::new(keys::ON, "Run harness sessions without belai", Kind::Bool, "true")
                 .help("Off: they need belai rc, here or on another host."),
+            Field::new(keys::MODE, "How they run", Kind::Enum, JSON)
+                .opts(&[(JSON, "JSON mode"), (TERMINAL, "Terminal")])
+                .help("json: the harness's JSON (print) mode, which its vendor may bill differently from its window. terminal: its own window, shown on the Screen tab. A new session can choose the other; a harness that has only one uses that."),
             Field::new(keys::DIRS, "Folders they may work in", Kind::StrList, "")
                 .hint("~/src, ~/work")
                 .help("Comma separated; folders inside them count. Empty: the folders belai here offered, or ~/keleustes-work."),
@@ -378,17 +397,29 @@ impl Host {
                 anyhow::bail!("{MAX_SESSIONS} sessions run here already");
             }
             let Some(start) = self.admit(&d, found, dirs).await? else {
-                return Ok(None);
+                return Ok(false);
             };
-            let mut s = Live::new(self.core().clone(), node.into(), start);
-            s.open().await?;
-            anyhow::Ok(Some(s))
+            match start.how {
+                How::Json(p) => {
+                    let mut s = Live::new(self.core().clone(), node.into(), start, p);
+                    s.open().await?;
+                    live.spawn(s.run(ends.clone()));
+                }
+                #[cfg(unix)]
+                How::Terminal(l) => {
+                    let home = self.home.clone();
+                    let mut s =
+                        terminal::Terminal::new(self.hub.clone(), home, node.into(), start, l);
+                    s.open().await?;
+                    live.spawn(s.run(ends.clone()));
+                }
+                #[cfg(not(unix))]
+                How::Terminal(_) => anyhow::bail!("there is no terminal for it here"),
+            }
+            anyhow::Ok(true)
         };
         match started.await {
-            Ok(None) => {}
-            Ok(Some(s)) => {
-                live.spawn(s.run(ends.clone()));
-            }
+            Ok(_) => {}
             Err(e) => {
                 let c = Completion {
                     job_id: id,
@@ -432,18 +463,22 @@ impl Host {
         if !f.info.launchable() {
             anyhow::bail!("{} cannot be started: {}", f.info.name, f.info.detail);
         }
+        let how = self.how(f, d.options.get(OPT_HARNESS_RUN)).await?;
         let cwd = inside(&expand(&self.home, &d.cwd), dirs)?;
         let prompt = match d.prompt.trim() {
             "" if !d.harness_resume.is_empty() => String::new(),
-            _ => session::check_prompt(&d.prompt).map_err(anyhow::Error::msg)?,
+            _ => book::check_prompt(&d.prompt).map_err(anyhow::Error::msg)?,
         };
         let start = Start {
             id: uuid::Uuid::now_v7().to_string(),
             dispatch_id: d.id.clone(),
-            trusted: f.profile.trusts(&self.home, &cwd),
+            trusted: f.profile.is_some_and(|p| p.trusts(&self.home, &cwd)),
+            harness: f.info.id.clone(),
+            name: f.info.name.clone(),
+            flags: f.flags(&d.harness_mode).map_err(anyhow::Error::msg)?,
+            how,
             branch: branch(&cwd).await,
             repo: d.repo.clone(),
-            profile: f.profile,
             bin: f.path.clone(),
             pre: f.pre.clone(),
             version: f.info.version.clone(),
@@ -456,14 +491,50 @@ impl Host {
             run_id: d.run_id.clone(),
         };
         // Its arguments must hold before a session exists to fail in.
-        let t = profile::Turn {
-            mode: &start.mode,
-            model: &start.model,
-            native: &start.resume,
-            ..Default::default()
+        let args = match how {
+            How::Json(p) => p.args(&profile::Turn {
+                mode: &start.mode,
+                model: &start.model,
+                native: &start.resume,
+                ..Default::default()
+            }),
+            How::Terminal(l) => l.args(&launch::Values {
+                // One that is to come has the same shape.
+                native: match start.resume.as_str() {
+                    "" => &start.id,
+                    id => id,
+                },
+                sid: &start.id,
+                resume: !start.resume.is_empty(),
+                model: &start.model,
+                mode: &start.flags,
+            }),
         };
-        f.profile.args(&t).map_err(anyhow::Error::msg)?;
+        args.map_err(anyhow::Error::msg)?;
         Ok(Some(start))
+    }
+
+    /// How `f` runs this time: as the session asks, else as the setting
+    /// says if it can, else the one way it has.
+    async fn how(&self, f: &Found, asked: Option<&String>) -> Result<How> {
+        let json = f.profile.map(How::Json);
+        let terminal = f.launch.map(How::Terminal);
+        let name = &f.info.name;
+        if let Some(asked) = asked.filter(|a| !a.is_empty()) {
+            let how = match asked.as_str() {
+                JSON => json,
+                TERMINAL => terminal,
+                _ => None,
+            };
+            return how.with_context(|| format!("{name} does not run that way here"));
+        }
+        let set = self.core().store().setting(keys::MODE).await?;
+        let how = if set.as_deref() == Some(TERMINAL) {
+            terminal.or(json)
+        } else {
+            json.or(terminal)
+        };
+        how.with_context(|| format!("{name} cannot be run here"))
     }
 
     /// The folders a session may work in, as they really are.
