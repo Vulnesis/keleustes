@@ -19,9 +19,10 @@
 //! 3. **Start rc.** With a local belai profile paired to this server and no
 //!    live daemon, `belai rc --detach`. With no profile at all, a single-use
 //!    join token is minted and redeemed locally (`belai connect <token>`)
-//!    first. A profile paired with another server, or a revoked one, is left
-//!    alone: the owner decides. The options last launched from Fleet
-//!    ([`keys::RC_OPTIONS`]) are passed on; only [`launch`] restarts a live rc.
+//!    first. A revoked one rejoins the same way, but only when the owner asks.
+//!    A profile paired with another server is left alone. The options last
+//!    launched from Fleet ([`keys::RC_OPTIONS`]) are passed on; only [`launch`]
+//!    and a rejoin restart a live rc.
 //!
 //! Every command runs from an argv (no shell); its output goes to
 //! `<data>/belai-bootstrap.log`. Installs and rc starts are audited
@@ -514,7 +515,9 @@ pub enum Profile {
         node_id: String,
     },
     /// This server revoked it.
-    Revoked,
+    Revoked {
+        node_id: String,
+    },
     /// Paired with another Keleustes (its name, cleaned).
     Other {
         server_name: String,
@@ -545,12 +548,11 @@ pub fn profile_state(active: Option<&str>, profile_json: Option<&str>, server_id
             },
         };
     }
+    let node_id = crate::harness::clean_line(&field("nodeId"), 64);
     if !field("revoked").is_empty() {
-        return Profile::Revoked;
+        return Profile::Revoked { node_id };
     }
-    Profile::Ours {
-        node_id: crate::harness::clean_line(&field("nodeId"), 64),
-    }
+    Profile::Ours { node_id }
 }
 
 fn read_profile(sys: &dyn Sys, env: &Env, server_id: &str) -> Profile {
@@ -565,6 +567,22 @@ fn read_profile(sys: &dyn Sys, env: &Env, server_id: &str) -> Profile {
         .filter(|id| valid_id(id))
         .and_then(|id| sys.read(&factory.join(id).join("profile.json")));
     profile_state(active.as_deref(), json.as_deref(), server_id)
+}
+
+/// [`read_profile`], and what this server knows of the node: one revoked while
+/// belai was not linked has no mark in its own profile yet.
+async fn profile_here(core: &Core, sys: &dyn Sys, env: &Env) -> Profile {
+    let server_id = core.server_id().await.unwrap_or_default();
+    let p = read_profile(sys, env, &server_id);
+    if let Profile::Ours { node_id } = &p
+        && let Ok(Some(n)) = core.store().node(node_id).await
+        && n.revoked_at.is_some()
+    {
+        return Profile::Revoked {
+            node_id: node_id.clone(),
+        };
+    }
+    p
 }
 
 // ---- The machine ------------------------------------------------------------
@@ -712,10 +730,25 @@ pub struct BootstrapStatus {
     pub belai: String,
     pub cli: String,
     pub rc_running: bool,
+    /// This Keleustes revoked the belai here. It rejoins when the owner asks.
+    pub revoked: bool,
+    /// The node belai here is, or was before it was revoked. Empty: none of
+    /// this Keleustes's.
+    pub node_id: String,
     pub at_ms: i64,
 }
 
+const REVOKED: &str = "belai here was revoked. Start it to join it again";
+
 impl BootstrapStatus {
+    fn place(&mut self, p: &Profile) {
+        (self.revoked, self.node_id) = match p {
+            Profile::Ours { node_id } => (false, node_id.clone()),
+            Profile::Revoked { node_id } => (true, node_id.clone()),
+            Profile::None | Profile::Other { .. } => (false, String::new()),
+        };
+    }
+
     pub fn busy(&self) -> bool {
         matches!(
             self.phase,
@@ -822,6 +855,11 @@ pub fn locate(tool: Tool) -> Option<PathBuf> {
     path_of(&sys, &sys.env(), tool)
 }
 
+/// This machine's name, as belai and the broker report it. Empty: unknown.
+pub fn hostname() -> String {
+    kls_scan::machine::hostname()
+}
+
 /// The node id this machine's belai has in this Keleustes, when it is joined
 /// to it.
 pub async fn local_node_id(core: &Core) -> Option<String> {
@@ -871,10 +909,10 @@ pub async fn check(core: &Core) {
     let Some(_claim) = Claim::take(&RUNNING) else {
         return;
     };
-    check_with(&RealSys::new(core.data_dir()), shared()).await;
+    check_with(core, &RealSys::new(core.data_dir()), shared()).await;
 }
 
-async fn check_with(sys: &dyn Sys, st: &Mutex<BootstrapStatus>) {
+async fn check_with(core: &Core, sys: &dyn Sys, st: &Mutex<BootstrapStatus>) {
     let env = sys.env();
     let belai = find(sys, &env, Tool::Belai).await;
     let live = match &belai.path {
@@ -884,10 +922,12 @@ async fn check_with(sys: &dyn Sys, st: &Mutex<BootstrapStatus>) {
             .is_ok_and(|r| r.ok()),
         None => false,
     };
+    let here = profile_here(core, sys, &env).await;
     set(st, |s| {
         s.belai = found_text(&belai);
         s.rc_running = live;
-        if live {
+        s.place(&here);
+        if live && !s.revoked {
             s.phase = Phase::Done;
             s.message = "belai rc is running".into();
             s.manual.clear();
@@ -895,6 +935,7 @@ async fn check_with(sys: &dyn Sys, st: &Mutex<BootstrapStatus>) {
             // Why the last launch failed stays in view.
             s.phase = Phase::Idle;
             s.message = match belai.path {
+                Some(_) if s.revoked => REVOKED,
                 Some(_) => "belai rc is not running",
                 None => "belai is not installed",
             }
@@ -1177,17 +1218,24 @@ async fn start_rc(
             .collect::<Vec<_>>()
             .join(" ")
     };
-    let server_id = core.server_id().await.unwrap_or_default();
+    let here = profile_here(core, sys, env).await;
+    let rejoin = matches!(here, Profile::Revoked { .. });
+    set(st, |s| s.place(&here));
+    let mut label = "belai on this machine (bootstrap)".to_string();
+    if let Profile::Revoked { node_id } = &here
+        && let Ok(Some(n)) = core.store().node(node_id).await
+    {
+        label = n.name;
+    }
     let mut connected = None;
-    match read_profile(sys, env, &server_id) {
+    match here {
         Profile::Ours { .. } => {}
-        Profile::Revoked => {
-            fail(
-                st,
-                "this machine's belai node was revoked; Keleustes does not rejoin it on its own"
-                    .into(),
-                vec![format!("{} connect leave", s_path(belai))],
-            );
+        // Revoking it was the owner's decision, and so is taking it back.
+        Profile::Revoked { .. } if trigger == Trigger::Startup => {
+            set(st, |s| {
+                s.phase = Phase::Idle;
+                s.message = REVOKED.into();
+            });
             return;
         }
         Profile::Other { server_name } => {
@@ -1200,32 +1248,31 @@ async fn start_rc(
             );
             return;
         }
-        Profile::None => {
+        Profile::None | Profile::Revoked { .. } => {
             set(st, |s| {
                 s.phase = Phase::Connecting;
                 s.message = "Joining belai on this machine…".into();
             });
-            let (token_id, token) =
-                match minter.mint_join("belai on this machine (bootstrap)").await {
-                    Ok(t) => t,
-                    Err(e) => {
-                        fail(
-                            st,
-                            format!("cannot mint a join token: {e:#}"),
-                            vec![
-                                "keleustes token new".into(),
-                                format!("{} connect <token>", s_path(belai)),
-                            ],
-                        );
-                        return;
-                    }
-                };
+            let (token_id, token) = match minter.mint_join(&label).await {
+                Ok(t) => t,
+                Err(e) => {
+                    fail(
+                        st,
+                        format!("cannot mint a join token: {e:#}"),
+                        vec![
+                            "keleustes token new".into(),
+                            format!("{} connect <token>", s_path(belai)),
+                        ],
+                    );
+                    return;
+                }
+            };
             let ran = sys
                 .run(&[b.clone(), "connect".into(), token], QUICK)
                 .await
                 .unwrap_or_default();
-            let joined =
-                ran.ok() && matches!(read_profile(sys, env, &server_id), Profile::Ours { .. });
+            let now = profile_here(core, sys, env).await;
+            let joined = ran.ok() && matches!(now, Profile::Ours { .. });
             audit(
                 core,
                 trigger,
@@ -1234,7 +1281,7 @@ async fn start_rc(
                     "belai.rc_autostart joined this machine: {}",
                     if joined { "ok" } else { "failed" }
                 ),
-                json!({ "step": "connect", "token_id": token_id,
+                json!({ "step": "connect", "token_id": token_id, "rejoin": rejoin,
                         "outcome": if joined { "ok" } else { "failed" },
                         "error": (!joined).then(|| ran.last_line()) }),
             )
@@ -1250,6 +1297,7 @@ async fn start_rc(
                 );
                 return;
             }
+            set(st, |s| s.place(&now));
             connected = Some(token_id);
         }
     }
@@ -1257,7 +1305,8 @@ async fn start_rc(
         .run(&[b.clone(), "rc".into(), "--status".into()], QUICK)
         .await
         .unwrap_or_default();
-    if status.ok() && trigger != Trigger::Launch {
+    // A live rc gave its link up for good when the node was revoked.
+    if status.ok() && trigger != Trigger::Launch && !rejoin {
         set(st, |s| {
             s.phase = Phase::Done;
             s.message = "belai rc is running".into();

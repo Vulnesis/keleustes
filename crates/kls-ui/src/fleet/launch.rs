@@ -54,9 +54,9 @@ impl Here {
         }
     }
 
-    /// belai has something to do: start, or restart with other options.
+    /// belai has something to do: start, rejoin, or restart with other options.
     fn belai_turn(&self, st: &BootstrapStatus) -> bool {
-        self.belai && (!st.rc_running || self.saved.rc.as_ref() != Some(&self.rc))
+        self.belai && (!st.rc_running || st.revoked || self.saved.rc.as_ref() != Some(&self.rc))
     }
 
     fn broker_turn(&self, st: &BrokerStatus) -> bool {
@@ -89,22 +89,25 @@ impl Here {
                 return no("Let this Keleustes take the model broker over, or turn it off");
             }
         }
-        // true: a restart.
-        let belai = self.belai_turn(rc).then_some(rc.rc_running);
+        let verb = |again: bool| if again { "Restarts" } else { "Starts" };
+        let belai = self.belai_turn(rc).then(|| {
+            if rc.revoked {
+                "Rejoins"
+            } else {
+                verb(rc.rc_running)
+            }
+        });
         let kls = self
             .broker_turn(broker)
-            .then_some(broker.phase == BrokerPhase::Running);
-        let verb = |again: bool| if again { "Restarts" } else { "Starts" };
+            .then(|| verb(broker.phase == BrokerPhase::Running));
         let what = match (belai, kls) {
             (None, None) => return no("Running with these options"),
-            (Some(a), None) => format!("{} belai", verb(a)),
-            (None, Some(b)) => format!("{} the model broker", verb(b)),
-            (Some(a), Some(b)) if a == b => format!("{} belai and the model broker", verb(a)),
-            (Some(a), Some(b)) => format!(
-                "{} belai and {} the model broker",
-                verb(a),
-                verb(b).to_lowercase()
-            ),
+            (Some(a), None) => format!("{a} belai"),
+            (None, Some(b)) => format!("{b} the model broker"),
+            (Some(a), Some(b)) if a == b => format!("{a} belai and the model broker"),
+            (Some(a), Some(b)) => {
+                format!("{a} belai and {} the model broker", b.to_lowercase())
+            }
         };
         (format!("{what} on this host"), true)
     }
@@ -137,6 +140,17 @@ impl Remote {
             ttl_minutes: (kls_node::token::DEFAULT_TTL_MS / 60_000).to_string(),
             copied: String::new(),
         }
+    }
+
+    /// For a host that has the programs and its projects already.
+    fn rejoin(name: &str, broker: bool) -> Self {
+        let mut r = Self::new();
+        r.label = name.into();
+        r.opts.rejoin = true;
+        (r.opts.belai, r.opts.broker) = (!broker, broker);
+        r.opts.install = Install::Present;
+        r.opts.rc.dirs.clear();
+        r
     }
 
     /// The tokens that still fit the form, as (belai, broker).
@@ -219,14 +233,31 @@ impl Launch {
                 broker_boot::status().phase,
                 BrokerPhase::Running | BrokerPhase::Unsupported
             );
-        let l = Self::new(if up { Side::Remote } else { Side::Here });
+        Self::new(if up { Side::Remote } else { Side::Here }).load(model, None)
+    }
+
+    /// The window for a node that was revoked, with only its own program on.
+    pub(super) fn rejoin(model: &Model, node: &kls_store::Node, here: bool) -> Self {
+        let broker = node.kind == "broker";
+        let mut l = Self::new(if here { Side::Here } else { Side::Remote });
+        l.remote = Remote::rejoin(&node.name, broker);
+        l.load(model, Some(broker))
+    }
+
+    /// Reads this machine and its saved options. `only` leaves one program on:
+    /// the broker (true) or belai.
+    fn load(self, model: &Model, only: Option<bool>) -> Self {
         look(model);
-        let here = l.here.clone();
+        let here = self.here.clone();
         model.act(move |m| async move {
-            *here.lock().unwrap() = Some(Here::new(saved(m.core()).await));
+            let mut h = Here::new(saved(m.core()).await);
+            if let Some(broker) = only {
+                (h.belai, h.broker) = (!broker, broker);
+            }
+            *here.lock().unwrap() = Some(h);
             Ok(None)
         });
-        l
+        self
     }
 
     fn new(side: Side) -> Self {

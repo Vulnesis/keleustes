@@ -247,3 +247,32 @@ fn the_trays_token_is_ready_to_copy() {
     assert!(w.copied.contains("belai connect kls1.from-the-tray"));
     assert!(!w.copied.contains("kls-broker"));
 }
+
+#[test]
+fn a_revoked_belai_can_be_launched_while_its_rc_runs() {
+    let saved = Saved {
+        rc: Some(RcOptions::this_host()),
+        ..Default::default()
+    };
+    let mut h = Here::new(saved);
+    let mut f = facts(true, BrokerPhase::Running);
+    f.rc.revoked = true;
+    assert_eq!(
+        h.say(&f.rc, &f.broker),
+        ("Rejoins belai on this host".into(), true)
+    );
+    assert!(h.belai_turn(&f.rc));
+    h.belai = false;
+    assert!(!h.say(&f.rc, &f.broker).1);
+}
+
+#[test]
+fn a_remote_rejoin_has_the_nodes_name_and_program() {
+    let r = Remote::rejoin("build-box", false);
+    assert_eq!(r.label, "build-box");
+    assert_eq!((r.opts.belai, r.opts.with_broker()), (true, false));
+    assert_eq!(r.opts.validate(), Ok(()));
+    let r = Remote::rejoin("gpu", true);
+    assert_eq!((r.opts.belai, r.opts.with_broker()), (false, true));
+    assert_eq!(r.opts.validate(), Ok(()));
+}

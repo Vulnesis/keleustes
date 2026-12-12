@@ -5,7 +5,8 @@
 //! rows of their own, without it.
 //!
 //! The list is read host by host with the same limit for each, so a busy
-//! host cannot push the others out. What an offline host last reported stays.
+//! host cannot push the others out. What an offline host last reported stays,
+//! unless it was revoked and joined again: its new node reports the same files.
 
 use crate::Core;
 use anyhow::Result;
@@ -70,7 +71,13 @@ pub fn owner<'a>(links: &'a [HarnessLink], harness: &str, native_id: &str) -> Op
 pub async fn catalog(core: &Core, node_id: &str, per_host: i64) -> Result<Catalog> {
     let store = core.store();
     let mut out = Catalog::default();
-    for node in store.nodes().await? {
+    let nodes = store.nodes().await?;
+    let joined: HashSet<&str> = nodes
+        .iter()
+        .filter(|n| n.revoked_at.is_none() && !n.host.host_id.is_empty())
+        .map(|n| n.host.host_id.as_str())
+        .collect();
+    for node in &nodes {
         if node.kind != "node" || (!node_id.is_empty() && node.id != node_id) {
             continue;
         }
@@ -81,15 +88,25 @@ pub async fn catalog(core: &Core, node_id: &str, per_host: i64) -> Result<Catalo
                 ..Default::default()
             })
             .await?;
-        let natives = store
-            .native_sessions(&NativeQuery {
-                node_id: node.id.clone(),
-                limit: per_host,
-                ..Default::default()
-            })
-            .await?;
+        // Only the records of a node its host replaced are still its own.
+        let replaced = node.revoked_at.is_some() && joined.contains(node.host.host_id.as_str());
+        let natives = if replaced {
+            Vec::new()
+        } else {
+            store
+                .native_sessions(&NativeQuery {
+                    node_id: node.id.clone(),
+                    limit: per_host,
+                    ..Default::default()
+                })
+                .await?
+        };
         out.more |= sessions.len() as i64 >= per_host || natives.len() as i64 >= per_host;
-        let links = store.harness_links(&node.id).await?;
+        let links = if replaced {
+            Vec::new()
+        } else {
+            store.harness_links(&node.id).await?
+        };
         let mut taken = HashSet::new();
         for s in sessions {
             let link = links.iter().find(|l| {
@@ -265,5 +282,34 @@ mod tests {
         assert_eq!(c.rows.len(), 2);
         assert_eq!(of(&c, "first").native.as_ref().unwrap().key, "kx");
         assert_eq!(of(&c, "second").native.as_ref().unwrap().key, "ky");
+    }
+
+    #[tokio::test]
+    async fn a_host_that_joined_again_lists_its_files_once() {
+        let (core, _d) = core().await;
+        let host = kls_store::HostInfo {
+            host_id: "h".into(),
+            ..Default::default()
+        };
+        core.store().update_node_host("n1", &host).await.unwrap();
+        ran(&core, "n1", "record", "x").await;
+        let rows = |n| [native(n, "kx", "x", 5), native(n, "ky", "y", 6)];
+        report(&core, "n1", &rows("n1")).await;
+        core.store().revoke_node("n1", "test").await.unwrap();
+        let c = catalog(&core, "", PAGE).await.unwrap();
+        assert_eq!(c.rows.len(), 2, "nothing replaced it yet");
+
+        core.store().update_node_host("n2", &host).await.unwrap();
+        report(&core, "n2", &rows("n2")).await;
+        let c = catalog(&core, "", PAGE).await.unwrap();
+        assert!(of(&c, "record").native.is_none(), "the record stays");
+        let natives: Vec<&str> = c
+            .rows
+            .iter()
+            .filter_map(|r| r.native.as_ref())
+            .map(|n| n.node_id.as_str())
+            .collect();
+        assert_eq!(natives, ["n2", "n2"]);
+        assert_eq!(c.rows.len(), 3);
     }
 }

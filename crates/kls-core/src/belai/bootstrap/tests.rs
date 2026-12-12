@@ -454,7 +454,9 @@ fn profiles_relate_to_this_server() {
             Some(&p(SERVER, json!({"revoked": "revoked"}))),
             SERVER
         ),
-        Profile::Revoked
+        Profile::Revoked {
+            node_id: "n1".into()
+        }
     );
     match profile_state(Some("other"), Some(&p("other", json!({}))), SERVER) {
         Profile::Other { server_name } => assert!(!server_name.contains('\u{1b}')),
@@ -849,12 +851,13 @@ async fn a_host_with_no_projects_gets_a_folder() {
 
 #[tokio::test]
 async fn a_look_only_asks_belai() {
+    let (core, _d) = core().await;
     let fake = paired(Fake::new(linux()), true);
     let st = Mutex::default();
-    check_with(&fake, &st).await;
+    check_with(&core, &fake, &st).await;
     assert!(st.lock().unwrap().rc_running);
     fake.st.lock().unwrap().rc_live = false;
-    check_with(&fake, &st).await;
+    check_with(&core, &fake, &st).await;
     let s = st.lock().unwrap().clone();
     assert_eq!((s.phase, s.rc_running), (Phase::Idle, false));
     assert!(
@@ -889,4 +892,76 @@ async fn a_failed_launch_keeps_the_earlier_options() {
     };
     assert!(launch_with(&core, &fake, &minter, &bad, &st).await.is_err());
     assert_eq!(fake.runs().len(), n, "nothing ran");
+}
+
+/// belai's own profile says the node was revoked.
+fn marked(fake: Fake) -> Fake {
+    let profile = fake.profile_dir().join(SERVER).join("profile.json");
+    let json = json!({"serverId": SERVER, "nodeId": "n1", "revoked": "revoked from Fleet"});
+    fake.with(|st| {
+        st.files.insert(profile, json.to_string());
+    })
+}
+
+#[tokio::test]
+async fn a_revoked_node_rejoins_only_when_the_owner_asks() {
+    for trigger in [Trigger::Owner, Trigger::Launch] {
+        let (core, _d) = core().await;
+        let fake = marked(paired(Fake::new(linux()), false));
+        let minter = Minter(StdMutex::new(0));
+        let st = Mutex::default();
+        run_with(&core, &fake, &minter, Trigger::Startup, &st).await;
+        let s = st.lock().unwrap().clone();
+        assert_eq!((s.phase, s.revoked), (Phase::Idle, true));
+        assert_eq!((s.message.as_str(), s.node_id.as_str()), (REVOKED, "n1"));
+        assert_eq!(*minter.0.lock().unwrap(), 0);
+        assert!(kinds(&core).await.is_empty());
+
+        run_with(&core, &fake, &minter, trigger, &st).await;
+        let s = st.lock().unwrap().clone();
+        assert_eq!((s.phase, s.revoked), (Phase::Done, false));
+        assert_eq!((s.rc_running, s.node_id.as_str()), (true, "n9"));
+        assert_eq!(*minter.0.lock().unwrap(), 1);
+        assert_eq!(fake.runs().last().unwrap(), "/u/bin/belai rc --detach");
+    }
+}
+
+#[tokio::test]
+async fn a_live_rc_restarts_on_the_new_identity() {
+    let (core, _d) = core().await;
+    // Revoked while belai was not linked: only this server knows.
+    core.store()
+        .insert_node("n1", "box", &Default::default(), "c", "t")
+        .await
+        .unwrap();
+    core.store().revoke_node("n1", "test").await.unwrap();
+    let fake = paired(Fake::new(linux()), true);
+    let st = Mutex::default();
+    check_with(&core, &fake, &st).await;
+    let s = st.lock().unwrap().clone();
+    assert_eq!(
+        (s.phase, s.revoked, s.rc_running),
+        (Phase::Idle, true, true)
+    );
+    assert_eq!(s.message, REVOKED);
+
+    let minter = Minter(StdMutex::new(0));
+    run_with(&core, &fake, &minter, Trigger::Owner, &st).await;
+    let runs = fake.runs();
+    assert_eq!(
+        runs[runs.len() - 2..],
+        ["/u/bin/belai rc --stop", "/u/bin/belai rc --detach"]
+    );
+    assert!(!st.lock().unwrap().revoked);
+}
+
+#[tokio::test]
+async fn a_failed_rejoin_stays_revoked() {
+    let (core, _d) = core().await;
+    let fake = marked(paired(Fake::new(linux()), false)).with(|st| st.connect_fails = true);
+    let st = Mutex::default();
+    run_with(&core, &fake, &Minter(StdMutex::new(0)), Trigger::Owner, &st).await;
+    let s = st.lock().unwrap().clone();
+    assert_eq!((s.phase, s.revoked), (Phase::Failed, true));
+    assert!(!fake.runs().iter().any(|r| r.contains("--detach")));
 }

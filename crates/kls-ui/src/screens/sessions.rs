@@ -891,21 +891,31 @@ impl Screen {
                 });
                 ui.add_space(6.0);
                 native_sessions::facts_ui(ui, n, &node_name(data, &n.node_id));
+                let node = data.nodes.iter().find(|x| x.id == n.node_id);
+                let revoked = node.is_some_and(|x| x.revoked_at.is_some());
                 if !data.online.contains(&n.node_id) {
                     let at = fmt::ago(now_ms(), n.seen_at);
-                    ui.label(
-                        RichText::new(format!("The host is offline · as of {at}")).color(p.muted),
-                    );
+                    let what = if revoked { "was revoked" } else { "is offline" };
+                    ui.label(RichText::new(format!("The host {what} · as of {at}")).color(p.muted));
                 }
-                if !n.refusal.is_empty() {
+                if !n.refusal.is_empty() && !revoked {
                     ui.label(RichText::new(&n.refusal).color(p.muted));
                 }
                 if let Some(note) = data.originals.get(&n.key) {
                     ui.label(icons::label(icons::ROCKET, note));
                 }
                 ui.add_space(10.0);
-                if let Some(node) = data.nodes.iter().find(|x| x.id == n.node_id) {
+                if let Some(node) = node.filter(|_| !revoked) {
                     ui.horizontal(|ui| self.native.actions_ui(ui, model, n, node));
+                }
+                if let Some(node) = node.filter(|x| crate::fleet::can_rejoin(x, &data.nodes)) {
+                    let text = icons::label(icons::ARROW_CLOCKWISE, "Rejoin host");
+                    if theme::primary_button(ui, &text)
+                        .on_hover_text("Its sessions can be followed and continued once it joins")
+                        .clicked()
+                    {
+                        model.notify(crate::model::Notice::Rejoin(node.id.clone()));
+                    }
                 }
             });
     }

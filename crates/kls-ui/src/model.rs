@@ -30,6 +30,8 @@ pub enum Notice {
         token: String,
         expires_at: i64,
     },
+    /// Open Fleet's window that joins this revoked node's host again.
+    Rejoin(String),
 }
 
 #[derive(Clone)]
