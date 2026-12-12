@@ -59,8 +59,14 @@ struct ListData {
     originals: Arc<HashMap<String, String>>,
 }
 
-/// Keleustes runs the session itself, in the harness's JSON mode: there is no
-/// terminal, and it takes no files or A2A.
+/// Keleustes runs the session itself: it takes no files or A2A.
+fn without_belai(data: &ListData, s: &Session) -> bool {
+    let n = data.nodes.iter().find(|n| n.id == s.node_id);
+    n.is_some_and(|n| n.host.capabilities.harness_only)
+}
+
+/// It runs in the harness's JSON mode, so there is no screen to show or keys
+/// to press.
 fn no_terminal(d: &Detail) -> bool {
     let h = d.extras.as_ref().and_then(|x| x.harness.as_ref());
     h.is_some_and(|h| h.transcript_source == "json")
@@ -1242,7 +1248,10 @@ impl Screen {
                             );
                         } else if open && is_harness && accepts.as_ref().is_some_and(|a| a.controls)
                         {
-                            let allow = super::harness_screen::allowed_keys(&data.nodes, &s);
+                            let allow = match no_terminal(&detail) {
+                                true => Vec::new(),
+                                false => super::harness_screen::allowed_keys(&data.nodes, &s),
+                            };
                             super::harness_screen::keys_ui(ui, model, &s.id, &allow);
                             ui.add_space(6.0);
                         } else if open && accepts.as_ref().is_some_and(|a| a.controls) {
@@ -1265,7 +1274,7 @@ impl Screen {
                         if open {
                             if !detail.read_only {
                                 let node = node_name(data, &s.node_id);
-                                let files = !no_terminal(&detail);
+                                let files = !without_belai(data, &s);
                                 self.composer_ui(ui, model, &s.id, &node, accepts.as_ref(), files);
                             }
                         } else {
@@ -1315,8 +1324,8 @@ impl Screen {
             .show(ui, |ui| {
                 let harness = kls_core::harness::session_harness(&s).map(str::to_string);
                 // A followed native session has no screen of its own here.
-                let bare = no_terminal(&detail);
-                let screen = harness.is_some() && !detail.read_only && !bare;
+                let bare = without_belai(data, &s);
+                let screen = harness.is_some() && !detail.read_only && !no_terminal(&detail);
                 ui.horizontal(|ui| {
                     for (tab, icon, word) in [
                         (DetailTab::Transcript, icons::LIST, "Transcript"),

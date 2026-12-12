@@ -519,6 +519,7 @@ fn host_info(h: &pb::HostAdvert) -> HostInfo {
                 modes: x.modes.clone(),
                 transcript: x.transcript.clone(),
                 allow_keys: x.allow_keys.clone(),
+                runs: Vec::new(),
                 path: x.path.clone(),
                 version_hash: x.version_hash.clone(),
                 probed_at_ms: x.probed_at_ms,

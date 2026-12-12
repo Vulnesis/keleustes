@@ -65,6 +65,10 @@ pub enum SessionsCmd {
         /// Run a third-party harness the node advertises instead of belai.
         #[arg(long)]
         harness: Option<String>,
+        /// json or terminal: how Keleustes runs the harness itself, on its
+        /// own node (--harness only). Unset: the harness.local_mode setting.
+        #[arg(long, default_value = "")]
+        run: String,
         /// A vault key id to hand to the harness (its key mode permitting).
         #[arg(long)]
         key: Option<String>,
@@ -622,6 +626,7 @@ pub async fn run(core: &Core, hub: &kls_node::Hub, cmd: &SessionsCmd, ctx: &Ctx)
             wait_for,
             timeout,
             harness,
+            run,
             key,
             resume,
             answers_file,
@@ -676,6 +681,7 @@ pub async fn run(core: &Core, hub: &kls_node::Hub, cmd: &SessionsCmd, ctx: &Ctx)
                 let req = kls_core::harness::HarnessRequest {
                     node_id: node.clone(),
                     harness: h.clone(),
+                    run: run.clone(),
                     cwd: cwd.clone(),
                     prompt: prompt.clone(),
                     mode: mode.clone(),

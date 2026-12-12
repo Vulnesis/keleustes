@@ -134,6 +134,8 @@ impl KeyPolicy {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct HarnessRequest {
+    /// "json" or "terminal" on a host that offers both; "" as it is set.
+    pub run: String,
     pub node_id: String,
     pub harness: String,
     pub cwd: String,
@@ -186,6 +188,9 @@ pub fn model_shape(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "._:/@-".contains(c))
 }
 
+/// The dispatch option that says how Keleustes runs the harness itself.
+pub const OPT_HARNESS_RUN: &str = "harness_run";
+
 /// Plans a harness dispatch against what the node advertises, the key
 /// policy and the vault's keys (metadata only). Pure: no I/O.
 pub fn plan(
@@ -209,6 +214,9 @@ pub fn plan(
     }
     if !req.resume.is_empty() && (!h.resume || !id_shape(&req.resume, 64)) {
         return Err("that native session cannot be resumed".into());
+    }
+    if !req.run.is_empty() && !h.runs.contains(&req.run) {
+        return Err(format!("{} does not run that way there", h.name));
     }
     if req.cwd.trim().is_empty() {
         return Err("pick a directory".into());
@@ -250,6 +258,10 @@ pub fn plan(
         card_id: req.card_id.clone(),
         run_id: req.run_id.clone(),
         vault_providers: key.iter().map(|k| k.provider.clone()).collect(),
+        options: (!req.run.is_empty())
+            .then(|| (OPT_HARNESS_RUN.to_string(), req.run.clone()))
+            .into_iter()
+            .collect(),
         ..Default::default()
     };
     let fields = HarnessFields {

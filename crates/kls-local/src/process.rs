@@ -83,7 +83,7 @@ impl Process {
 }
 
 /// Signals the harness's group: the commands it runs are in it too.
-fn kill_group(pid: u32, hard: bool, interrupt: bool) {
+pub fn kill_group(pid: u32, hard: bool, interrupt: bool) {
     #[cfg(unix)]
     if pid > 0 {
         let sig = match (hard, interrupt) {

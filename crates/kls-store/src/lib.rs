@@ -267,6 +267,9 @@ pub struct HarnessInfo {
     pub startup_measured_at_ms: i64,
     /// How the A2A bridge reaches the harness: "mcp", "cli" or "" (none).
     pub a2a_via: String,
+    /// The ways Keleustes itself can run it: "json", "terminal". Empty from
+    /// belai, which has one.
+    pub runs: Vec<String>,
 }
 
 /// One machine-readable harness caveat.

@@ -22,13 +22,15 @@ pub struct AgentPicker {
     /// The vault key picked for this session (hand-off); None is own login.
     pub key_id: Option<String>,
     pub resume: String,
+    /// "json" or "terminal" where Keleustes runs it itself; "" as it is set.
+    pub run: String,
 }
 
 /// What the dialog shows when no node offers a harness.
 pub const NO_HARNESSES: &str =
     "No other agent was found on this node. belai rc looks for them when it starts.";
 
-const NO_NODE: &str = "A node needs to be online and running belai rc. Without belai, Claude Code, Codex or pi on this machine can run a session once it is signed in.";
+const NO_NODE: &str = "A node needs to be online and running belai rc. Without belai, Claude Code, Codex, pi or another harness on this machine can run a session once it is signed in.";
 
 fn state_note(h: &HarnessInfo) -> String {
     match h.state.as_str() {
@@ -63,6 +65,7 @@ impl AgentPicker {
             cwd: cwd.trim().into(),
             prompt: prompt.trim().into(),
             mode: self.mode.clone(),
+            run: self.run.clone(),
             model: self.model.trim().into(),
             resume: self.resume.trim().into(),
             key_id: self.key_id.clone(),
@@ -161,6 +164,25 @@ impl AgentPicker {
             adopts = native(&self.resume);
         }
         if !adopts {
+            if h.runs.len() > 1 {
+                let runs = [
+                    ("", "As in Settings"),
+                    ("json", "JSON mode"),
+                    ("terminal", "Terminal"),
+                ];
+                let help = match self.run.as_str() {
+                    "json" => {
+                        "Each prompt is one run of its JSON (print) mode, which its vendor may bill differently from its window."
+                    }
+                    "terminal" => {
+                        "It runs in its own window, shown on the Screen tab. What it asks there shows as a question here."
+                    }
+                    _ => "Settings, Harnesses without belai decides.",
+                };
+                Field::new("Runs in")
+                    .help(help)
+                    .segments(ui, &mut self.run, &runs);
+            }
             if !h.modes.is_empty() {
                 Field::new("Mode").segments(ui, &mut self.mode, &modes(h));
             }
@@ -810,7 +832,10 @@ mod tests {
 
     #[test]
     fn new_session_spec_picks_harness() {
-        let mut a = AgentPicker::default();
+        let mut a = AgentPicker {
+            run: "terminal".into(),
+            ..Default::default()
+        };
         assert!(a.request("n1", "/w", "hi").is_none(), "belai by default");
         a.harness = Some("claude-code".into());
         a.mode = "plan".into();
@@ -825,6 +850,7 @@ mod tests {
             ("claude-code", "/w", "hi", "plan")
         );
         assert!(r.key_id.is_none(), "own login by default");
+        assert_eq!(r.run, "terminal");
     }
 
     #[test]

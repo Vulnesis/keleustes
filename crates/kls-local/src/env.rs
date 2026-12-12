@@ -40,14 +40,21 @@ pub fn kept(name: &str) -> bool {
     KEEP.contains(&name) || KEEP_PREFIX.iter().any(|p| name.starts_with(p))
 }
 
-pub fn clean() -> Vec<(OsString, OsString)> {
+fn with(own: [(&str, &str); 2]) -> Vec<(OsString, OsString)> {
     std::env::vars_os()
         .filter(|(k, _)| k.to_str().is_some_and(kept))
-        .chain([
-            ("TERM".into(), "dumb".into()),
-            ("NO_COLOR".into(), "1".into()),
-        ])
+        .chain(own.map(|(k, v)| (k.into(), v.into())))
         .collect()
+}
+
+/// For a run whose output is read by a program.
+pub fn clean() -> Vec<(OsString, OsString)> {
+    with([("TERM", "dumb"), ("NO_COLOR", "1")])
+}
+
+/// For a run in a terminal.
+pub fn terminal() -> Vec<(OsString, OsString)> {
+    with([("TERM", "xterm-256color"), ("COLORTERM", "truecolor")])
 }
 
 #[cfg(test)]
