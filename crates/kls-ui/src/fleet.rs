@@ -322,6 +322,9 @@ fn capability_tags(c: &kls_store::Capabilities) -> Vec<String> {
     if c.remote_control {
         out.push("rc".to_string());
     }
+    if c.harness_only {
+        out.push("harness sessions only".into());
+    }
     if c.gh_authenticated {
         out.push("gh".into());
     }

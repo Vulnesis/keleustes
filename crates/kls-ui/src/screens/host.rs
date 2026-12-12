@@ -559,7 +559,8 @@ impl ConfigEdit {
 
 /// Why a session cannot be dispatched to the node now.
 fn dispatch_off(host: &kls_store::HostInfo, revoked: bool, g: &Gates) -> Option<&'static str> {
-    if revoked || !host.capabilities.remote_control {
+    let c = &host.capabilities;
+    if revoked || !(c.remote_control || c.harness_only) {
         Some("No rc on host")
     } else if !g.online {
         Some("Offline")

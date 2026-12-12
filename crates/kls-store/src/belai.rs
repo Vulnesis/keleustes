@@ -69,7 +69,8 @@ pub struct SessionHarness {
     pub harness: String,
     pub version: String,
     pub session_id: String,
-    /// "native" or "screen".
+    /// "native", "screen", or "json": Keleustes runs it itself and reads its
+    /// JSON output, so there is no terminal to show or type into.
     pub transcript_source: String,
     /// How it ended (SessionEnd, OP-2); `None` while it runs.
     #[serde(default)]

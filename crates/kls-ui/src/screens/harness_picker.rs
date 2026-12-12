@@ -28,6 +28,8 @@ pub struct AgentPicker {
 pub const NO_HARNESSES: &str =
     "No other agent was found on this node. belai rc looks for them when it starts.";
 
+const NO_NODE: &str = "A node needs to be online and running belai rc. Without belai, Claude Code, Codex or pi on this machine can run a session once it is signed in.";
+
 fn state_note(h: &HarnessInfo) -> String {
     match h.state.as_str() {
         "gui" => "open only".into(),
@@ -70,24 +72,25 @@ impl AgentPicker {
     }
 
     /// The Agent tiles: belai, what the node can start, then what it only
-    /// detected. `belai_version` labels the belai tile.
-    pub fn agent_ui(&mut self, ui: &mut egui::Ui, belai_version: &str, list: &[HarnessInfo]) {
+    /// detected. `belai` is its version there; None: the node has none.
+    pub fn agent_ui(&mut self, ui: &mut egui::Ui, belai: Option<&str>, list: &[HarnessInfo]) {
         let p = palette(ui.ctx());
         let (ready, detected) = kls_core::harness::picker(list);
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
             ui.label(weight("Agent", 500.0).size(13.0).color(p.text));
-            let n = 1 + ready.len() + detected.len();
+            let own = usize::from(belai.is_some());
+            let n = own + ready.len() + detected.len();
             let grid = kit::Grid::new(190.0).gap(8.0).keep_width().tight_rows();
             grid.show(ui, n, |ui, i, _| {
-                if i == 0 {
+                if let Some(version) = belai.filter(|_| i == 0) {
                     let on = self.harness.is_none();
-                    let note = format!("{belai_version} belai sandbox");
+                    let note = format!("{version} belai sandbox");
                     if tile(ui, icons::ROBOT, "belai", note.trim(), Some(on)).clicked() && !on {
                         *self = Self::default();
                         note_edit(ui.ctx());
                     }
-                } else if let Some(h) = ready.get(i - 1) {
+                } else if let Some(h) = ready.get(i - own) {
                     let on = self.harness.as_deref() == Some(&h.id);
                     let r = tile(
                         ui,
@@ -103,7 +106,7 @@ impl AgentPicker {
                         };
                         note_edit(ui.ctx());
                     }
-                } else if let Some(h) = detected.get(i - 1 - ready.len()) {
+                } else if let Some(h) = detected.get(i - own - ready.len()) {
                     let note = format!("detected · {}", state_note(h));
                     let r = tile(ui, icons::PROHIBIT, &h.name, &note, None);
                     if !h.detail.is_empty() {
@@ -215,6 +218,8 @@ impl AgentPicker {
                 icons::WARNING,
                 "The harness, its tools and this user can read the key.",
             )
+        } else if h.grant_env.is_empty() {
+            String::new()
         } else if offered.is_empty() {
             "No vault key is allowed for it. Settings, Harness keys decides that.".into()
         } else {
@@ -389,9 +394,12 @@ pub fn node_rows(nodes: &[Node], online: &[String], now: i64) -> Vec<NodeRow> {
     let mut rows: Vec<NodeRow> = nodes
         .iter()
         .filter(|n| n.revoked_at.is_none())
+        // Keleustes's own host is there only while it serves.
+        .filter(|n| !n.host.capabilities.harness_only || online.contains(&n.id))
         .map(|n| {
             let up = online.contains(&n.id);
-            let rc = n.host.capabilities.remote_control;
+            let c = &n.host.capabilities;
+            let rc = c.remote_control || c.harness_only;
             let at = n.host.harnesses_at;
             let reason = if !up {
                 Some(match n.last_seen_at {
@@ -413,7 +421,12 @@ pub fn node_rows(nodes: &[Node], online: &[String], now: i64) -> Vec<NodeRow> {
             }
         })
         .collect();
-    rows.sort_by_key(|r| !r.usable);
+    let alone = |r: &NodeRow| {
+        let n = nodes.iter().find(|n| n.id == r.id);
+        n.is_some_and(|n| n.host.capabilities.harness_only)
+    };
+    // belai's hosts first: they do more.
+    rows.sort_by_key(|r| (!r.usable, alone(r)));
     rows
 }
 
@@ -432,9 +445,7 @@ fn no_node(d: &mut Parts<'_>, rows: &[NodeRow], st: &bootstrap::BootstrapStatus)
             ui.spacing_mut().item_spacing.y = 2.0;
             let title = "No node can take a session";
             ui.label(weight(title, 600.0).size(15.0).color(p.text));
-            ui.label(
-                RichText::new("A node needs to be online and running belai rc.").color(p.muted),
-            );
+            ui.label(RichText::new(NO_NODE).color(p.muted));
         });
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;

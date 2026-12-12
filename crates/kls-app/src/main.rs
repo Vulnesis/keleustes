@@ -605,6 +605,7 @@ fn main() -> Result<()> {
         .init();
     // The routing queue's settings, so `keleustes config` and Settings know them.
     kls_router::settings::register();
+    kls_local::register();
     let cli = match Cli::try_parse() {
         Ok(c) => c,
         Err(e) => {
@@ -827,6 +828,15 @@ fn main() -> Result<()> {
         rt.spawn(kls_core::operability::keep(core.clone(), hub.clone()));
     }
 
+    // Claude Code, Codex and pi on this machine while belai is not
+    // (docs/harness-sessions.md). Not under --headless, as above.
+    let local = (!cli.headless && !cli.satellite)
+        .then(|| {
+            let _g = rt.enter();
+            kls_local::start(hub.clone())
+        })
+        .flatten();
+
     // New versions of the programs on this machine (docs/updates.md).
     {
         let _g = rt.enter();
@@ -918,6 +928,10 @@ fn main() -> Result<()> {
         }),
     );
     desktop::stop_listening(&data);
+    // What it started must not outlive it.
+    if let Some(l) = local {
+        rt.block_on(l.stop());
+    }
     let next = relaunch.lock().unwrap().take();
     if let Some(exe) = next {
         relaunch::stop(rt, stop_tx, server);

@@ -207,7 +207,12 @@ pub async fn snapshot(core: &Core) -> Result<Snapshot> {
             advertises_agents: kls_core::belai::advertises_agents(&n.host),
             trusted_dirs: n.host.trusted_dirs.clone(),
             can_clone: c.can_clone,
-            dispatch_kinds: c.dispatch_kinds.clone(),
+            // Nothing of belai's fits a host without belai.
+            dispatch_kinds: if c.harness_only {
+                vec!["harness".into()]
+            } else {
+                c.dispatch_kinds.clone()
+            },
             job_kinds: c.job_kinds.clone(),
             slots_max,
             slots_used: busy.get(&n.id).copied().unwrap_or(0),

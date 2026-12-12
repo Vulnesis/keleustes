@@ -17,8 +17,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, mpsc};
-use tokio_stream::Stream;
 use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::{Stream, StreamExt};
 use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 use tonic::{Request, Response, Status, Streaming};
 
@@ -470,6 +470,8 @@ fn host_info(h: &pb::HostAdvert) -> HostInfo {
                 })
                 .collect(),
             harness_sessions: caps.harness_sessions,
+            // Only a host Keleustes serves itself, never one that joins.
+            harness_only: false,
             dispatch_features: caps.dispatch_features.clone(),
             a2a_announce: caps.a2a_announce,
             native_sessions: caps.native_sessions,
@@ -646,19 +648,25 @@ impl NodeRpc for Service {
     }
 }
 
+/// Both ends of a link inside this process ([`Hub::attach_local`]).
+pub struct LocalLink {
+    pub tx: mpsc::Sender<Result<pb::NodeFrame, Status>>,
+    pub rx: mpsc::Receiver<Result<pb::ServerFrame, Status>>,
+}
+
 async fn drive_link(
     hub: Hub,
     node_id: String,
-    mut inbound: Streaming<pb::NodeFrame>,
+    mut inbound: impl Stream<Item = Result<pb::NodeFrame, Status>> + Unpin + Send,
     tx: mpsc::Sender<Result<pb::ServerFrame, Status>>,
 ) -> Result<()> {
     let store = hub.core.store().clone();
 
     // First frame must be Hello.
-    let first = tokio::time::timeout(HELLO_TIMEOUT, inbound.message())
+    let first = tokio::time::timeout(HELLO_TIMEOUT, inbound.next())
         .await
-        .context("hello timeout")??
-        .context("stream closed before hello")?;
+        .context("hello timeout")?
+        .context("stream closed before hello")??;
     let Some(node_frame::Body::Hello(hello)) = first.body else {
         anyhow::bail!("first frame was not hello");
     };
@@ -772,9 +780,9 @@ async fn drive_link(
                     }
                     return Ok(());
                 }
-                r = tokio::time::timeout_at(last_rx + IDLE_TIMEOUT, inbound.message()) => match r {
+                r = tokio::time::timeout_at(last_rx + IDLE_TIMEOUT, inbound.next()) => match r {
                     Err(_) => anyhow::bail!("idle timeout"),
-                    Ok(r) => r?,
+                    Ok(r) => r.transpose()?,
                 },
             };
             let Some(frame) = msg else { return Ok(()) };
@@ -860,6 +868,30 @@ async fn apply(hub: &Hub, node_id: &str, body: Option<node_frame::Body>) -> Resu
 }
 
 impl Hub {
+    /// Links a node this process serves itself (kls-local): the same outbox,
+    /// replay, control and revocation as a link over the network. Only for a
+    /// node that runs harness sessions alone, so no joined host can be
+    /// impersonated from here.
+    pub async fn attach_local(&self, node_id: &str) -> Result<LocalLink> {
+        let node = self.core.store().node(node_id).await?;
+        let node = node.context("unknown node")?;
+        anyhow::ensure!(node.revoked_at.is_none(), "node {} is revoked", node.name);
+        anyhow::ensure!(
+            node.host.capabilities.harness_only,
+            "node {} is not served by Keleustes",
+            node.name
+        );
+        let (tx, inbound) = mpsc::channel(64);
+        let (out, rx) = mpsc::channel(64);
+        let (hub, id) = (self.clone(), node.id);
+        tokio::spawn(async move {
+            if let Err(e) = drive_link(hub, id.clone(), ReceiverStream::new(inbound), out).await {
+                tracing::warn!(node_id = %id, "local link ended: {e:#}");
+            }
+        });
+        Ok(LocalLink { tx, rx })
+    }
+
     /// The CA certificate (PEM) nodes trust after joining.
     pub fn pki_ca_pem(&self) -> String {
         self.pki.ca_cert_pem().to_string()

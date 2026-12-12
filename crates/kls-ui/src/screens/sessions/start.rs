@@ -171,6 +171,8 @@ enum Phase {
     Started,
 }
 
+const WITHOUT_BELAI: &str = "belai is not running here, so prompts are not screened and the session has no Screen tab. The agent runs in its JSON (print) mode, which its vendor may bill differently.";
+
 /// What the form is drawn from.
 struct Facts<'a> {
     rows: Vec<NodeRow>,
@@ -200,6 +202,11 @@ impl<'a> Facts<'a> {
             harnesses,
             ctx,
         }
+    }
+
+    /// The chosen node is Keleustes's own: harness sessions and no more.
+    fn without_belai(&self) -> bool {
+        self.node.is_some_and(|n| n.host.capabilities.harness_only)
     }
 
     /// What the chosen node offers, or under Auto what any of them does.
@@ -242,6 +249,19 @@ impl NewSession {
             mode: String::new(),
             host: Some(p),
             ..Self::open()
+        }
+    }
+
+    /// A node without belai runs a harness session: picks one it can start.
+    fn fit(&mut self, data: &ListData) {
+        let node = data.nodes.iter().find(|n| n.id == self.node_id);
+        let Some(n) = node.filter(|n| n.host.capabilities.harness_only) else {
+            return;
+        };
+        self.run = RunAs::Session;
+        if self.picker.harness.is_none() {
+            let first = n.host.harnesses.iter().find(|h| h.launchable());
+            self.picker.harness = first.map(|h| h.id.clone());
         }
     }
 
@@ -675,14 +695,17 @@ impl NewSession {
         });
         self.place_ui(ui, f);
         if !self.auto() {
-            let version = f.node.map(|x| x.host.belai_version.as_str());
-            self.picker
-                .agent_ui(ui, version.unwrap_or_default(), &f.harnesses);
+            let version = f.node.map_or("", |x| x.host.belai_version.as_str());
+            let belai = (!f.without_belai()).then_some(version);
+            self.picker.agent_ui(ui, belai, &f.harnesses);
         }
         if self.harness().is_some() {
             let resumable = self.resumable(f.ctx);
             self.picker
                 .options_ui(ui, &f.harnesses, &f.ctx.policy, &f.ctx.keys, &resumable);
+            if f.without_belai() {
+                help_line(ui, WITHOUT_BELAI, palette(ui.ctx()).muted);
+            }
             return;
         }
         self.run_ui(ui, f);
@@ -1227,6 +1250,7 @@ impl NewSession {
                 self.node_id = first.id.clone();
             }
         }
+        self.fit(data);
         let f = Facts::new(self, data, hctx);
         let no_node = phase == Phase::Form && f.usable.is_empty() && !self.auto();
         let act = Dialog::new("new_session", icons::TERMINAL_WINDOW, "New session")

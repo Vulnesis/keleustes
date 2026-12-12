@@ -457,7 +457,13 @@ async fn check_dispatch(core: &Core, node: &Node, spec: &DispatchSpec) -> Result
     if !kls_core::gateway::DISPATCH_KINDS.contains(&kind) {
         return Err(format!("unknown dispatch kind {kind:?}"));
     }
-    if !node.host.capabilities.takes_dispatch(kind) {
+    if !node.host.capabilities.takes_work(kind, &spec.harness) {
+        if node.host.capabilities.harness_only {
+            return Err(format!(
+                "{} runs harness sessions only; other work needs belai",
+                node.name
+            ));
+        }
         return Err(format!(
             "node {} does not take {kind} dispatches (update Belai on the host)",
             node.name

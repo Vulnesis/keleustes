@@ -16,6 +16,7 @@ kls-node.workspace = true
 kls-ui.workspace = true
 kls-engine.workspace = true
 kls-forge.workspace = true
+kls-local.workspace = true
 kls-readiness.workspace = true
 kls-recommend.workspace = true
 kls-router.workspace = true

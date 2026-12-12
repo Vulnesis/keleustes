@@ -59,6 +59,13 @@ struct ListData {
     originals: Arc<HashMap<String, String>>,
 }
 
+/// Keleustes runs the session itself, in the harness's JSON mode: there is no
+/// terminal, and it takes no files or A2A.
+fn no_terminal(d: &Detail) -> bool {
+    let h = d.extras.as_ref().and_then(|x| x.harness.as_ref());
+    h.is_some_and(|h| h.transcript_source == "json")
+}
+
 #[derive(Clone, Default)]
 struct Detail {
     id: String,
@@ -1258,7 +1265,8 @@ impl Screen {
                         if open {
                             if !detail.read_only {
                                 let node = node_name(data, &s.node_id);
-                                self.composer_ui(ui, model, &s.id, &node, accepts.as_ref());
+                                let files = !no_terminal(&detail);
+                                self.composer_ui(ui, model, &s.id, &node, accepts.as_ref(), files);
                             }
                         } else {
                             field::bar(ui, |ui| {
@@ -1307,14 +1315,16 @@ impl Screen {
             .show(ui, |ui| {
                 let harness = kls_core::harness::session_harness(&s).map(str::to_string);
                 // A followed native session has no screen of its own here.
-                let screen = harness.is_some() && !detail.read_only;
+                let bare = no_terminal(&detail);
+                let screen = harness.is_some() && !detail.read_only && !bare;
                 ui.horizontal(|ui| {
                     for (tab, icon, word) in [
                         (DetailTab::Transcript, icons::LIST, "Transcript"),
                         (DetailTab::Screen, icons::TERMINAL_WINDOW, "Screen"),
                         (DetailTab::A2a, icons::CHAT_CIRCLE_DOTS, "A2A"),
                     ] {
-                        if tab == DetailTab::Screen && !screen {
+                        if (tab == DetailTab::Screen && !screen) || (tab == DetailTab::A2a && bare)
+                        {
                             continue;
                         }
                         if kit::pill(ui, &icons::label(icon, word), self.tab == tab).clicked() {
@@ -1329,7 +1339,7 @@ impl Screen {
                 ui.add_space(4.0);
                 match self.tab {
                     DetailTab::Screen if screen => self.screen_tab(ui, model, data, &s),
-                    DetailTab::A2a => {
+                    DetailTab::A2a if !bare => {
                         let agent = format!("{}:{}", s.node_id, s.id);
                         if self.a2a.as_ref().is_none_or(|p| p.agent_id() != agent) {
                             self.a2a = Some(super::harness_a2a::A2aPanel::new(model, &agent));

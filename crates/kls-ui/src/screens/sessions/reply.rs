@@ -435,6 +435,7 @@ impl Screen {
         session_id: &str,
         node: &str,
         accepts: Option<&Accepts>,
+        files: bool,
     ) {
         let c = composing(&self.composer, accepts, node);
         let prompt = matches!(parse_composer(&self.composer), Composed::Prompt);
@@ -455,7 +456,7 @@ impl Screen {
             .error(c.error)
             .area_with(ui, composer, 2, |ui, _| {
                 ui.set_min_height(36.0);
-                if prompt {
+                if prompt && files {
                     attach.bar(ui);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -465,7 +466,7 @@ impl Screen {
             });
         let key =
             r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.command);
-        if prompt {
+        if prompt && files {
             attach.ui(ui, model, &format!("sessions/composer/{session_id}"));
         }
         if c.completes {

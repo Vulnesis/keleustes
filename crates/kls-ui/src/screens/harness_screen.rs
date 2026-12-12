@@ -236,6 +236,9 @@ pub fn key_label(key: &str) -> String {
 /// Draws the key row and sends a pressed key through the inbox (kill
 /// switch, allowlist and audit in `Core::harness_key`).
 pub fn keys_ui(ui: &mut egui::Ui, model: &Model, session_id: &str, allow: &[String]) {
+    if allow.is_empty() {
+        return;
+    }
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(icons::label(icons::KEY, "Keys")).small());
         for k in allow {

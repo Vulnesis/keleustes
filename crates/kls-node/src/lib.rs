@@ -22,7 +22,7 @@ pub mod teleport;
 pub mod token;
 
 pub use pki::Pki;
-pub use server::{Hub, run, run_on};
+pub use server::{Hub, LocalLink, run, run_on};
 
 use anyhow::Result;
 use kls_core::Core;

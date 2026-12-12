@@ -833,7 +833,7 @@ impl Trigger {
 }
 
 /// A boolean setting, default on.
-pub(crate) async fn setting_on(core: &Core, key: &str) -> bool {
+pub async fn setting_on(core: &Core, key: &str) -> bool {
     match core.store().setting(key).await {
         Ok(Some(raw)) => crate::audit::config::field(key)
             .map(|f| crate::audit::config::decode(f, &raw))
