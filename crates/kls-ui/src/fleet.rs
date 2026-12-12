@@ -344,6 +344,11 @@ impl Fleet {
             .show_token(token, expires_at);
     }
 
+    /// Opens the window that starts belai and the broker.
+    pub fn launch(&mut self, model: &Model) {
+        self.add = Some(launch::Launch::open(model));
+    }
+
     /// Opens the window that joins a revoked node's host again.
     pub fn rejoin(&mut self, model: &Model, node_id: &str) {
         let snap = model.snapshot();

@@ -36,6 +36,7 @@ pub mod llm;
 /// Native harness sessions and adopting them (harnesses.md G3).
 pub mod native;
 pub mod needs;
+pub mod operability;
 pub mod repo_profile;
 pub mod selfops;
 pub mod sessions;

@@ -820,19 +820,11 @@ fn main() -> Result<()> {
 
     // belai and the Vulnesis CLI on this machine, and a local `belai rc`
     // (kls_core::belai::bootstrap), and the model broker beside it
-    // (kls_core::llm::bootstrap), on a background task: the window never
-    // waits for them. Not under --headless: a server or container should not
+    // (kls_core::llm::bootstrap), kept up on a background task
+    // (kls_core::operability): the window never waits for them. Not under --headless: a server or container should not
     // install binaries or join itself as a node unasked.
     if !cli.headless {
-        let hub = hub.clone();
-        rt.spawn(async move {
-            let belai = kls_core::belai::bootstrap::run(
-                hub.core(),
-                &hub,
-                kls_core::belai::bootstrap::Trigger::Startup,
-            );
-            tokio::join!(belai, kls_core::llm::bootstrap::start(hub.core(), &hub));
-        });
+        rt.spawn(kls_core::operability::keep(core.clone(), hub.clone()));
     }
 
     // New versions of the programs on this machine (docs/updates.md).

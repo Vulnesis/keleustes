@@ -1,7 +1,9 @@
 //! Background model: a snapshot the UI reads, refreshed from the core on
-//! bus events (never on a timer), plus a channel for action results.
+//! bus events, plus a channel for action results. Only whether Keleustes can
+//! operate is looked at on a timer: setting belai up emits no event.
 
 use kls_core::Core;
+use kls_core::operability::{self, State};
 use kls_node::Hub;
 use kls_store::{Event, JoinToken, Node};
 use std::sync::{Arc, Mutex};
@@ -17,6 +19,8 @@ pub struct Snapshot {
     pub tokens: Vec<JoinToken>,
     pub events: Vec<Event>,
     pub error: Option<String>,
+    /// Whether work can run now (the ribbon).
+    pub operability: State,
 }
 
 /// A screen to open and, optionally, an item to focus there.
@@ -32,6 +36,8 @@ pub enum Notice {
     },
     /// Open Fleet's window that joins this revoked node's host again.
     Rejoin(String),
+    /// Open Fleet's window that starts belai and the broker.
+    Launch,
 }
 
 #[derive(Clone)]
@@ -76,27 +82,55 @@ impl Model {
             let mut rx = m.core().subscribe();
             m.refresh().await;
             // Lagged is fine: a refresh re-reads everything anyway.
-            while !matches!(
-                rx.recv().await,
-                Err(tokio::sync::broadcast::error::RecvError::Closed)
-            ) {
-                // Coalesce bursts: drain whatever else is queued.
-                while rx.try_recv().is_ok() {}
-                m.refresh().await;
+            loop {
+                let wait = match m.snapshot().operability {
+                    State::Ready => 15,
+                    _ => 2,
+                };
+                let wait = std::time::Duration::from_secs(wait);
+                match tokio::time::timeout(wait, rx.recv()).await {
+                    Err(_) => m.look().await,
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+                    Ok(_) => {
+                        // Coalesce bursts: drain whatever else is queued.
+                        while rx.try_recv().is_ok() {}
+                        m.refresh().await;
+                    }
+                }
             }
         });
+    }
+
+    /// Looks again at whether work can run; repaints when that changed.
+    async fn look(&self) {
+        let (nodes, was) = {
+            let s = self.snap.lock().unwrap();
+            (s.nodes.clone(), s.operability.clone())
+        };
+        let online = self.hub.online().await;
+        match operability::look(self.core(), &nodes, &online).await {
+            Ok(now) if now != was => {
+                self.snap.lock().unwrap().operability = now;
+                self.ctx.request_repaint();
+            }
+            Ok(_) => {}
+            Err(e) => tracing::debug!("operability: {e:#}"),
+        }
     }
 
     pub async fn refresh(&self) {
         let core = self.core();
         let store = core.store();
         let res: anyhow::Result<Snapshot> = async {
+            let nodes = store.nodes().await?;
+            let online = self.hub.online().await;
             Ok(Snapshot {
+                operability: operability::look(core, &nodes, &online).await?,
                 server_name: core.server_name().await?,
                 server_id: core.server_id().await?,
                 listen_addr: core.listen_addr().await?,
-                nodes: store.nodes().await?,
-                online: self.hub.online().await,
+                nodes,
+                online,
                 tokens: store.list_join_tokens().await?,
                 events: store.recent_events(EVENT_WINDOW).await?,
                 error: None,

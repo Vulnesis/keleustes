@@ -187,6 +187,29 @@ keleustes config belai.auto_install false
 keleustes config belai.rc_autostart false
 ```
 
+While Keleustes runs it looks after both. When belai here is no longer
+connected, or a set-up failed, it runs the set-up again after 1 minute, then 5,
+then 15, then once an hour. The same rules hold: a setting that is off, a node
+you revoked and a broker you stopped stay as they are. Stopping belai with
+`belai rc --stop` in a terminal looks like a crash, so Keleustes starts it
+again unless `belai.rc_autostart` is off.
+
+### When Keleustes cannot operate
+
+A ribbon under the top bar says what is missing, with a button that helps:
+
+| What is wrong | Ribbon |
+| --- | --- |
+| No host runs `belai rc`, here or anywhere else | Red: Keleustes cannot operate until a harness is connected |
+| belai has no provider, and no model broker is online | Amber: run the broker, or add a provider |
+| belai has no provider, and the broker serves no model | Amber: download and run a local model, or add a provider |
+| Something is being started | Amber: what is being done |
+
+A provider counts when belai has a key for it on that host, or the vault has a
+key that host may get. With one, no broker is needed and no ribbon shows. belai
+lists `ollama` and `llama-server` on every host, running or not, so those two do
+not count.
+
 On a machine where belai trusts no project yet, `belai rc` has nothing to offer
 and does not start, so Keleustes makes an empty `~/keleustes-work` for it.
 
