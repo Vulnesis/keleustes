@@ -139,7 +139,12 @@ jobs:
           set -euo pipefail
           curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/protoc.zip" \
             "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-${{ matrix.protoc }}.zip"
-          unzip -q -o "$RUNNER_TEMP/protoc.zip" -d "$RUNNER_TEMP/protoc"
+          # The Windows image has no unzip since 20261207.
+          if command -v unzip >/dev/null; then
+            unzip -q -o "$RUNNER_TEMP/protoc.zip" -d "$RUNNER_TEMP/protoc"
+          else
+            7z x -y -bso0 -o"$RUNNER_TEMP/protoc" "$RUNNER_TEMP/protoc.zip"
+          fi
           echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
 
       - name: Rust toolchain
