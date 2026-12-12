@@ -575,6 +575,21 @@ fn data_dir(cli: &Cli) -> Result<PathBuf> {
     Ok(dirs.data_dir().to_path_buf())
 }
 
+/// Puts the directories programs are installed in on PATH, for every lookup
+/// and child of this process: a desktop menu or a service starts it with less
+/// than the user's shell has.
+fn find_programs() {
+    let mut dirs = kls_core::belai::bootstrap::local_dirs();
+    dirs.extend(kls_scan::which::login_dirs(std::time::Duration::from_secs(
+        3,
+    )));
+    let now = std::env::var_os("PATH").unwrap_or_default();
+    let path = kls_scan::which::extend(&now, dirs);
+    // SAFETY: main calls this before it starts the runtime, the window or any
+    // other thread that reads the environment.
+    unsafe { std::env::set_var("PATH", path) };
+}
+
 fn main() -> Result<()> {
     // Where this binary is, before an update can move it.
     let _ = kls_update::own_exe();
@@ -605,6 +620,9 @@ fn main() -> Result<()> {
             std::process::exit(ax::Code::UsageError.exit());
         }
     };
+    if matches!(cli.cmd, None | Some(Cmd::Open { .. })) {
+        find_programs();
+    }
     let rt = tokio::runtime::Runtime::new()?;
     let prefix = match &cli.data {
         Some(d) => format!("keleustes --data {}", ax::q(&d.to_string_lossy())),

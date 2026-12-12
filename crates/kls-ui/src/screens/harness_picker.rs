@@ -421,7 +421,10 @@ pub fn node_rows(nodes: &[Node], online: &[String], now: i64) -> Vec<NodeRow> {
 /// why, where the belai setup stands, and the button that runs it. `Go` is
 /// [`set_up`], `Also` queues the work for the first free host.
 pub fn no_node_ui(d: &mut Parts<'_>, rows: &[NodeRow]) -> Act {
-    let st = bootstrap::status();
+    no_node(d, rows, &bootstrap::status())
+}
+
+fn no_node(d: &mut Parts<'_>, rows: &[NodeRow], st: &bootstrap::BootstrapStatus) -> Act {
     d.body(|ui| {
         let p = palette(ui.ctx());
         ui.spacing_mut().item_spacing.y = 12.0;
@@ -452,7 +455,7 @@ pub fn no_node_ui(d: &mut Parts<'_>, rows: &[NodeRow]) -> Act {
                 kit::hline_full(ui, p.line);
             }
         });
-        setup_ui(ui, &st);
+        setup_ui(ui, st);
     });
     let verb = match st.phase {
         Phase::Idle | Phase::Disabled => "Set up belai",
@@ -506,6 +509,9 @@ fn setup_ui(ui: &mut egui::Ui, st: &bootstrap::BootstrapStatus) {
 pub fn set_up(model: &Model) {
     model.act(|m| async move {
         bootstrap::run(m.core(), &m.hub, bootstrap::Trigger::Owner).await;
+        // Said as a notice too: the dialog may be scrolled, or closed by now.
+        let st = bootstrap::status();
+        anyhow::ensure!(st.phase != Phase::Failed, "belai setup: {}", st.message);
         Ok(None)
     });
 }
@@ -657,6 +663,51 @@ mod tests {
             grant_env: vec!["ANTHROPIC_API_KEY".into()],
             ..Default::default()
         }
+    }
+
+    /// The texts inside the window one frame paints.
+    fn shown(shape: &egui::Shape, clip: egui::Rect, out: &mut String) {
+        match shape {
+            egui::Shape::Text(t) if clip.intersects(t.visual_bounding_rect()) => {
+                out.push_str(t.galley.text());
+                out.push('\n');
+            }
+            egui::Shape::Vec(v) => v.iter().for_each(|s| shown(s, clip, out)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn a_failed_setup_is_in_view() {
+        let st = bootstrap::BootstrapStatus {
+            phase: Phase::Failed,
+            message: "brew installed belai, but it is not on PATH".into(),
+            manual: vec!["brew install vulnesis/tap/belai".into()],
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut text = String::new();
+        for _ in 0..8 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 700.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                crate::kit::dialog::Dialog::new("t", icons::PLAY, "New session")
+                    .show(ui.ctx(), |d| no_node(d, &[], &st));
+            });
+            out.textures_delta.clear();
+            text.clear();
+            for s in &out.shapes {
+                shown(&s.shape, s.clip_rect, &mut text);
+            }
+        }
+        assert!(text.contains("not on PATH"), "{text}");
+        assert!(text.contains("brew install vulnesis/tap/belai"), "{text}");
+        assert!(text.contains("Install belai"), "{text}");
     }
 
     #[test]

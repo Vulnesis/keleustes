@@ -127,6 +127,10 @@ entry with a bare Exec or its Exec path no longer exists; `--force`
 replaces it anyway. Set `KELEUSTES_NO_MENU_ENTRY=1` to stop the window from
 writing it.
 
+Started this way, Keleustes still finds your programs: it adds the directory
+it was installed to, then your login shell's `PATH`, after its own. It gives
+the shell three seconds to answer. Restart Keleustes after you change `PATH`.
+
 ## Local model broker
 
 `kls-broker` runs model servers on a GPU machine for Keleustes (see
