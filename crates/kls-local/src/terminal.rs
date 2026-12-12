@@ -366,7 +366,10 @@ impl Terminal {
         let Some(mut w) = self.win.take() else {
             return Ok("error");
         };
-        while let Ok(b) = w.pty.out.try_recv() {
+        // Its last words, often why it left, may still be on their way. What
+        // it started can hold the window open, so not for ever.
+        let until = Instant::now() + Duration::from_secs(1);
+        while let Ok(Some(b)) = tokio::time::timeout_at(until, w.pty.out.recv()).await {
             w.out(&b);
         }
         // The last it wrote to its transcript.
