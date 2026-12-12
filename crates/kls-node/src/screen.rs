@@ -40,8 +40,9 @@ pub struct Attached {
 
 impl Hub {
     /// Attaches a viewer to a harness session's screen (audited as the
-    /// owner's), or `None` when the node streams none.
-    pub fn screen(&self, session_id: &str) -> Option<Attached> {
+    /// owner's), or `None` when the node streams none. The UI thread calls
+    /// this outside the runtime, so the audit write is spawned on `rt`.
+    pub fn screen(&self, rt: &tokio::runtime::Handle, session_id: &str) -> Option<Attached> {
         let st = SCREENS.lock().unwrap().get(session_id).cloned()?;
         let rx = st.tx.subscribe();
         let (replay, offset, size) = st.replay.lock().unwrap().clone();
@@ -50,7 +51,7 @@ impl Hub {
         }));
         let core = self.core().clone();
         let sid = session_id.to_string();
-        tokio::spawn(async move {
+        rt.spawn(async move {
             if let Err(e) = core.screen_attached(&sid, "owner").await {
                 tracing::warn!("screen attached: {e:#}");
             }
@@ -173,5 +174,48 @@ impl Screen for Svc {
             }
         });
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The UI thread is not in the runtime: attaching from it must not
+    /// panic, and must still be audited.
+    #[tokio::test]
+    async fn attach_from_outside_the_runtime_is_audited() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = kls_core::Core::open(dir.path(), None).await.unwrap();
+        let hub = crate::hub(core.clone()).await.unwrap();
+        let sid = "screen-outside-runtime";
+        let (down, _down_rx) = mpsc::channel(16);
+        let (tx, _) = broadcast::channel(16);
+        SCREENS.lock().unwrap().insert(
+            sid.into(),
+            Arc::new(State {
+                node_id: "n".into(),
+                replay: Mutex::new((b"hi".to_vec(), 2, None)),
+                tx,
+                down,
+            }),
+        );
+        let rt = tokio::runtime::Handle::current();
+        let attached = std::thread::spawn(move || hub.screen(&rt, sid)).join();
+        SCREENS.lock().unwrap().remove(sid);
+        let attached = attached.expect("attach panicked").expect("no screen");
+        assert_eq!(attached.replay, b"hi");
+        assert_eq!(attached.offset, 2);
+        for _ in 0..100 {
+            let events = core.store().recent_events(50).await.unwrap();
+            if events
+                .iter()
+                .any(|e| e.kind == kls_core::harness::kinds::SCREEN_ATTACHED)
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the attach was not audited");
     }
 }

@@ -1340,7 +1340,7 @@ impl Screen {
             .as_ref()
             .is_none_or(|(id, _, _)| id != &s.id)
         {
-            self.screen_view = model.hub.screen(&s.id).map(|a| {
+            self.screen_view = model.hub.screen(&model.rt, &s.id).map(|a| {
                 let (cols, rows) = a.size.unwrap_or((120, 40));
                 let mut v = super::harness_screen::ScreenView::default();
                 v.open(rows as u16, cols as u16, &a.replay, a.offset);
