@@ -645,12 +645,40 @@ fn path_of(sys: &dyn Sys, env: &Env, tool: Tool) -> Option<PathBuf> {
         .chain(tool.legacy().iter().copied())
         .find_map(|b| sys.which(b));
     on_path.or_else(|| {
-        install_dir(env)
+        tool_dirs(env)
             .into_iter()
-            .chain(env.home.as_ref().map(|h| h.join(".local").join("bin")))
             .map(|d| d.join(tool.file_name(&env.os)))
             .find(|p| sys.is_file(p))
     })
+}
+
+/// Where the programs are when PATH does not name it: an app started from a
+/// desktop menu may not have Homebrew's directory there.
+pub fn tool_dirs(env: &Env) -> Vec<PathBuf> {
+    let exe = env.exe.as_deref();
+    let beside = |p: &Option<PathBuf>| p.as_deref().and_then(Path::parent).map(Path::to_path_buf);
+    let mut out: Vec<PathBuf> = Vec::new();
+    for d in [
+        exe.and_then(cellar_prefix).map(|p| p.join("bin")),
+        exe.and_then(scoop_root).map(|r| r.join("shims")),
+        beside(&env.brew),
+        beside(&env.scoop),
+        install_dir(env),
+        env.home.as_ref().map(|h| h.join(".local").join("bin")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !out.contains(&d) {
+            out.push(d);
+        }
+    }
+    out
+}
+
+/// [`tool_dirs`] of this machine.
+pub fn local_dirs() -> Vec<PathBuf> {
+    tool_dirs(&RealSys::new(Path::new("")).env())
 }
 
 /// Finds `tool` ([`path_of`]) and asks it its version.
@@ -1110,7 +1138,14 @@ async fn run_opts(
         }
     }
     let Some(belai_path) = belai.path.clone() else {
-        fail(st, "belai is not installed".into(), plan.manual.clone());
+        // The install said it went well.
+        let dirs: Vec<String> = tool_dirs(&env).iter().map(|d| s(d)).collect();
+        let message = format!(
+            "{} installed belai, but it is not on PATH or in {}",
+            plan.channel.name(),
+            dirs.join(", ")
+        );
+        fail(st, message, plan.manual.clone());
         return;
     };
     if !rc_autostart {

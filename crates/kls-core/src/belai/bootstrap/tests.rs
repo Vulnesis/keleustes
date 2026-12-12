@@ -23,6 +23,8 @@ struct State {
     rc_fails: bool,
     /// belai trusts nothing here yet.
     no_projects: bool,
+    /// Where brew links what it installs when PATH does not name it.
+    brew_bin: Option<PathBuf>,
     made: Vec<PathBuf>,
 }
 
@@ -94,9 +96,15 @@ impl Sys for Fake {
             ["install", tools @ ..] => {
                 for t in tools {
                     let bin = t.rsplit('/').next().unwrap().to_string();
-                    let p = PathBuf::from(format!("/brew/bin/{bin}"));
-                    st.which.insert(bin, p.clone());
-                    st.versions.insert(p, "v0.0.2".into());
+                    let p = match &st.brew_bin {
+                        Some(d) => d.join(bin),
+                        None => {
+                            let p = PathBuf::from(format!("/brew/bin/{bin}"));
+                            st.which.insert(bin, p.clone());
+                            p
+                        }
+                    };
+                    st.versions.insert(p, "v0.1.0".into());
                 }
                 ok("installed")
             }
@@ -513,6 +521,56 @@ fn release_fake(bin: &[u8], good_sums: bool) -> Fake {
                 .insert(format!("{base}/checksums.txt"), sums.into_bytes());
         }
     })
+}
+
+/// Keleustes from Homebrew, started by a desktop menu: PATH names neither
+/// brew nor what it installed.
+fn from_the_menu(brew_bin: &str) -> Fake {
+    let mut env = linux();
+    env.exe = Some("/home/linuxbrew/.linuxbrew/Cellar/keleustes/0.5.0/bin/keleustes".into());
+    env.exe_dir_writable = true;
+    Fake::new(env).with(|st| st.brew_bin = Some(brew_bin.into()))
+}
+
+#[tokio::test]
+async fn brews_belai_is_found_without_path() {
+    let (core, _d) = core().await;
+    let fake = from_the_menu("/home/linuxbrew/.linuxbrew/bin");
+    let minter = Minter(StdMutex::new(0));
+    let st = Mutex::default();
+    run_with(&core, &fake, &minter, Trigger::Owner, &st).await;
+    let s = st.lock().unwrap().clone();
+    assert_eq!(
+        (s.phase, s.rc_running),
+        (Phase::Done, true),
+        "{}",
+        s.message
+    );
+    assert_eq!(
+        fake.runs().last().unwrap(),
+        "/home/linuxbrew/.linuxbrew/bin/belai rc --detach"
+    );
+    // Installed already: the next run does not install it again.
+    let n = fake.runs().len();
+    run_with(&core, &fake, &minter, Trigger::Owner, &st).await;
+    assert!(!fake.runs()[n..].iter().any(|r| r.contains("install")));
+}
+
+#[tokio::test]
+async fn an_install_that_leaves_no_belai_says_where_it_looked() {
+    let (core, _d) = core().await;
+    let fake = from_the_menu("/nowhere");
+    let st = Mutex::default();
+    run_with(&core, &fake, &Minter(StdMutex::new(0)), Trigger::Owner, &st).await;
+    let s = st.lock().unwrap().clone();
+    assert_eq!(s.phase, Phase::Failed);
+    assert!(
+        s.message.starts_with("brew installed belai, but"),
+        "{}",
+        s.message
+    );
+    assert!(s.message.contains("/home/linuxbrew/.linuxbrew/bin"));
+    assert!(!s.manual.is_empty());
 }
 
 #[tokio::test]
