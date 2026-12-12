@@ -10,6 +10,7 @@ pub mod kit;
 pub mod loader;
 mod model;
 mod relaunch;
+mod ribbon;
 pub mod screens;
 pub mod theme;
 
@@ -483,6 +484,11 @@ impl eframe::App for App {
                     self.screen = Screen::Fleet;
                     self.fleet.rejoin(&self.model, &node_id);
                 }
+                Notice::Launch => {
+                    crate::screens::host::close(ui.ctx());
+                    self.screen = Screen::Fleet;
+                    self.fleet.launch(&self.model);
+                }
                 other => self.toasts.push((other, now + 5.0)),
             }
         }
@@ -611,8 +617,14 @@ impl eframe::App for App {
                             self.set_theme(next);
                         }
                         ui.add_space(8.0);
-                        let c = if online > 0 { pal.green } else { pal.muted };
-                        if kit::chip(ui, &format!("● {online} of {joined} nodes online"), c)
+                        // A broker or a satellite runs no work.
+                        let hosts =
+                            |n: &&kls_store::Node| n.kind == "node" && n.revoked_at.is_none();
+                        let all = snap.nodes.iter().filter(hosts).count();
+                        let up = snap.nodes.iter().filter(hosts);
+                        let up = up.filter(|n| snap.online.contains(&n.id)).count();
+                        let c = if up > 0 { pal.green } else { pal.muted };
+                        if kit::chip(ui, &format!("● {up} of {all} nodes online"), c)
                             .interact(egui::Sense::click())
                             .clicked()
                         {
@@ -623,6 +635,8 @@ impl eframe::App for App {
                     });
                 });
             });
+
+        ribbon::show(ui, &self.model, &snap.operability);
 
         egui::CentralPanel::default()
             .frame(
@@ -656,7 +670,7 @@ impl eframe::App for App {
                             Notice::Info(i) => {
                                 ui.label(i);
                             }
-                            Notice::Token { .. } | Notice::Rejoin(_) => {}
+                            Notice::Token { .. } | Notice::Rejoin(_) | Notice::Launch => {}
                         });
                     }
                 });
