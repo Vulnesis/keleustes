@@ -41,6 +41,8 @@ pub struct HostFacts {
     pub kind: String,
     pub online: bool,
     pub revoked: bool,
+    /// Keleustes runs harnesses here itself, without belai.
+    pub harness_only: bool,
     pub harnesses: Vec<HarnessInfo>,
     /// Providers the host has keys or logins for.
     pub providers: Vec<String>,
@@ -189,6 +191,7 @@ pub async fn snapshot(core: &Core) -> Result<Snapshot> {
             kind: n.kind.clone(),
             online,
             revoked: n.revoked_at.is_some(),
+            harness_only: c.harness_only,
             harnesses: n.host.harnesses.clone(),
             providers: c.providers.iter().map(|p| p.to_ascii_lowercase()).collect(),
             models: c

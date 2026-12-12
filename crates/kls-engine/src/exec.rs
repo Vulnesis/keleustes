@@ -1742,7 +1742,12 @@ impl Engine {
             u.session_id = Some(Some(sid));
         }
         let ended = ev.kind == "session.ended";
-        if has(&FAILURE_WORDS) && (ended || ev.kind.starts_with("dispatch.")) {
+        // Keleustes ends a session it runs without belai when the work is
+        // done, so one that was cut short did not do it.
+        let cut = ended
+            && details.get("harness").is_some()
+            && has(&["user_stop", "host_shutdown", "lost", "revoked"]);
+        if cut || has(&FAILURE_WORDS) && (ended || ev.kind.starts_with("dispatch.")) {
             let err = data_str(data, &["error"]).unwrap_or("");
             details["failure"] = json!(err);
             u.status = Some("failed".into());
@@ -2836,6 +2841,21 @@ impl Engine {
                 .unwrap_or_default(),
             f => f.to_string(),
         };
+        // What of a plain session a harness without belai cannot do.
+        let has_keys = node.config.get("vaultProviders");
+        let has_keys = has_keys
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        let belai_only = match kind {
+            "session" if !node.str("branch").is_empty() => "its branch",
+            "session" if !node.str("tier").is_empty() => "its model tier",
+            "session" if node.budget.is_some_and(|b| b.tokens > 0) => "its token budget",
+            "session" if has_keys => "a vault key",
+            "session" if start_fields(node, kind).is_ok_and(|f| !f.is_empty()) => {
+                "a start option of the step"
+            }
+            _ => "",
+        };
         let labels: Vec<String> = node
             .config
             .get("labels")
@@ -2863,6 +2883,7 @@ impl Engine {
             model: node.str("model").into(),
             step_type: node.kind.clone(),
             est_tokens: node.budget.map(|b| b.tokens).unwrap_or(0).max(0),
+            belai_only: belai_only.into(),
             ..Default::default()
         };
         let work = kls_router::engine::StepWork {
@@ -3079,14 +3100,19 @@ impl Engine {
                 .await;
         }
         use kls_router::engine::Placement;
-        let (node_id, routed) = match self.place(node, run, st, kind, &prior).await? {
+        let (node_id, routed, stand_in) = match self.place(node, run, st, kind, &prior).await? {
             Placement::Run {
                 node_id,
                 provider,
                 model,
                 item_id,
+                harness,
+                cwd,
                 ..
-            } => (node_id, Some((provider, model, item_id))),
+            } => {
+                let stand_in = (!harness.is_empty()).then_some((harness, cwd));
+                (node_id, Some((provider, model, item_id)), stand_in)
+            }
             Placement::Wait {
                 item_id,
                 why,
@@ -3154,6 +3180,14 @@ impl Engine {
             provider = p.clone();
             model = m.clone();
             route_source = "router".into();
+        }
+        // A harness that stands in for belai has its own model, unless the
+        // step names one.
+        if let (Some((h, _)), Some((p, m, _))) = (&stand_in, &routed) {
+            (provider, model) = (p.clone(), m.clone());
+            if m.is_empty() {
+                route_source = format!("harness:{h}");
+            }
         }
         let planned = node.budget.map(|b| b.tokens).unwrap_or(0).max(0);
         let Some((provider, model, tier)) = self
@@ -3255,6 +3289,24 @@ impl Engine {
             ..Default::default()
         };
         fields.apply(&mut spec);
+        if let Some((harness, cwd)) = &stand_in {
+            // What belai alone takes was ruled out when it was placed; the
+            // rest of it (budget, options) is settings nobody would read.
+            spec = DispatchSpec {
+                kind: spec.kind,
+                cwd: cwd.clone(),
+                repo: spec.repo,
+                prompt: spec.prompt,
+                provider: spec.provider,
+                model: spec.model,
+                card_id: spec.card_id,
+                run_id: spec.run_id,
+                harness: harness.clone(),
+                harness_mode: kls_router::decide::harness_mode(node.str("mode")).into(),
+                harness_keys: "own_login".into(),
+                ..Default::default()
+            };
+        }
         let gw = self.core().gateway()?;
         let res = tokio::time::timeout(
             std::time::Duration::from_secs(30),
@@ -3264,7 +3316,7 @@ impl Engine {
         let origin = Origin::engine(json!({
             "runId": run.id, "stepId": st.id, "workflowId": run.workflow_id, "node": node.id,
         }));
-        let target = json!({ "nodeId": node_id, "agent": spec.agent, "crew": spec.crew, "kind": spec.kind, "cardId": spec.card_id });
+        let target = json!({ "nodeId": node_id, "agent": spec.agent, "crew": spec.crew, "kind": spec.kind, "harness": spec.harness, "cardId": spec.card_id });
         let dispatch_id = match res {
             Ok(Ok(id)) => {
                 if let Some((_, _, item)) = &routed
@@ -3365,6 +3417,10 @@ impl Engine {
             "tier": spec.tier, "modelFrom": route_source, "budget": spec.budget,
             "memberModels": spec.member_models, "fields": fields.audit_json(),
         });
+        // Its own session then: see `settle_dispatch`.
+        if stand_in.is_some() {
+            details["harness"] = json!(spec.harness);
+        }
         // A review step that fell back to the reviewer agent says so.
         if !node.str("reviewPath").is_empty() {
             details["reviewPath"] = json!(node.str("reviewPath"));

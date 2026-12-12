@@ -147,6 +147,7 @@ fn scored_of(v: &Value) -> Option<decide::Scored> {
             node_id: c["nodeId"].as_str()?.into(),
             node_name: c["nodeName"].as_str().unwrap_or("").into(),
             harness: c["harness"].as_str().unwrap_or("").into(),
+            cwd: c["cwd"].as_str().unwrap_or("").into(),
             provider: c["provider"].as_str().unwrap_or("").into(),
             model: c["model"].as_str().unwrap_or("").into(),
             tier_rank: c["tierRank"].as_u64().unwrap_or(0) as usize,

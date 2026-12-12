@@ -101,6 +101,7 @@ used (resets in 1h00)").
 
 | Gate | Refuses when | Kind |
 |---|---|---|
+| `belai` | The host runs harnesses without belai, and the work needs belai or there is a belai to do it. | hard |
 | `offline` | The host is offline or revoked. | hard |
 | `halted` | The factory is paused or stopped, or a maintenance window holds dispatch. | hard |
 | `harness` | The host does not take this kind of work (session, worker, crew, job), or is a model broker. A harness session also needs the harness installed, signed in (or a key it can be granted) and offering the mode. A host that lists its models must offer the model. | hard |
@@ -115,6 +116,24 @@ used (resets in 1h00)").
 
 Plan windows are `5h`, `1d` (daily), `7d`, `30d` (monthly), `rpm` and
 `tpm`. belai reports them exactly or as estimates.
+
+## Without belai
+
+A host that has no belai ([harness-sessions.md](harness-sessions.md)) can
+still take a plain session, when:
+
+- no host with belai is online that takes sessions (one that is full counts as
+  online), or the work is pinned to the host without;
+- a harness there is signed in, and its provider is that of the model the work
+  names, if it names one. With none named the harness uses its own;
+- the folder is known: the work's directory, the host's folder with the
+  repository's name, or the only folder it has;
+- nothing in the work is belai's alone: a worker, crew or job, `goal` mode, a
+  branch, a model tier, a token budget, a vault key, or a start option such as
+  `effort` or `dirs`.
+
+Everything else waits for belai, and the reason says what needs it ("its branch
+needs belai").
 
 ## Score
 

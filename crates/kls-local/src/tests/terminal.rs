@@ -195,3 +195,8 @@ async fn without_a_transcript_the_screen_is_the_record() {
         "typed again, sent once"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workflows_session_ends_with_its_work() {
+    a_steps_session_ends_with_its_work(&rig().await).await;
+}

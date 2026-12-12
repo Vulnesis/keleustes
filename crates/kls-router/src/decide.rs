@@ -9,6 +9,7 @@ use serde::Serialize;
 
 use crate::facts::{HostFacts, Snapshot, harness_providers};
 use crate::request::{Pin, Request};
+use kls_store::HarnessInfo;
 
 /// One way to run the work.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -18,6 +19,8 @@ pub struct Candidate {
     pub node_name: String,
     /// "belai" (a belai worker, crew or session), a harness id, or "job".
     pub harness: String,
+    /// The folder a harness stands in for belai in; else "".
+    pub cwd: String,
     /// "" when the work names no model and the vault lists none.
     pub provider: String,
     pub model: String,
@@ -29,8 +32,8 @@ pub struct Candidate {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Refusal {
-    /// "offline", "halted", "harness", "agent", "repo", "needs", "slots",
-    /// "quota", "credit", "budget", "hardware".
+    /// "belai", "offline", "halted", "harness", "agent", "repo", "needs",
+    /// "slots", "quota", "credit", "budget", "hardware".
     pub gate: &'static str,
     pub why: String,
     /// A person may route here anyway (a window nearly used, a busy host).
@@ -230,6 +233,112 @@ fn quota_providers(h: &HostFacts, c: &Candidate) -> Vec<String> {
     }
 }
 
+/// Whether a belai that takes plain sessions is there.
+fn belai_here(s: &Snapshot) -> bool {
+    s.hosts.iter().any(|h| {
+        h.online
+            && !h.revoked
+            && !h.harness_only
+            && h.kind != "broker"
+            && (h.dispatch_kinds.is_empty() || h.dispatch_kinds.iter().any(|k| k == "session"))
+    })
+}
+
+/// The mode a harness runs the work in: belai's `agent` is its default.
+pub fn harness_mode(mode: &str) -> &str {
+    if matches!(mode, "agent" | "default") {
+        ""
+    } else {
+        mode
+    }
+}
+
+/// The folder on `h` that `r` is about.
+fn folder(r: &Request, h: &HostFacts) -> Result<String, String> {
+    let cwd = r.cwd.trim();
+    let dirs = || h.trusted_dirs.iter().map(|d| d.trim_end_matches('/'));
+    if !cwd.is_empty() {
+        let inside = |d: &str| {
+            cwd.strip_prefix(d)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        // The host resolves ~ and links, and checks again.
+        return if cwd.starts_with('~') || dirs().any(inside) {
+            Ok(cwd.into())
+        } else {
+            Err(format!("{cwd} is not in a folder {} may work in", h.name))
+        };
+    }
+    let tail = repo_tail(&r.repo);
+    if tail.is_empty() {
+        let mut all = dirs();
+        return match (all.next(), all.next()) {
+            (Some(d), None) => Ok(d.into()),
+            _ => Err("it names no folder".into()),
+        };
+    }
+    dirs()
+        .find(|d| repo_tail(d) == tail)
+        .map(str::to_string)
+        .ok_or_else(|| format!("{} is not a folder of {}", r.repo, h.name))
+}
+
+/// The harnesses on `h`, which has no belai, that can stand in for belai's
+/// own session, or why none can.
+fn stand_ins(r: &Request, h: &HostFacts, pin: &Pin) -> Result<Vec<Candidate>, String> {
+    let needs = |what: &str| Err(format!("{what} needs belai"));
+    match r.dispatch.as_str() {
+        "job" => return needs("a job"),
+        "crew" => return needs("a crew"),
+        _ if !r.crew.is_empty() => return needs("a crew"),
+        _ if !r.agent.is_empty() => return needs("a worker"),
+        "" | "session" => {}
+        other => return needs(&format!("a {other}")),
+    }
+    if !matches!(r.mode.as_str(), "" | "agent" | "default" | "plan") {
+        return needs(&format!("{} mode", r.mode));
+    }
+    if r.images {
+        return needs("an image");
+    }
+    if !r.belai_only.is_empty() {
+        return needs(&r.belai_only);
+    }
+    let cwd = folder(r, h)?;
+    let set = |a: &str, b: &str| if a.is_empty() { b.trim() } else { a.trim() }.to_string();
+    let provider = set(&pin.provider, &r.provider).to_ascii_lowercase();
+    let model = set(&pin.model, &r.model);
+    let usable = |x: &&HarnessInfo| {
+        x.state == "launch" && x.logged_in && (pin.harness.is_empty() || pin.harness == x.id)
+    };
+    let usable: Vec<&HarnessInfo> = h.harnesses.iter().filter(usable).collect();
+    if usable.is_empty() {
+        return Err(format!("no harness on {} is signed in", h.name));
+    }
+    // A model the step names is kept to: only a harness of its provider.
+    // With none named each uses its own.
+    let named = !provider.is_empty() || !model.is_empty();
+    let out: Vec<Candidate> = usable
+        .into_iter()
+        .filter(|x| !named || harness_providers(x).contains(&provider))
+        .map(|x| Candidate {
+            node_id: h.node_id.clone(),
+            node_name: h.name.clone(),
+            harness: x.id.clone(),
+            cwd: cwd.clone(),
+            provider: provider.clone(),
+            model: model.clone(),
+            tier_rank: 0,
+        })
+        .collect();
+    if out.is_empty() {
+        let what = [provider, model].join("/");
+        let what = what.trim_matches('/');
+        return Err(format!("no harness on {} is known to run {what}", h.name));
+    }
+    Ok(out)
+}
+
 /// Rough dollars for `tokens` when nothing better is known (a blended
 /// $10 per million).
 pub fn est_usd(tokens: i64) -> f64 {
@@ -265,6 +374,15 @@ pub fn gate(
             until: 0,
         })
     };
+    // Before anything else, so a machine without belai never hides why the
+    // ones with it refuse.
+    if h.harness_only && matches!(c.harness.as_str(), "belai" | "job") {
+        let why = match stand_ins(r, h, &Pin::default()) {
+            Err(why) => why,
+            Ok(_) => format!("{} leaves it to belai", h.name),
+        };
+        return hard("belai", why);
+    }
     if h.revoked {
         return hard("offline", format!("{} was revoked", h.name));
     }
@@ -336,11 +454,13 @@ pub fn gate(
             if !x.logged_in && x.grant_env.is_empty() {
                 return hard("harness", format!("{id} on {} is not signed in", h.name));
             }
-            if !r.mode.is_empty() && !x.modes.is_empty() && !x.modes.contains(&r.mode) {
-                return hard(
-                    "harness",
-                    format!("{id} on {} has no {} mode", h.name, r.mode),
-                );
+            let mode = if c.cwd.is_empty() {
+                r.mode.as_str()
+            } else {
+                harness_mode(&r.mode)
+            };
+            if !mode.is_empty() && !x.modes.is_empty() && !x.modes.iter().any(|m| m == mode) {
+                return hard("harness", format!("{id} on {} has no {mode} mode", h.name));
             }
         }
     }
@@ -355,7 +475,8 @@ pub fn gate(
             format!("{} does not offer {}/{}", h.name, c.provider, c.model),
         );
     }
-    if repo_fit(h, &r.repo) == 0.0 {
+    // A stand-in has its folder already (`stand_ins`).
+    if c.cwd.is_empty() && repo_fit(h, &r.repo) == 0.0 {
         return hard(
             "repo",
             format!("{} does not hold {} and cannot clone it", h.name, r.repo),
@@ -542,9 +663,27 @@ pub fn candidates(
         if pin.is_set() && pin.node_id != h.node_id {
             continue;
         }
+        let named = r.dispatch == "harness" || !r.harness.is_empty();
+        if h.harness_only && !named {
+            let free = pin.node_id == h.node_id || !belai_here(s);
+            match stand_ins(r, h, pin) {
+                Ok(c) if free => out.extend(c.into_iter().map(|c| (hi, c))),
+                // Refused once, whatever the models.
+                _ => out.push((
+                    hi,
+                    Candidate {
+                        node_id: h.node_id.clone(),
+                        node_name: h.name.clone(),
+                        harness: "belai".into(),
+                        ..Default::default()
+                    },
+                )),
+            }
+            continue;
+        }
         let harness = if r.dispatch == "job" {
             "job".to_string()
-        } else if r.dispatch == "harness" || !r.harness.is_empty() {
+        } else if named {
             if pin.harness.is_empty() {
                 r.harness.clone()
             } else {
@@ -576,6 +715,7 @@ pub fn candidates(
                     node_id: h.node_id.clone(),
                     node_name: h.name.clone(),
                     harness: harness.clone(),
+                    cwd: String::new(),
                     provider: p.clone(),
                     model: m.clone(),
                     tier_rank: rank,
@@ -1027,5 +1167,120 @@ mod tests {
             models_for(&r, "code_fast", &snap(vec![]), &none, None),
             one("", "")
         );
+    }
+
+    /// This machine without belai: one harness signed in, one not.
+    fn local() -> HostFacts {
+        let h = |id: &str, logged_in| HarnessInfo {
+            id: id.into(),
+            state: "launch".into(),
+            modes: vec!["default".into(), "plan".into()],
+            logged_in,
+            ..Default::default()
+        };
+        HostFacts {
+            harness_only: true,
+            dispatch_kinds: vec!["harness".into()],
+            job_kinds: vec!["none".into()],
+            trusted_dirs: vec!["/w/api".into(), "/w/web".into()],
+            harnesses: vec![h("codex", false), h("claude-code", true)],
+            ..host("local")
+        }
+    }
+
+    fn plain() -> Request {
+        Request {
+            dispatch: "session".into(),
+            mode: "agent".into(),
+            repo: "acme/web".into(),
+            prompt: "go".into(),
+            ..Default::default()
+        }
+    }
+
+    fn routed(r: &Request, hosts: Vec<HostFacts>, pin: &Pin) -> Decision {
+        let models =
+            crate::decide::models_for(r, "code_smart", &snap(vec![]), &Default::default(), None);
+        decide(
+            r,
+            "code_smart",
+            &snap(hosts),
+            &models,
+            pin,
+            &Weights::default(),
+        )
+    }
+
+    #[test]
+    fn a_harness_stands_in_for_a_session_without_belai() {
+        let d = routed(&plain(), vec![local()], &Pin::default());
+        let c = d.chosen.unwrap().candidate;
+        assert_eq!(
+            (c.harness.as_str(), c.cwd.as_str()),
+            ("claude-code", "/w/web")
+        );
+        assert_eq!((c.provider.as_str(), c.model.as_str()), ("", ""), "its own");
+        // belai that is there does it, also when it is full.
+        let mut full = host("belai");
+        full.slots_used = 4;
+        let d = routed(&plain(), vec![full, local()], &Pin::default());
+        assert!(d.chosen.is_none(), "{}", d.summary);
+        // One that is offline does not.
+        let mut off = host("belai");
+        off.online = false;
+        let d = routed(&plain(), vec![off.clone(), local()], &Pin::default());
+        assert_eq!(d.chosen.unwrap().candidate.node_id, "local");
+        // Unless the step asks for it; and for this machine the other way.
+        let on = |id: &str| Pin {
+            node_id: id.into(),
+            ..Default::default()
+        };
+        assert!(
+            routed(&plain(), vec![off, local()], &on("belai"))
+                .chosen
+                .is_none()
+        );
+        let d = routed(&plain(), vec![host("belai"), local()], &on("local"));
+        assert_eq!(d.chosen.unwrap().candidate.harness, "claude-code");
+    }
+
+    #[test]
+    fn what_only_belai_does_waits_and_says_why() {
+        let why = |f: &dyn Fn(&mut Request)| {
+            let mut r = plain();
+            f(&mut r);
+            let d = routed(&r, vec![local()], &Pin::default());
+            assert!(d.chosen.is_none(), "{r:?}");
+            assert_eq!(d.rejected.len(), 1);
+            assert_eq!(d.rejected[0].refusal.gate, "belai");
+            d.summary
+        };
+        assert_eq!(
+            why(&|r| r.dispatch = "worker".into()),
+            "a worker needs belai"
+        );
+        assert_eq!(why(&|r| r.dispatch = "crew".into()), "a crew needs belai");
+        assert_eq!(why(&|r| r.dispatch = "job".into()), "a job needs belai");
+        assert_eq!(why(&|r| r.mode = "goal".into()), "goal mode needs belai");
+        assert_eq!(
+            why(&|r| r.belai_only = "its branch".into()),
+            "its branch needs belai"
+        );
+        assert!(why(&|r| r.repo = "acme/other".into()).contains("not a folder of"));
+        assert!(why(&|r| r.repo.clear()).contains("names no folder"));
+        assert!(why(&|r| r.cwd = "/w/website".into()).contains("not in a folder"));
+        // A model of another provider is not swapped for the harness's own.
+        let other = |r: &mut Request| (r.provider, r.model) = ("openai".into(), "gpt".into());
+        assert!(why(&other).contains("known to run openai/gpt"));
+        let mut r = plain();
+        (r.provider, r.model, r.cwd) = ("anthropic".into(), "opus".into(), "/w/api/src".into());
+        let c = routed(&r, vec![local()], &Pin::default())
+            .chosen
+            .unwrap()
+            .candidate;
+        assert_eq!((c.model.as_str(), c.cwd.as_str()), ("opus", "/w/api/src"));
+        // A folder the step names does, whatever the repository's name.
+        r.repo = "acme/other".into();
+        assert!(routed(&r, vec![local()], &Pin::default()).chosen.is_some());
     }
 }

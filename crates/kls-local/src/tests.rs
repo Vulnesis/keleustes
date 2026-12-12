@@ -104,6 +104,11 @@ impl Rig {
     }
 
     async fn ask(&self, prompt: &str, cwd: &Path) -> Result<String> {
+        self.ask_for("", prompt, cwd).await
+    }
+
+    /// As a step of the workflow run `run_id`, when there is one.
+    async fn ask_for(&self, run_id: &str, prompt: &str, cwd: &Path) -> Result<String> {
         let n = self.node().await;
         let req = HarnessRequest {
             node_id: n.id.clone(),
@@ -112,6 +117,7 @@ impl Rig {
             cwd: cwd.display().to_string(),
             prompt: prompt.into(),
             actor: "owner".into(),
+            run_id: run_id.into(),
             ..Default::default()
         };
         self.core
@@ -296,6 +302,29 @@ async fn an_interrupt_stops_the_turn_and_a_crash_says_why() {
     let s = r.start("crash now", "idle").await;
     let last = r.texts(&s).await.pop().unwrap();
     assert_eq!(last, "error: Claude Code stopped: the disk is full");
+}
+
+/// A workflow step waits for the end of its session.
+async fn a_steps_session_ends_with_its_work(r: &Rig) {
+    let repo = r.work.join("repo");
+    for (prompt, reason) in [("say hello", "completed"), ("crash now", "error")] {
+        let d = r.ask_for("run1", prompt, &repo).await.unwrap();
+        let s = r.session(&d, "ended").await;
+        assert_eq!(s.end_reason, reason, "{prompt}: {:?}", r.texts(&s).await);
+        assert!(r.texts(&s).await.len() > 1);
+    }
+    let d = r.ask_for("run1", "hang", &repo).await.unwrap();
+    let s = r.session(&d, "live").await;
+    let child = r.child().await;
+    r.core.queue_command(&s.id, "interrupt", &[]).await.unwrap();
+    let s = r.session(&d, "ended").await;
+    assert_eq!(s.end_reason, "user_stop", "broken off is not done");
+    gone(child).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workflows_session_ends_with_its_work() {
+    a_steps_session_ends_with_its_work(&Rig::new().await).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

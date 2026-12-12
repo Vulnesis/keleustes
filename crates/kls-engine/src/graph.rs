@@ -569,7 +569,7 @@ pub const PALETTE: &[PaletteItem] = &[
         preset: r#"{"dispatch":"session","mode":"agent","await":"session"}"#,
         title: "Session",
         requires: None,
-        help: "Starts a plain belai session with the brief as its prompt.",
+        help: "Starts a plain belai session with the brief as its prompt. Without belai, a harness on this machine runs it.",
     },
     PaletteItem {
         id: "read_mirror",

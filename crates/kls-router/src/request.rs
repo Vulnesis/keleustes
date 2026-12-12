@@ -37,6 +37,9 @@ pub struct Request {
     pub est_tokens: i64,
     /// The input carries images.
     pub images: bool,
+    /// What of it only belai can do ("its branch"). Empty: a harness run
+    /// without belai could do a plain session too.
+    pub belai_only: String,
 }
 
 /// Where a person said to run it. Soft gates (a window nearly used, a

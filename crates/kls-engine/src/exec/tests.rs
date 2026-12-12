@@ -1234,3 +1234,109 @@ mod parity;
 mod provision;
 mod sf_p2;
 mod steps;
+
+/// This machine without belai, with a harness that is signed in.
+async fn without_belai(t: &T) {
+    let host = kls_store::HostInfo {
+        trusted_dirs: vec!["/w/web".into()],
+        capabilities: kls_store::Capabilities {
+            harness_only: true,
+            max_sessions: 3,
+            ..Default::default()
+        },
+        harnesses: vec![kls_store::HarnessInfo {
+            id: "claude-code".into(),
+            state: "launch".into(),
+            logged_in: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let store = t.core.store();
+    store
+        .insert_node_kind("local", "here", &host, "local", "", "node")
+        .await
+        .unwrap();
+    *t.gw.online.lock().unwrap() = vec!["local".into()];
+}
+
+fn session_graph(more: Value) -> Graph {
+    let mut config = json!({"dispatch":"session","mode":"agent","await":"session",
+        "brief":"tidy up","cwd":"/w/web","maxAttempts":1});
+    for (k, v) in more.as_object().unwrap() {
+        config[k] = v.clone();
+    }
+    graph(json!({
+        "nodes": [
+            {"id":"t","type":"trigger","title":"Go","config":{"kind":"manual"}},
+            {"id":"s","type":"crew","title":"Session","config":config}
+        ],
+        "edges": [{"from":"t","to":"s"}]
+    }))
+}
+
+#[tokio::test]
+async fn a_session_step_runs_on_a_harness_without_belai() {
+    let t = setup().await;
+    without_belai(&t).await;
+    let wf = published(&t.core, session_graph(json!({}))).await;
+    for (reason, status) in [
+        ("completed", "succeeded"),
+        ("error", "failed"),
+        // Cut short: what was asked is not done.
+        ("host_shutdown", "failed"),
+        ("user_stop", "failed"),
+    ] {
+        let r = start(&t, &wf).await;
+        let (n, (node, spec)) = {
+            let d = t.gw.dispatched.lock().unwrap();
+            (d.len(), d.last().unwrap().clone())
+        };
+        assert_eq!(node, "local");
+        assert_eq!(
+            (spec.kind.as_str(), spec.harness.as_str()),
+            ("session", "claude-code")
+        );
+        assert_eq!(
+            (spec.cwd.as_str(), spec.run_id.as_str()),
+            ("/w/web", r.id.as_str())
+        );
+        assert!(spec.prompt.starts_with("tidy up"));
+        assert_eq!(spec.harness_keys, "own_login");
+        assert!(spec.options.is_empty() && spec.budget.is_none() && spec.mode.is_empty());
+        let data = json!({"reason": reason, "dispatchId": format!("d{n}")});
+        let ev = t
+            .core
+            .emit("session.ended", &format!("s-{reason}"), &data)
+            .await;
+        t.engine.on_event(&ev.unwrap()).await.unwrap();
+        let st = steps(&t, &r.id).await;
+        let st = st.iter().find(|s| s.node_id == "s").unwrap();
+        assert_eq!(st.status, status, "{reason}: {}", st.details_json);
+    }
+}
+
+#[tokio::test]
+async fn a_step_only_belai_can_do_waits_for_it() {
+    let t = setup().await;
+    without_belai(&t).await;
+    for (more, why) in [
+        (json!({"branch":"fix/x"}), "its branch needs belai"),
+        (
+            json!({"effort":"high"}),
+            "a start option of the step needs belai",
+        ),
+        (
+            json!({"dispatch":"worker","agent":"belai:builder"}),
+            "a worker needs belai",
+        ),
+    ] {
+        let wf = published(&t.core, session_graph(more)).await;
+        let r = start(&t, &wf).await;
+        assert!(t.gw.dispatched.lock().unwrap().is_empty());
+        let st = steps(&t, &r.id).await;
+        let st = st.iter().find(|s| s.node_id == "s").unwrap();
+        assert_eq!(st.status, "waiting");
+        assert!(st.details_json.contains(why), "{}", st.details_json);
+    }
+}
