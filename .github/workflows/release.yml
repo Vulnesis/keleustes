@@ -127,7 +127,12 @@ jobs:
           curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/protoc.zip" \
             "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-${{ matrix.protoc }}.zip"
           mkdir -p "$dir"
-          unzip -q -o "$RUNNER_TEMP/protoc.zip" -d "$dir"
+          # The Windows image has no unzip since 20261207.
+          if command -v unzip >/dev/null; then
+            unzip -q -o "$RUNNER_TEMP/protoc.zip" -d "$dir"
+          else
+            7z x -y -bso0 -o"$dir" "$RUNNER_TEMP/protoc.zip"
+          fi
           echo "$dir/bin" >> "$GITHUB_PATH"
           "$dir/bin/protoc" --version
 
