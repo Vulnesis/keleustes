@@ -3222,7 +3222,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "kls-app"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3263,7 +3263,7 @@ dependencies = [
 
 [[package]]
 name = "kls-broker"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3306,11 +3306,11 @@ dependencies = [
 
 [[package]]
 name = "kls-builtin"
-version = "0.5.0"
+version = "0.6.0"
 
 [[package]]
 name = "kls-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3343,7 +3343,7 @@ dependencies = [
 
 [[package]]
 name = "kls-engine"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3368,7 +3368,7 @@ dependencies = [
 
 [[package]]
 name = "kls-forge"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3407,14 +3407,14 @@ dependencies = [
 
 [[package]]
 name = "kls-github"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "kls-forge",
 ]
 
 [[package]]
 name = "kls-libsearch"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3442,7 +3442,7 @@ dependencies = [
 
 [[package]]
 name = "kls-llm-presets"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "kls-builtin",
@@ -3453,7 +3453,7 @@ dependencies = [
 
 [[package]]
 name = "kls-node"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3484,7 +3484,7 @@ dependencies = [
 
 [[package]]
 name = "kls-proto"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "prost",
  "tonic",
@@ -3494,7 +3494,7 @@ dependencies = [
 
 [[package]]
 name = "kls-readiness"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3518,7 +3518,7 @@ dependencies = [
 
 [[package]]
 name = "kls-recommend"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3539,7 +3539,7 @@ dependencies = [
 
 [[package]]
 name = "kls-router"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3559,7 +3559,7 @@ dependencies = [
 
 [[package]]
 name = "kls-scan"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3579,7 +3579,7 @@ dependencies = [
 
 [[package]]
 name = "kls-store"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "hex",
@@ -3595,7 +3595,7 @@ dependencies = [
 
 [[package]]
 name = "kls-ui"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -3625,7 +3625,7 @@ dependencies = [
 
 [[package]]
 name = "kls-update"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3644,7 +3644,7 @@ dependencies = [
 
 [[package]]
 name = "kls-vault"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "chacha20poly1305",
