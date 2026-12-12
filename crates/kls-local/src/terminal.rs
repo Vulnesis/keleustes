@@ -139,6 +139,8 @@ pub struct Terminal {
     l: &'static Launch,
     win: Option<Window>,
     queue: VecDeque<(Option<String>, String)>,
+    /// The person broke off the last turn.
+    interrupted: bool,
     echo: Option<Echo>,
     confirm: Option<Confirm>,
     ask: Option<Ask>,
@@ -193,6 +195,7 @@ impl Terminal {
             l,
             win: None,
             queue: VecDeque::new(),
+            interrupted: false,
             echo: None,
             confirm: None,
             ask: None,
@@ -493,6 +496,8 @@ impl Terminal {
         } else if self.ready() {
             if let Some((item, text)) = self.queue.pop_front() {
                 self.type_in(item, text).await?;
+            } else if let Some(why) = self.book.over() {
+                return Ok(Some(if self.interrupted { "user_stop" } else { why }));
             } else if self.active.elapsed() > IDLE {
                 return Ok(Some("completed"));
             }
@@ -537,6 +542,7 @@ impl Terminal {
         w.pty.write(&bytes);
         let now = Instant::now();
         (self.busy, self.typed, self.active) = (true, Some(now), now);
+        self.interrupted = false;
         if self.source() == "screen" {
             self.echo = Some(Echo {
                 item,
@@ -704,6 +710,7 @@ impl Terminal {
                     return Ok(true);
                 }
                 "interrupt" | "cancel" => {
+                    self.interrupted = self.busy;
                     self.press(&self.l.keys.interrupt);
                     None
                 }

@@ -124,6 +124,12 @@ impl Live {
                 self.begin(item, prompt).await?;
                 idle = Instant::now() + IDLE;
             }
+            if self.run.is_none()
+                && self.queue.is_empty()
+                && let Some(why) = self.book.over()
+            {
+                return Ok(if self.interrupted { "user_stop" } else { why });
+            }
             let ask_until = self.asks.front().map(|a| a.until);
             let wake = match (ask_until, self.run.is_some()) {
                 (Some(t), _) => Some(t),

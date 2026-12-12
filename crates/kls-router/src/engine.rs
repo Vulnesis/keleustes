@@ -21,6 +21,10 @@ pub enum Placement {
         provider: String,
         model: String,
         kind: String,
+        /// The harness that stands in for belai, and the folder it works
+        /// in; both "" when belai does the work.
+        harness: String,
+        cwd: String,
     },
     /// Wait; the item is parked (or being routed elsewhere).
     Wait {
@@ -115,13 +119,27 @@ pub async fn place(core: &Core, w: StepWork, who: &str) -> Result<Placement> {
 }
 
 fn run(item_id: &str, c: crate::decide::Scored, kind: String) -> Placement {
+    let stands_in = !c.candidate.cwd.is_empty();
     Placement::Run {
+        harness: match stands_in {
+            true => c.candidate.harness,
+            false => String::new(),
+        },
+        cwd: c.candidate.cwd,
         item_id: item_id.to_string(),
         node_id: c.candidate.node_id,
         provider: c.candidate.provider,
         model: c.candidate.model,
         kind,
     }
+}
+
+/// Whether every host refused for want of the repository. A machine without
+/// belai has no say in it.
+fn no_host_holds_it(d: &crate::decide::Decision) -> bool {
+    let said = d.rejected.iter().map(|x| x.refusal.gate);
+    let said: Vec<&str> = said.filter(|g| *g != "belai").collect();
+    !said.is_empty() && said.iter().all(|g| *g == "repo")
 }
 
 async fn settle(core: &Core, id: &str, fallback: &str, who: &str) -> Result<Placement> {
@@ -155,7 +173,7 @@ async fn settle(core: &Core, id: &str, fallback: &str, who: &str) -> Result<Plac
                     why: d.summary,
                 });
             }
-            if !d.rejected.is_empty() && d.rejected.iter().all(|x| x.refusal.gate == "repo") {
+            if no_host_holds_it(&d) {
                 queue::fail(core, id, &d.summary).await?;
                 return Ok(Placement::Fail {
                     item_id: id.into(),

@@ -103,6 +103,12 @@ pub async fn dispatch_routed(core: &Core, item: &RouteItem) -> Result<String> {
         // A harness runs on the host's own login (no key leaves the vault).
         spec.harness = c.harness.clone();
         spec.harness_mode = r.mode.clone();
+        if !c.cwd.is_empty() {
+            // It stands in for belai.
+            spec.harness_mode = crate::decide::harness_mode(&r.mode).into();
+            spec.cwd = c.cwd.clone();
+            spec.mode = String::new();
+        }
         spec.harness_keys = "own_login".into();
     }
     let origin = kls_core::hosts::Origin {

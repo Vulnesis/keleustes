@@ -120,12 +120,22 @@ pub struct Book {
     pub native: String,
     pub model: String,
     pub usage: Vec<ModelUsage>,
+    /// The last prompt ended in an error, or was refused.
+    failed: bool,
     started_at: i64,
     next: i64,
     inbox_seen: i64,
 }
 
 impl Book {
+    /// A workflow's session is over once there is nothing left to do: its
+    /// step waits for the end. Why it ends; None for a person's session,
+    /// which waits for more.
+    pub fn over(&self) -> Option<&'static str> {
+        let why = if self.failed { "error" } else { "completed" };
+        (!self.s.run_id.is_empty()).then_some(why)
+    }
+
     pub fn new(core: Core, node: String, s: Start, native: String) -> Self {
         Self {
             core,
@@ -133,6 +143,7 @@ impl Book {
             native,
             model: s.model.clone(),
             usage: Vec::new(),
+            failed: false,
             started_at: now_ms(),
             next: 0,
             inbox_seen: 0,
@@ -210,6 +221,9 @@ impl Book {
         if !tool.is_empty() {
             meta["tool"] = tool.into();
         }
+        if matches!(role, "user" | "error") {
+            self.failed = role == "error";
+        }
         if role == "user" {
             meta["origin"] = "keleustes".into();
         }
@@ -243,60 +257,60 @@ impl Book {
             Some(l) if !l.is_empty() => clean_line(l, 80),
             _ => format!("{} session", self.s.name),
         };
-        self.core
-            .session_upsert(
-                &self.node,
-                Session {
-                    id: self.s.id.clone(),
-                    title,
-                    cwd: self.s.cwd.display().to_string(),
-                    repo: self.s.repo.clone(),
-                    branch: self.s.branch.clone(),
-                    // As belai's harness sessions: the provider is the harness.
-                    provider: self.s.harness.clone(),
-                    model: self.model.clone(),
-                    kind: "harness".into(),
-                    state: now.state.into(),
-                    mode: self.s.mode.clone(),
-                    dispatch_id: self.s.dispatch_id.clone(),
-                    card_id: self.s.card_id.clone(),
-                    run_id: self.s.run_id.clone(),
-                    started_at: self.started_at,
-                    updated_at: now_ms(),
-                    input_tokens: sum(|u| u.input_tokens),
-                    output_tokens: sum(|u| u.output_tokens),
-                    cost_usd: self.usage.iter().map(|u| u.cost_usd).sum(),
-                    pending_question_id: ask.map(|a| a.id.clone()).unwrap_or_default(),
-                    pending_question: ask.map(|a| a.title.clone()).unwrap_or_default(),
-                    ..Default::default()
-                },
-            )
-            .await?;
-        self.core
-            .session_extras_apply(
-                &self.node,
-                &self.s.id,
-                ExtrasUpdate {
-                    pending_ask: now.ask,
-                    accepts: Some(Accepts {
-                        prompts: true,
-                        answers: now.answers,
-                        controls: true,
-                        controls_allowed: vec!["stop".into(), "interrupt".into()],
-                        ..Default::default()
-                    }),
-                    usage: self.usage.clone(),
-                    harness: Some(SessionHarness {
-                        harness: self.s.harness.clone(),
-                        version: self.s.version.clone(),
-                        session_id: self.native.clone(),
-                        transcript_source: now.source.into(),
-                        end: None,
-                    }),
-                    ..Default::default()
-                },
-            )
-            .await?;
+        let row = Session {
+            id: self.s.id.clone(),
+            title,
+            cwd: self.s.cwd.display().to_string(),
+            repo: self.s.repo.clone(),
+            branch: self.s.branch.clone(),
+            // As belai's harness sessions: the provider is the harness.
+            provider: self.s.harness.clone(),
+            model: self.model.clone(),
+            kind: "harness".into(),
+            state: now.state.into(),
+            mode: self.s.mode.clone(),
+            dispatch_id: self.s.dispatch_id.clone(),
+            card_id: self.s.card_id.clone(),
+            run_id: self.s.run_id.clone(),
+            started_at: self.started_at,
+            updated_at: now_ms(),
+            input_tokens: sum(|u| u.input_tokens),
+            output_tokens: sum(|u| u.output_tokens),
+            cost_usd: self.usage.iter().map(|u| u.cost_usd).sum(),
+            pending_question_id: ask.map(|a| a.id.clone()).unwrap_or_default(),
+            pending_question: ask.map(|a| a.title.clone()).unwrap_or_default(),
+            ..Default::default()
+        };
+        let asks = now.ask.is_some();
+        let more = ExtrasUpdate {
+            pending_ask: now.ask,
+            accepts: Some(Accepts {
+                prompts: true,
+                answers: now.answers,
+                controls: true,
+                controls_allowed: vec!["stop".into(), "interrupt".into()],
+                ..Default::default()
+            }),
+            usage: self.usage.clone(),
+            harness: Some(SessionHarness {
+                harness: self.s.harness.clone(),
+                version: self.s.version.clone(),
+                session_id: self.native.clone(),
+                transcript_source: now.source.into(),
+                end: None,
+            }),
+            ..Default::default()
+        };
+        // A question is there before the session says it waits for one, so
+        // whoever sees that can answer.
+        let (core, node, id) = (&self.core, &self.node, &self.s.id);
+        if asks {
+            core.session_extras_apply(node, id, more).await?;
+            core.session_upsert(node, row).await?;
+        } else {
+            core.session_upsert(node, row).await?;
+            core.session_extras_apply(node, id, more).await?;
+        }
         Ok(())
     }
 }

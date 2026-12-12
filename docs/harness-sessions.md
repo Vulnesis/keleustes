@@ -82,6 +82,17 @@ prompts are typed into it once it waits for one.
 - A session that is idle for 30 minutes ends. Resume it from New session.
 - Three sessions run at once. A dispatch older than 10 minutes is refused.
 
+## Workflows
+
+A **Start session** step runs here when no host with belai is online, if nothing
+in it needs belai ([routing.md](routing.md#without-belai)). Its session ends once
+the work is done, and the step with it. The step fails when the last prompt
+failed, or when the session was cut short: stopped, interrupted, or Keleustes
+closed. Nobody may be there to answer, so a question it asks is a no after 30
+minutes; give the harness the rules it needs in its own settings first. pi asks
+nothing and runs any command. The tokens used are on the session; the run does
+not count them.
+
 ## What is different from belai
 
 - belai screens every prompt. Without it **prompts are not screened**. A prompt
@@ -89,8 +100,8 @@ prompts are typed into it once it waits for one.
   are removed.
 - belai never runs a harness in its print or `exec` mode. JSON mode does, and
   the vendor may bill that differently from its window.
-- No files, vault keys, A2A, workers, crews, jobs or teleport. The node refuses
-  such work and says so.
+- No files, vault keys, A2A, workers, crews, jobs or teleport. Such work waits
+  for belai, or is refused, and says so.
 
 ## Safety
 
