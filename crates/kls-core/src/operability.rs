@@ -2,7 +2,8 @@
 //! broker on this machine back when they are gone.
 //!
 //! - **State** ([`state`]): work needs a host that runs `belai rc`, on this
-//!   machine or any other, and that host needs a model: a provider it has a
+//!   machine or any other, or a harness Keleustes runs itself (kls-local).
+//!   belai's host needs a model: a provider it has a
 //!   key for, a key in the vault it may get, or a local model served by a
 //!   broker. [`look`] reads the facts; the window shows the answer.
 //! - **Recovery** ([`keep`]): the start-up runs of [`bootstrap`] and
@@ -79,6 +80,12 @@ pub fn state(f: &Facts<'_>) -> State {
         .filter(|n| n.host.capabilities.remote_control)
         .collect();
     if hosts.is_empty() {
+        // A harness Keleustes runs itself (kls-local) has its own models.
+        let able = |n: &&Node| n.host.harnesses.iter().any(|h| h.launchable());
+        let mut own = up("node").into_iter();
+        if own.any(|n| n.host.capabilities.harness_only && able(&n)) {
+            return State::Ready;
+        }
         return no_host(f.belai, f.now);
     }
     let has_key = |n: &Node| {
@@ -288,6 +295,23 @@ mod tests {
             at_ms: 1,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_harness_here_is_enough_without_belai() {
+        let mut own = node("own", "node", &[]);
+        own.host.capabilities.remote_control = false;
+        own.host.capabilities.harness_only = true;
+        let none = with(&[own.clone()], &[], "");
+        assert!(matches!(none, State::NoHarness { .. }), "{none:?}");
+        own.host.harnesses = vec![kls_store::HarnessInfo {
+            state: "launch".into(),
+            ..Default::default()
+        }];
+        assert_eq!(with(&[own.clone()], &[], ""), State::Ready);
+        // belai has the last word where there is one.
+        let both = [own, node("a", "node", &[])];
+        assert_ne!(with(&both, &[], ""), State::Ready);
     }
 
     #[test]

@@ -328,7 +328,7 @@ pub fn clean_block(s: &str, max: usize) -> String {
 }
 
 impl Core {
-    pub(crate) async fn harness_audit(
+    pub async fn harness_audit(
         &self,
         event: &str,
         action: &str,

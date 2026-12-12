@@ -3238,6 +3238,7 @@ dependencies = [
  "kls-core",
  "kls-engine",
  "kls-forge",
+ "kls-local",
  "kls-node",
  "kls-proto",
  "kls-readiness",
@@ -3449,6 +3450,26 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_norway",
+]
+
+[[package]]
+name = "kls-local"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "hex",
+ "kls-core",
+ "kls-node",
+ "kls-proto",
+ "kls-scan",
+ "kls-store",
+ "libc",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

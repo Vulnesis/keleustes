@@ -385,3 +385,49 @@ async fn dialog_dispatch_carries_dirs_effort_and_stay() {
     assert!(r.is_err());
     assert_eq!(gw.sent.lock().unwrap().len(), 2);
 }
+
+#[test]
+fn a_node_without_belai_gets_a_harness_session() {
+    let harness = |id: &str, state: &str| HarnessInfo {
+        id: id.into(),
+        state: state.into(),
+        ..Default::default()
+    };
+    let node = Node {
+        id: "own".into(),
+        kind: "node".into(),
+        name: "here (without belai)".into(),
+        host: kls_store::HostInfo {
+            capabilities: kls_store::Capabilities {
+                harness_only: true,
+                ..Default::default()
+            },
+            harnesses: vec![harness("codex", "signed out"), harness("pi", "launch")],
+            ..Default::default()
+        },
+        cert_serial: String::new(),
+        created_at: 0,
+        last_seen_at: None,
+        revoked_at: None,
+        revoked_reason: None,
+        node_seq: 0,
+        server_acked: 0,
+    };
+    let data = ListData {
+        nodes: vec![node.clone()].into(),
+        online: vec!["own".into()].into(),
+        ..Default::default()
+    };
+    let mut n = on("own");
+    n.run = RunAs::Crew;
+    n.fit(&data);
+    assert_eq!(n.harness(), Some("pi"), "the first it can start");
+    assert_eq!(n.becomes(), "session");
+    let mut other = on("n1");
+    other.fit(&data);
+    assert_eq!(other.harness(), None, "belai's nodes are left alone");
+    let rows =
+        |online: &[String]| harness_picker::node_rows(std::slice::from_ref(&node), online, 0);
+    assert!(rows(&["own".into()])[0].usable);
+    assert_eq!(rows(&[]), [], "it shows only while it serves");
+}

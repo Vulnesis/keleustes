@@ -1,0 +1,20 @@
+{"type":"session","version":3,"id":"01a26a60-33ad-74f2-a8a4-50f47d52b476","timestamp":"2026-12-12T13:10:19.310Z","cwd":"/work/proj"}
+{"type":"agent_start"}
+{"type":"turn_start"}
+{"type":"message_start","message":{"role":"system","content":""}}
+{"type":"message_end","message":{"role":"system","content":""}}
+{"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"Read readme.txt, then reply with the single word done."}]}}
+{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"Read readme.txt, then reply with the single word done."}]}}
+{"type":"message_start","message":{"role":"assistant","content":[],"provider":"openrouter","model":"~deepseek/deepseek-v4-flash-latest","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"pending"}}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"call_b6093f873baa4bd8a0c79ade","name":"read","arguments":{"path":"readme.txt","offset":null,"limit":50}}],"provider":"openrouter","model":"~deepseek/deepseek-v4-flash-latest","usage":{"input":4576,"output":78,"cacheRead":0,"cacheWrite":0,"reasoning":0,"totalTokens":4654,"cost":{"input":0.0002095808,"output":0.00002106,"cacheRead":0,"cacheWrite":0,"total":0.0002306408,"totalFromProvider":true}},"stopReason":"toolUse"}}
+{"type":"tool_execution_start","toolCallId":"call_b6093f873baa4bd8a0c79ade","toolName":"read","args":{"path":"readme.txt","offset":null,"limit":50}}
+{"type":"tool_execution_end","toolCallId":"call_b6093f873baa4bd8a0c79ade","toolName":"read","result":{"content":[{"type":"text","text":"hello\n"}],"structuredContent":"hello\n"},"isError":false,"durationMs":3}
+{"type":"message_start","message":{"role":"toolResult","content":[{"type":"text","text":"hello\n"}],"toolName":"read","isError":false}}
+{"type":"message_end","message":{"role":"toolResult","content":[{"type":"text","text":"hello\n"}],"toolName":"read","isError":false}}
+{"type":"turn_end"}
+{"type":"turn_start"}
+{"type":"message_start","message":{"role":"assistant","content":[],"provider":"openrouter","model":"~deepseek/deepseek-v4-flash-latest","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"pending"}}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"done"}],"provider":"openrouter","model":"~deepseek/deepseek-v4-flash-latest","usage":{"input":59,"output":3,"cacheRead":4608,"cacheWrite":0,"reasoning":0,"totalTokens":4670,"cost":{"input":0.0000027022,"output":8.100000000000001E-7,"cacheRead":0.00016128,"cacheWrite":0,"total":0.0001647922,"totalFromProvider":true}},"stopReason":"stop"}}
+{"type":"turn_end"}
+{"type":"agent_end","messages":[{"role":"user"},{"role":"assistant","stopReason":"toolUse"},{"role":"toolResult"},{"role":"assistant","stopReason":"stop"}]}
+{"type":"agent_settled","aborted":false}

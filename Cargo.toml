@@ -22,6 +22,7 @@ kls-builtin = { path = "crates/kls-builtin" }
 kls-llm-presets = { path = "crates/kls-llm-presets" }
 kls-broker = { path = "crates/kls-broker" }
 kls-scan = { path = "crates/kls-scan" }
+kls-local = { path = "crates/kls-local" }
 kls-readiness = { path = "crates/kls-readiness" }
 kls-recommend = { path = "crates/kls-recommend" }
 kls-router = { path = "crates/kls-router" }

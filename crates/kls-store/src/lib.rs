@@ -162,6 +162,10 @@ pub struct Capabilities {
     /// `Dispatch.native_adopt` (native adoption).
     #[serde(default)]
     pub native_sessions: bool,
+    /// Keleustes itself runs harness sessions on this machine, without belai
+    /// (kls-local): it takes those and no other work.
+    #[serde(default)]
+    pub harness_only: bool,
 }
 
 /// One library item a host holds (kind, id, name, version, hash).
@@ -204,9 +208,10 @@ impl Capabilities {
         self.dispatch_features.iter().any(|f| f == feature)
     }
 
-    /// The dispatch kinds the host takes (an older host lists none).
+    /// The dispatch kinds the host takes of belai's own work (an older host
+    /// lists none). See [`Self::takes_work`] for harness sessions.
     pub fn takes_dispatch(&self, kind: &str) -> bool {
-        if self.broker {
+        if self.broker || self.harness_only {
             return false;
         }
         if self.dispatch_kinds.is_empty() {
@@ -214,6 +219,15 @@ impl Capabilities {
         } else {
             self.dispatch_kinds.iter().any(|k| k == kind)
         }
+    }
+
+    /// Whether the host takes a `kind` dispatch that `harness` runs
+    /// ("" is belai).
+    pub fn takes_work(&self, kind: &str, harness: &str) -> bool {
+        if self.harness_only {
+            return kind == "session" && !harness.is_empty();
+        }
+        self.takes_dispatch(kind)
     }
 }
 

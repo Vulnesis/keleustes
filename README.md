@@ -52,6 +52,8 @@ knows 48 agent CLIs:
 
 How it works, and how to add one:
 [belai docs/harness-sessions.md](https://github.com/Vulnesis/belai/blob/main/docs/harness-sessions.md).
+Without belai, Keleustes runs Claude Code, Codex and pi on this machine itself:
+[docs/harness-sessions.md](docs/harness-sessions.md).
 
 ## Install
 
