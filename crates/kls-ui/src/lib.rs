@@ -477,6 +477,12 @@ impl eframe::App for App {
                 Notice::Token { token, expires_at } => {
                     self.fleet.show_token(&self.model, token, expires_at)
                 }
+                Notice::Rejoin(node_id) => {
+                    // An open host view would cover the window.
+                    crate::screens::host::close(ui.ctx());
+                    self.screen = Screen::Fleet;
+                    self.fleet.rejoin(&self.model, &node_id);
+                }
                 other => self.toasts.push((other, now + 5.0)),
             }
         }
@@ -650,7 +656,7 @@ impl eframe::App for App {
                             Notice::Info(i) => {
                                 ui.label(i);
                             }
-                            Notice::Token { .. } => {}
+                            Notice::Token { .. } | Notice::Rejoin(_) => {}
                         });
                     }
                 });

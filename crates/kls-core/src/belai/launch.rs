@@ -378,6 +378,9 @@ pub struct RemoteOptions {
     pub run: BelaiRun,
     pub rc: RcOptions,
     pub broker_opts: BrokerOptions,
+    /// The host was a node before: its `belai rc` may still run, with a link
+    /// that ended for good when it was revoked.
+    pub rejoin: bool,
 }
 
 impl Default for RemoteOptions {
@@ -398,6 +401,7 @@ impl Default for RemoteOptions {
                 ..Default::default()
             },
             broker_opts: BrokerOptions::default(),
+            rejoin: false,
         }
     }
 }
@@ -533,6 +537,14 @@ pub fn remote_command(o: &RemoteOptions, t: Tokens<'_>) -> String {
             &[&belai, "connect"],
             &[t.belai.unwrap_or(PLACEHOLDER).to_string()],
         ));
+        if o.rejoin && o.run.rc() {
+            let stop = line(&[&belai, "rc", "--stop"], &[]);
+            steps.push(if windows {
+                stop
+            } else {
+                format!("{{ {stop} || true; }}")
+            });
+        }
         match o.run {
             BelaiRun::Detached => steps.push(line(&[&belai, "rc", "--detach"], &o.rc.args())),
             BelaiRun::Foreground => last = Some(line(&[&belai, "rc"], &o.rc.args())),
@@ -881,5 +893,26 @@ mod tests {
             )
         );
         assert!(!d.path().join("pwned").exists());
+    }
+
+    #[test]
+    fn a_rejoin_stops_the_rc_that_lost_its_link() {
+        let mut o = RemoteOptions {
+            broker: false,
+            install: Install::Present,
+            rejoin: true,
+            rc: RcOptions::default(),
+            ..Default::default()
+        };
+        let t = Tokens {
+            belai: Some("kls1.a"),
+            broker: None,
+        };
+        assert_eq!(
+            remote_command(&o, t),
+            "belai connect kls1.a &&\n{ belai rc --stop || true; } &&\nbelai rc --detach"
+        );
+        o.run = BelaiRun::JoinOnly;
+        assert_eq!(remote_command(&o, t), "belai connect kls1.a");
     }
 }

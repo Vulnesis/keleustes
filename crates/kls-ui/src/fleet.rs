@@ -14,6 +14,7 @@ use crate::theme::{palette, primary_button};
 use egui::RichText;
 use egui_extras::{Column, TableBuilder};
 use kls_core::belai::{self, schedules::cron_shape};
+use kls_store::Node;
 use kls_store::belai::HostSchedule;
 
 #[derive(Default)]
@@ -110,10 +111,33 @@ pub(crate) fn revoke_dialog(ctx: &egui::Context, name: &str) -> Act {
         "Revoke node",
         |ui| {
             ui.label(
-                "Its certificate stops working at once. To rejoin, the node needs a new token.",
+                "Its certificate stops working at once. Rejoin in Fleet makes it a node again.",
             );
         },
     )
+}
+
+/// Whether `n` was revoked and its host has not joined again since.
+pub(crate) fn can_rejoin(n: &Node, nodes: &[Node]) -> bool {
+    let same = |a: &str, b: &str| !a.is_empty() && a == b;
+    n.revoked_at.is_some()
+        && matches!(n.kind.as_str(), "node" | "broker")
+        && !nodes.iter().any(|x| {
+            x.revoked_at.is_none()
+                && x.kind == n.kind
+                && (same(&x.host.host_id, &n.host.host_id)
+                    || same(&x.host.hostname, &n.host.hostname))
+        })
+}
+
+/// Whether `n` is on this machine: it is the node belai here is or was
+/// (`local`), or it has this machine's name.
+fn is_here(n: &Node, nodes: &[Node], local: &str, hostname: &str) -> bool {
+    let name = nodes
+        .iter()
+        .find(|x| x.id == local)
+        .map_or(hostname, |x| x.host.hostname.as_str());
+    (!local.is_empty() && n.id == local) || (!name.is_empty() && n.host.hostname == name)
 }
 
 /// The "Runs" choices; blank is a schedule typed by hand.
@@ -318,6 +342,17 @@ impl Fleet {
         self.add
             .insert(launch::Launch::open(model))
             .show_token(token, expires_at);
+    }
+
+    /// Opens the window that joins a revoked node's host again.
+    pub fn rejoin(&mut self, model: &Model, node_id: &str) {
+        let snap = model.snapshot();
+        let Some(n) = snap.nodes.iter().find(|n| n.id == node_id) else {
+            return;
+        };
+        let local = belai::bootstrap::status().node_id;
+        let here = is_here(n, &snap.nodes, &local, &belai::bootstrap::hostname());
+        self.add = Some(launch::Launch::rejoin(model, n, here));
     }
 
     pub fn ui(
@@ -559,6 +594,16 @@ impl Fleet {
                                                         Some((n.id.clone(), n.name.clone()));
                                                 }
                                             });
+                                        } else if can_rejoin(n, &snap.nodes)
+                                            && ui
+                                                .button(icons::label(
+                                                    icons::ARROW_CLOCKWISE,
+                                                    "Rejoin",
+                                                ))
+                                                .on_hover_text("Join this host again")
+                                                .clicked()
+                                        {
+                                            self.rejoin(model, &n.id);
                                         }
                                     });
                                     if row.response().clicked() {
@@ -1328,6 +1373,36 @@ mod tests {
         for bad in ["", "4", "1441", "x"] {
             assert_eq!(ttl_ms(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn a_revoked_node_rejoins_until_its_host_has() {
+        let on = |id: &str, kind: &str, host: &str, revoked: bool| {
+            let mut n = node(id, &[], &[], &[]);
+            n.kind = kind.into();
+            n.host.hostname = host.into();
+            n.revoked_at = revoked.then_some(1);
+            n
+        };
+        let mut all = vec![
+            on("a", "node", "box", true),
+            on("b", "broker", "box", true),
+            on("c", "node", "far", true),
+            on("d", "keleustes", "box", true),
+        ];
+        let can = |all: &[Node]| -> Vec<String> {
+            let ids = all.iter().filter(|n| can_rejoin(n, all));
+            ids.map(|n| n.id.clone()).collect()
+        };
+        assert_eq!(can(&all), ["a", "b", "c"]);
+        all.push(on("e", "node", "box", false));
+        assert_eq!(can(&all), ["b", "c"], "belai on box joined again");
+
+        assert!(is_here(&all[1], &all, "", "box"));
+        assert!(!is_here(&all[2], &all, "", "box"));
+        // Without a hostname of its own, belai's node names this machine.
+        assert!(is_here(&all[1], &all, "a", ""));
+        assert!(!is_here(&all[2], &all, "", ""));
     }
 
     #[test]

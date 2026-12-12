@@ -171,7 +171,8 @@ Scoop, otherwise the GitHub release binary, checked against the release's
 `checksums.txt` and saved beside `keleustes` (or in `~/.local/bin`). Later
 versions come as [updates](updates.md). It then starts `belai rc --detach`,
 first joining this machine as a node when belai has no profile here. A
-belai joined to another Keleustes, or a revoked node, is left alone. Each
+belai joined to another Keleustes is left alone. One you revoked stays out
+until you choose **Rejoin** in Fleet or launch it from **Add node**. Each
 install and start is in the audit ledger, and the output of every command
 is in `belai-bootstrap.log` in the data directory. The New session dialog
 shows where this stands and the commands to run by hand. Turn either step
@@ -191,8 +192,8 @@ On Linux and macOS the window also sets up `kls-broker` on this machine. If it
 is missing, Keleustes downloads the one from its own release and checks it the
 same way. It joins the broker to this Keleustes and runs it as your service on
 `127.0.0.1:18090`. No model is loaded until you choose one. A broker you
-stopped stays stopped, and one joined to another Keleustes, or revoked, is left
-alone. Turn it off with:
+stopped stays stopped, and one joined to another Keleustes is left alone. One
+you revoked also waits for **Rejoin** in Fleet. Turn it off with:
 
 ```sh
 keleustes config broker.autostart false

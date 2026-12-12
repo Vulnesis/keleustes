@@ -1244,6 +1244,14 @@ impl HostScreen {
             if live && kit::danger_button(ui, &icons::label(icons::PROHIBIT, "Revoke")).clicked() {
                 self.revoke_armed = true;
             }
+            if crate::fleet::can_rejoin(node, &snap.nodes)
+                && ui
+                    .button(icons::label(icons::ARROW_CLOCKWISE, "Rejoin"))
+                    .on_hover_text("Join this host again")
+                    .clicked()
+            {
+                model.notify(Notice::Rejoin(node.id.clone()));
+            }
             Field::bare("Reason for the audit log")
                 .width(220.0)
                 .text(ui, &mut self.reason);
