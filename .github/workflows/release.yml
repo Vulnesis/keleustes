@@ -384,15 +384,15 @@ jobs:
       contents: write
       id-token: write
     env:
-      VULNETIX_ORG_ID: ${{ secrets.VULNESIS_ORG_ID }}
-      VULNETIX_API_KEY: ${{ secrets.VULNESIS_API_KEY }}
+      VULNESIS_ORG_ID: ${{ secrets.VULNESIS_ORG_ID }}
+      VULNESIS_API_KEY: ${{ secrets.VULNESIS_API_KEY }}
       # Pinned, as in belai's release: a CLI regression must not stop
       # releases publishing with no way to roll back short of a CLI release.
-      CLI_VERSION: v0.1.0
+      CLI_VERSION: v0.2.8
     steps:
-      - name: Require the Vulnetix credentials
+      - name: Require the Vulnesis credentials
         run: |
-          if [ -z "$VULNETIX_ORG_ID" ] || [ -z "$VULNETIX_API_KEY" ]; then
+          if [ -z "$VULNESIS_ORG_ID" ] || [ -z "$VULNESIS_API_KEY" ]; then
             echo "::error::VULNESIS_ORG_ID and VULNESIS_API_KEY are not set for this repository; nothing can be published to TEA"
             exit 1
           fi
