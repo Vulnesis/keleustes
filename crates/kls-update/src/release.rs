@@ -10,7 +10,7 @@ use base64::engine::general_purpose::STANDARD;
 /// The release signing key (install.sh's `RELEASE_PUBLIC_KEY`): the base64 of
 /// the raw Ed25519 public key that signs `checksums.txt` into
 /// `checksums.txt.sig`.
-pub const RELEASE_PUBLIC_KEY: &str = "Xo9QjUnzvYeW1ifTmxORoEjP+koOJc3NSd0gXGGk0W4=";
+pub const RELEASE_PUBLIC_KEY: &str = "1XzBsyOHiXLMvLYdWsCOcJKGtVRj1H2NVd7CEYzNYDk=";
 
 /// Largest `checksums.txt` or signature taken.
 const MAX_CHECKSUMS: usize = 256 * 1024;

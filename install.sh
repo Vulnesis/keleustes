@@ -26,10 +26,10 @@ REQUIRE_SIGNATURE="${KELEUSTES_REQUIRE_SIGNATURE:-0}"
 # The release signing key, as the CLI pins it: the base64 of the raw 32-byte
 # Ed25519 public key, the repository variable VULNESIS_RELEASE_PUBLIC_KEY.
 # The release workflow signs checksums.txt with the matching private key
-# (secret VULNETIX_RELEASE_SIGNING_KEY) into checksums.txt.sig, the base64 of
+# (secret VULNESIS_RELEASE_SIGNING_KEY) into checksums.txt.sig, the base64 of
 # the raw 64-byte signature, and refuses to publish when this value and the
 # variable differ. Empty: releases are unsigned and no signature is checked.
-RELEASE_PUBLIC_KEY="Xo9QjUnzvYeW1ifTmxORoEjP+koOJc3NSd0gXGGk0W4="
+RELEASE_PUBLIC_KEY="1XzBsyOHiXLMvLYdWsCOcJKGtVRj1H2NVd7CEYzNYDk="
 SIGNATURE_ASSET="checksums.txt.sig"
 
 # The provenance bundle and its signer, as Vulnetix/cli's reusable
