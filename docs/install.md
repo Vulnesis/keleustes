@@ -440,7 +440,7 @@ Linux, `~/Library/Application Support/is.vulnes.keleustes` on macOS,
 |---|---|---|
 | `VULNESIS_ORG_ID` | secret | `publish-tea`: the organisation the TEA release is published under |
 | `VULNESIS_API_KEY` | secret | `publish-tea`: the CLI's credentials for that organisation |
-| `VULNETIX_RELEASE_SIGNING_KEY` | secret | `release`: the Ed25519 private key as PEM (`openssl genpkey -algorithm ed25519`) that signs `checksums.txt` into `checksums.txt.sig` |
+| `VULNESIS_RELEASE_SIGNING_KEY` | secret | `release`: the Ed25519 private key as PEM (`openssl genpkey -algorithm ed25519`) that signs `checksums.txt` into `checksums.txt.sig` |
 | `VULNESIS_RELEASE_PUBLIC_KEY` | variable | `release`: base64 of the raw 32-byte public key (`openssl pkey -in key.pem -pubout -outform DER \| tail -c 32 \| base64`) |
 
 Signing follows the CLI's release. With the variable empty, `checksums.txt`

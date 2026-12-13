@@ -258,7 +258,7 @@ jobs:
       - name: Sign checksums
         env:
           RELEASE_PUBLIC_KEY: ${{ vars.VULNESIS_RELEASE_PUBLIC_KEY }}
-          RELEASE_SIGNING_KEY: ${{ secrets.VULNETIX_RELEASE_SIGNING_KEY }}
+          RELEASE_SIGNING_KEY: ${{ secrets.VULNESIS_RELEASE_SIGNING_KEY }}
         run: |
           set -euo pipefail
           PINNED=$(sed -n 's/^RELEASE_PUBLIC_KEY="\([^"]*\)"$/\1/p' install.sh)
@@ -271,7 +271,7 @@ jobs:
             exit 0
           fi
           if [ -z "$RELEASE_SIGNING_KEY" ]; then
-            echo "::error::VULNESIS_RELEASE_PUBLIC_KEY is set but the VULNETIX_RELEASE_SIGNING_KEY secret is not" >&2
+            echo "::error::VULNESIS_RELEASE_PUBLIC_KEY is set but the VULNESIS_RELEASE_SIGNING_KEY secret is not" >&2
             exit 1
           fi
           umask 077
