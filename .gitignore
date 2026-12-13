@@ -2,3 +2,7 @@
 *.db
 *.db-wal
 *.db-shm
+
+# Vulnesis scan output and credentials
+.vulnesis/*
+!.vulnesis/workflow.yaml
