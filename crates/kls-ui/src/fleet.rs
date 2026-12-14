@@ -587,6 +587,19 @@ impl Fleet {
                                                         None,
                                                     );
                                                 }
+                                                if is_online
+                                                    && kit::ghost_button(ui, icons::SLIDERS)
+                                                        .on_hover_text(
+                                                            "Relaunch belai rc with new flags \
+                                                             (web controls, shell, caps)",
+                                                        )
+                                                        .clicked()
+                                                {
+                                                    crate::screens::host::open_relaunch(
+                                                        ui.ctx(),
+                                                        &n.id,
+                                                    );
+                                                }
                                                 if kit::ghost_button(ui, icons::PENCIL_SIMPLE)
                                                     .on_hover_text("Rename")
                                                     .clicked()
