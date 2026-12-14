@@ -184,8 +184,8 @@ is the action class from §6.1.
 | Schedules `schedules.json` | `schedule/store.go:44-49`; `rc/scheduler.go`; off in factory mode `cmd/belai/rccmd.go:333-336` | yes | via WP-G | config | WP-G → HM-10 |
 | Built-in agent enablement | global only: `agents.enabled settings.go:2535-2559`; project layer tighten-only `:2564` | yes | global switch + new per-repo keys (§5.7) | config | HM-6 |
 | Repo detections | `builddetect/detect.go:53`, `lintdetect/detect.go:75`, `testdetect/detect.go:85`; `vulnetix_sweep_enabled/roots settings.go:160-163`, `projectregistry/sweep.go:34`; `vulnetix.subcommands`, `dep_watch` `settings.go:529-547` | yes (new report) | per-repo scanner set, sweep roots | config | HM-6 |
-| Worker limits | `--max` (`rc/daemon.go:38`), `--max-workers`, `--idle` (`:42`), `agents.max_workers` (`settings.go:2521`), `factory_reserved_workers`, `maxFactoryJobs` (`rc/factoryjobs.go:50-62`) | yes | `agents.*` limits only; rc flags no | config | HM-5 |
-| rc gates (`--web-controls`, `--web-shell`, `--web-project-settings`, `--web-allow-guardrails-off`, `--no-clone`, `--allow-private-cidr`) | `cmd/belai/rccmd.go:120-134` | yes | **never**: these are the host's final gate | none | HM-1 |
+| Worker limits | `--max` (`rc/daemon.go:38`), `--max-workers`, `--idle` (`:42`), `agents.max_workers` (`settings.go:2521`), `factory_reserved_workers`, `maxFactoryJobs` (`rc/factoryjobs.go:50-62`) | yes | `agents.*` limits (config); `--max`, `--max-workers`, `--factory-reserved-workers`, `--idle` by `rc_restart` relaunch (provision) | config, provision | HM-5 |
+| rc gates (`--web-controls`, `--web-shell`, `--web-project-settings`, `--web-allow-guardrails-off`, `--no-clone`, `--allow-private-cidr`) | `cmd/belai/rccmd.go:120-134` | yes | all but `--allow-private-cidr`, by an `rc_restart` relaunch with new flags (drain, then re-exec; lasts until rc is next started by hand or by a service) | provision | HM-1 |
 | Sandbox | `settings.go:109,718-733`; `sandbox.go:32-34,283,327` | mode, backend found | tighten only (`off`→`auto`→`required`) | config | HM-5 |
 | Permissions, posture | `permissions.go:14`; `settings.go:45-59`; `main.go:396-419` | yes | tighten only, unless the host has `--web-allow-guardrails-off` | config | HM-5 |
 | Sessions, retention | `session/store.go:66`; `session_retention_days` (default 28) | count, disk | prune now; retention days | config | HM-13 (list: WP-A) |
@@ -360,7 +360,7 @@ Safety      sandbox.mode                auto              [tighten ▾]
             ask_permission              on                [tighten]
 Workers     agents.max_workers          4                 [edit]
 Sync        sync.remote_prompts         off               [tighten]
-rc gates    --web-controls              on                LOCK host-only
+rc gates    --web-controls              on                [relaunch]   
 Keys        providers.anthropic         ✓ key present     LOCK vault
                            [EYE] Diff   [CHECK] Save (if sha 4c1e…)
 ```

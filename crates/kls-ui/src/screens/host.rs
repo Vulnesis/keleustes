@@ -179,6 +179,19 @@ pub fn open_link(ctx: &egui::Context, focus: &str) {
     }
 }
 
+/// The Provision item that opens the Relaunch with new flags dialog.
+const RELAUNCH_ITEM: &str = "relaunch";
+
+/// Opens a node's view with the Relaunch with new flags dialog (Fleet row).
+pub fn open_relaunch(ctx: &egui::Context, node_id: &str) {
+    slot(ctx).lock().unwrap().pending = Some(Target {
+        node: node_id.into(),
+        tab: Tab::Provision,
+        item: Some(RELAUNCH_ITEM.into()),
+    });
+    ctx.request_repaint();
+}
+
 /// Closes the view (back to the Fleet table).
 pub fn close(ctx: &egui::Context) {
     slot(ctx).lock().unwrap().close = true;
@@ -728,6 +741,120 @@ impl UninstallForm {
     }
 }
 
+/// Relaunch the host's `belai rc` with new flags (belai's rc_restart with
+/// relaunch parameters). `was` is what the host reported when it opened.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct RelaunchForm {
+    flags: RelaunchFlags,
+    was: RelaunchFlags,
+    force_after_s: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct RelaunchFlags {
+    web_controls: bool,
+    guardrails_off: bool,
+    project_settings: bool,
+    web_shell: bool,
+    no_clone: bool,
+    max: String,
+    max_workers: String,
+    reserved: String,
+    idle_s: String,
+}
+
+impl RelaunchFlags {
+    fn of(inv: &Inventory) -> Self {
+        let (g, l) = (&inv.gates, &inv.limits);
+        let n = |v: u32| if v == 0 { String::new() } else { v.to_string() };
+        RelaunchFlags {
+            web_controls: g.web_controls,
+            guardrails_off: g.allow_guardrails_off,
+            project_settings: g.web_project_settings,
+            web_shell: g.web_shell,
+            no_clone: g.no_clone,
+            max: n(l.max_sessions),
+            max_workers: n(l.max_workers),
+            reserved: l.reserved_workers.to_string(),
+            idle_s: n(l.idle_s),
+        }
+    }
+}
+
+impl RelaunchForm {
+    fn of(inv: &Inventory) -> Self {
+        let f = RelaunchFlags::of(inv);
+        RelaunchForm {
+            flags: f.clone(),
+            was: f,
+            force_after_s: "300".into(),
+        }
+    }
+
+    /// rc_restart's parameters: only the flags that changed, so the host
+    /// keeps the rest of its argv as it is.
+    fn params(&self) -> Vec<(&'static str, String)> {
+        let (f, w) = (&self.flags, &self.was);
+        let mut out = vec![("force_after_s", self.force_after_s.trim().to_string())];
+        let b = |v: bool| v.to_string();
+        for (k, now, was) in [
+            ("web_controls", f.web_controls, w.web_controls),
+            (
+                "web_allow_guardrails_off",
+                f.guardrails_off,
+                w.guardrails_off,
+            ),
+            (
+                "web_project_settings",
+                f.project_settings,
+                w.project_settings,
+            ),
+            ("web_shell", f.web_shell, w.web_shell),
+            ("no_clone", f.no_clone, w.no_clone),
+        ] {
+            if now != was {
+                out.push((k, b(now)));
+            }
+        }
+        for (k, now, was) in [
+            ("max", &f.max, &w.max),
+            ("max_workers", &f.max_workers, &w.max_workers),
+            ("factory_reserved_workers", &f.reserved, &w.reserved),
+            ("idle_s", &f.idle_s, &w.idle_s),
+        ] {
+            if now.trim() != was.trim() && !now.trim().is_empty() {
+                out.push((k, now.trim().to_string()));
+            }
+        }
+        out
+    }
+
+    /// Why the form cannot be sent yet.
+    fn problem(&self) -> Option<&'static str> {
+        let f = &self.flags;
+        if f.guardrails_off && !f.web_controls {
+            return Some("Guardrails off needs web controls");
+        }
+        let num = |s: &str| s.trim().is_empty() || s.trim().parse::<u32>().is_ok();
+        if ![
+            &f.max,
+            &f.max_workers,
+            &f.reserved,
+            &f.idle_s,
+            &self.force_after_s,
+        ]
+        .iter()
+        .all(|s| num(s))
+        {
+            return Some("Caps take whole numbers");
+        }
+        if self.params().len() == 1 {
+            return Some("Nothing changed");
+        }
+        None
+    }
+}
+
 struct PartsForm {
     product: String,
     /// What the firewall can cover: id and name.
@@ -870,6 +997,10 @@ pub struct HostScreen {
     config_scope: Option<String>,
     /// The plan-run step whose log is shown (HM-9).
     run_lines: Option<(String, Loader<Vec<kls_core::hosts::HostActionLine>>)>,
+    /// The Relaunch with new flags dialog.
+    relaunch: Option<RelaunchForm>,
+    /// Open that dialog once the inventory is in (Fleet row's Relaunch).
+    relaunch_wanted: bool,
 }
 
 const RELOAD: [&str; 5] = ["host.", "node.", "factory.", "a2a.", "audit.appended"];
@@ -929,6 +1060,8 @@ impl HostScreen {
             session_cwd: None,
             config_scope: None,
             run_lines: None,
+            relaunch: None,
+            relaunch_wanted: false,
         };
         s.focus(t.tab, t.item);
         s
@@ -940,6 +1073,9 @@ impl HostScreen {
             && let Some(i) = &item
         {
             self.agents_repo = Some(i.clone());
+        }
+        if tab == Tab::Provision && item.as_deref() == Some(RELAUNCH_ITEM) {
+            self.relaunch_wanted = true;
         }
         self.item = item;
     }
@@ -1035,6 +1171,12 @@ impl HostScreen {
             return self.back(ui);
         };
         let g = Gates::of(&view);
+        if self.relaunch_wanted
+            && let Some((_, inv)) = &view.inventory
+        {
+            self.relaunch_wanted = false;
+            self.relaunch = Some(RelaunchForm::of(inv));
+        }
         let mut keep = true;
         self.header(ui, model, snap, &view, &node, &g, &mut keep);
         self.banners(ui, &view);
@@ -1068,6 +1210,7 @@ impl HostScreen {
             .map(|(_, i)| i.clone())
             .unwrap_or_default();
         self.edit_dialog(ui.ctx(), model, &inv, &node.name);
+        self.relaunch_dialog(ui.ctx(), model, &g);
         self.parts_dialog(ui.ctx(), model, &inv, &node.name);
         self.install_dialog(ui.ctx(), model, &inv, &node.name);
         self.uninstall_dialog(ui.ctx(), model, &node.name);
@@ -2984,7 +3127,11 @@ impl HostScreen {
                         _ => inv.gates.no_clone,
                     };
                     ui.label(if on { "on" } else { "off" });
-                    ui.label(icons::label(icons::LOCK_SIMPLE, "host-only"));
+                    if g.state("rc_restart") == GateState::Hidden {
+                        ui.label(icons::label(icons::LOCK_SIMPLE, "host-only"));
+                    } else if self.gated(ui, g, "rc_restart", icons::SLIDERS, "relaunch") {
+                        self.relaunch = Some(RelaunchForm::of(inv));
+                    }
                     ui.end_row();
                 }
                 for pr in &inv.providers {
@@ -3004,6 +3151,93 @@ impl HostScreen {
                 value: "env:".into(),
                 ..ConfigEdit::new(TELEMETRY_HEADER, "", None)
             });
+        }
+    }
+
+    /// Relaunch with new flags: belai rc drains, then re-execs with the
+    /// flags changed here. The host's dry run is the preview to confirm.
+    fn relaunch_dialog(&mut self, ctx: &egui::Context, model: &Model, g: &Gates) {
+        let Some(mut f) = self.relaunch.take() else {
+            return;
+        };
+        let mut keep = true;
+        egui::Window::new(icons::label(icons::SLIDERS, "Relaunch with new flags"))
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                let p = palette(ui.ctx());
+                ui.label(
+                    RichText::new(
+                        "belai rc stops taking work, waits for its sessions and workers, \
+                         then restarts with these flags. They last until it is next started \
+                         by hand or by a service.",
+                    )
+                    .color(p.muted),
+                );
+                ui.add_space(6.0);
+                let fl = &mut f.flags;
+                ui.checkbox(&mut fl.web_controls, "--web-controls")
+                    .on_hover_text("Sessions take mode, model and switch changes from Keleustes; needed when a workflow tests on this host");
+                ui.add_enabled_ui(fl.web_controls, |ui| {
+                    ui.checkbox(&mut fl.guardrails_off, "--web-allow-guardrails-off")
+                        .on_hover_text("With web controls, guardrails may be turned off");
+                });
+                if !fl.web_controls {
+                    fl.guardrails_off = false;
+                }
+                ui.checkbox(&mut fl.project_settings, "--web-project-settings")
+                    .on_hover_text("Keleustes may edit each offered directory's project preferences");
+                ui.checkbox(&mut fl.web_shell, "--web-shell")
+                    .on_hover_text("Sessions may run a shell line on this host");
+                ui.checkbox(&mut fl.no_clone, "--no-clone")
+                    .on_hover_text("Never clone a repository a factory request names");
+                ui.add_space(6.0);
+                egui::Grid::new("host-relaunch-caps")
+                    .num_columns(2)
+                    .spacing([12.0, 6.0])
+                    .show(ui, |ui| {
+                        for (label, v) in [
+                            ("--max", &mut fl.max),
+                            ("--max-workers", &mut fl.max_workers),
+                            ("--factory-reserved-workers", &mut fl.reserved),
+                            ("--idle (s)", &mut fl.idle_s),
+                            ("drain for (s)", &mut f.force_after_s),
+                        ] {
+                            ui.label(kit::mono(label, 12.0, p.text));
+                            ui.add(egui::TextEdit::singleline(v).desired_width(80.0));
+                            ui.end_row();
+                        }
+                    });
+                ui.add_space(6.0);
+                let problem = f.problem();
+                let blocked = match g.state("rc_restart") {
+                    GateState::Enabled => None,
+                    GateState::Disabled(why) => Some(why),
+                    GateState::Hidden => Some("This host cannot restart itself".into()),
+                };
+                ui.horizontal(|ui| {
+                    let why = blocked.clone().or(problem.map(str::to_string));
+                    if ui
+                        .add_enabled(
+                            why.is_none(),
+                            egui::Button::new(icons::label(icons::EYE, "Preview")),
+                        )
+                        .on_disabled_hover_text(why.unwrap_or_default())
+                        .clicked()
+                    {
+                        let params = f.params();
+                        let refs: Vec<(&str, &str)> =
+                            params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                        self.preview(model, "rc_restart", &refs, "Relaunch rc");
+                        keep = false;
+                    }
+                    if kit::ghost_button(ui, &icons::label(icons::X, "Cancel")).clicked() {
+                        keep = false;
+                    }
+                });
+            });
+        if keep {
+            self.relaunch = Some(f);
         }
     }
 
@@ -3324,6 +3558,15 @@ impl HostScreen {
                     params.push(("expect_version", v));
                 }
                 self.preview(model, "rc_restart", &params, "Restart remote control");
+            }
+            if self.gated(
+                ui,
+                g,
+                "rc_restart",
+                icons::SLIDERS,
+                "Relaunch with new flags",
+            ) {
+                self.relaunch = Some(RelaunchForm::of(&inv));
             }
         });
         let Some(plan) = plan else {
@@ -4385,6 +4628,37 @@ pub fn parse_params(s: &str) -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relaunch_sends_only_the_flags_that_changed() {
+        let mut inv = Inventory::default();
+        inv.gates.web_shell = true;
+        inv.limits.max_sessions = 3;
+        inv.limits.max_workers = 4;
+        inv.limits.idle_s = 1800;
+        let mut f = RelaunchForm::of(&inv);
+        assert_eq!(f.problem(), Some("Nothing changed"));
+        f.flags.web_controls = true;
+        f.flags.web_shell = false;
+        f.flags.max_workers = "6".into();
+        assert_eq!(f.problem(), None);
+        let got: Vec<(&str, String)> = f.params();
+        assert_eq!(
+            got,
+            vec![
+                ("force_after_s", "300".to_string()),
+                ("web_controls", "true".to_string()),
+                ("web_shell", "false".to_string()),
+                ("max_workers", "6".to_string()),
+            ]
+        );
+        f.flags.web_controls = false;
+        f.flags.guardrails_off = true;
+        assert_eq!(f.problem(), Some("Guardrails off needs web controls"));
+        f.flags.guardrails_off = false;
+        f.flags.max = "lots".into();
+        assert_eq!(f.problem(), Some("Caps take whole numbers"));
+    }
 
     #[test]
     fn targets_split_node_tab_and_item() {
