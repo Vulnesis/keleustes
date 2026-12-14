@@ -3160,84 +3160,71 @@ impl HostScreen {
         let Some(mut f) = self.relaunch.take() else {
             return;
         };
-        let mut keep = true;
-        egui::Window::new(icons::label(icons::SLIDERS, "Relaunch with new flags"))
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                let p = palette(ui.ctx());
-                ui.label(
-                    RichText::new(
-                        "belai rc stops taking work, waits for its sessions and workers, \
-                         then restarts with these flags. They last until it is next started \
-                         by hand or by a service.",
-                    )
-                    .color(p.muted),
-                );
-                ui.add_space(6.0);
-                let fl = &mut f.flags;
-                ui.checkbox(&mut fl.web_controls, "--web-controls")
-                    .on_hover_text("Sessions take mode, model and switch changes from Keleustes; needed when a workflow tests on this host");
-                ui.add_enabled_ui(fl.web_controls, |ui| {
-                    ui.checkbox(&mut fl.guardrails_off, "--web-allow-guardrails-off")
-                        .on_hover_text("With web controls, guardrails may be turned off");
-                });
-                if !fl.web_controls {
-                    fl.guardrails_off = false;
-                }
-                ui.checkbox(&mut fl.project_settings, "--web-project-settings")
-                    .on_hover_text("Keleustes may edit each offered directory's project preferences");
-                ui.checkbox(&mut fl.web_shell, "--web-shell")
-                    .on_hover_text("Sessions may run a shell line on this host");
-                ui.checkbox(&mut fl.no_clone, "--no-clone")
-                    .on_hover_text("Never clone a repository a factory request names");
-                ui.add_space(6.0);
-                egui::Grid::new("host-relaunch-caps")
-                    .num_columns(2)
-                    .spacing([12.0, 6.0])
-                    .show(ui, |ui| {
-                        for (label, v) in [
-                            ("--max", &mut fl.max),
-                            ("--max-workers", &mut fl.max_workers),
-                            ("--factory-reserved-workers", &mut fl.reserved),
-                            ("--idle (s)", &mut fl.idle_s),
-                            ("drain for (s)", &mut f.force_after_s),
-                        ] {
-                            ui.label(kit::mono(label, 12.0, p.text));
-                            ui.add(egui::TextEdit::singleline(v).desired_width(80.0));
-                            ui.end_row();
-                        }
+        let title = "Relaunch with new flags";
+        let act = Dialog::new("host_relaunch", icons::SLIDERS, title)
+            .width(520.0)
+            .show(ctx, |d| {
+                d.body(|ui| {
+                    ui.label(
+                        "belai rc stops taking work, waits for its sessions and workers, then \
+                         restarts with these flags. They last until it is next started by hand \
+                         or by a service.",
+                    );
+                    let (fl, was) = (&mut f.flags, &f.was);
+                    Field::new("--web-controls")
+                        .help("Sessions take mode, model and switch changes from Keleustes. A workflow that tests on this host needs it.")
+                        .changed(fl.web_controls != was.web_controls)
+                        .switch(ui, &mut fl.web_controls);
+                    if !fl.web_controls {
+                        fl.guardrails_off = false;
+                    }
+                    Field::new("--web-allow-guardrails-off")
+                        .help("With web controls, guardrails may be turned off.")
+                        .changed(fl.guardrails_off != was.guardrails_off)
+                        .disabled_if(!fl.web_controls, "Needs --web-controls")
+                        .switch(ui, &mut fl.guardrails_off);
+                    Field::new("--web-project-settings")
+                        .help("Keleustes may edit each offered directory's project preferences.")
+                        .changed(fl.project_settings != was.project_settings)
+                        .switch(ui, &mut fl.project_settings);
+                    Field::new("--web-shell")
+                        .help("Sessions may run a shell line on this host.")
+                        .changed(fl.web_shell != was.web_shell)
+                        .switch(ui, &mut fl.web_shell);
+                    Field::new("--no-clone")
+                        .help("Never clone a repository a factory request names.")
+                        .changed(fl.no_clone != was.no_clone)
+                        .switch(ui, &mut fl.no_clone);
+                    let drain = &mut f.force_after_s;
+                    let mut cells: [(&str, &mut String, Num<'_>); 5] = [
+                        ("--max", &mut fl.max, Num::whole(1, 256).unit("sessions").blank()),
+                        ("--max-workers", &mut fl.max_workers, Num::whole(1, 256).unit("workers").blank()),
+                        ("--factory-reserved-workers", &mut fl.reserved, Num::whole(0, 256).unit("workers").blank()),
+                        ("--idle", &mut fl.idle_s, Num::whole(60, 604_800).unit("s").blank()),
+                        ("Drain for", drain, Num::whole(0, 3600).unit("s")),
+                    ];
+                    field::row(ui, 200.0, cells.len(), |ui, i| {
+                        let (label, v, num) = &mut cells[i];
+                        Field::new(label).salt(i).number(ui, v, *num);
                     });
-                ui.add_space(6.0);
-                let problem = f.problem();
+                });
                 let blocked = match g.state("rc_restart") {
                     GateState::Enabled => None,
                     GateState::Disabled(why) => Some(why),
                     GateState::Hidden => Some("This host cannot restart itself".into()),
                 };
-                ui.horizontal(|ui| {
-                    let why = blocked.clone().or(problem.map(str::to_string));
-                    if ui
-                        .add_enabled(
-                            why.is_none(),
-                            egui::Button::new(icons::label(icons::EYE, "Preview")),
-                        )
-                        .on_disabled_hover_text(why.unwrap_or_default())
-                        .clicked()
-                    {
-                        let params = f.params();
-                        let refs: Vec<(&str, &str)> =
-                            params.iter().map(|(k, v)| (*k, v.as_str())).collect();
-                        self.preview(model, "rc_restart", &refs, "Relaunch rc");
-                        keep = false;
-                    }
-                    if kit::ghost_button(ui, &icons::label(icons::X, "Cancel")).clicked() {
-                        keep = false;
-                    }
-                });
+                let why = blocked.or(f.problem().map(str::to_string));
+                d.foot(
+                    Foot::new("Preview relaunch")
+                        .icon(icons::EYE)
+                        .say(why.clone().unwrap_or_else(|| AFTER_PREVIEW.into()))
+                        .ready(why.is_none()),
+                )
             });
-        if keep {
-            self.relaunch = Some(f);
+        match act {
+            Act::Go => self.preview_form(model, "rc_restart", f.params(), "Relaunch rc"),
+            Act::Close => {}
+            _ => self.relaunch = Some(f),
         }
     }
 
