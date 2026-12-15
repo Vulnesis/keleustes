@@ -207,6 +207,55 @@ impl Parts<'_> {
             .inner
     }
 
+    /// Columns side by side in place of [`Parts::body`], each scrolling on
+    /// its own over the body's full height, with a rule between them.
+    /// `widths`: a fixed width each, or None for the one that takes the
+    /// rest. `shade` marks the columns drawn on the darker ground.
+    pub fn panes(
+        &mut self,
+        widths: &[Option<f32>],
+        shade: &[usize],
+        mut add: impl FnMut(&mut Ui, usize),
+    ) {
+        let p = palette(self.ui.ctx());
+        let h = self.max_body;
+        let full = self.ui.available_width();
+        let fixed: f32 = widths.iter().flatten().sum();
+        let flex = (full - fixed).max(160.0);
+        self.ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            for (i, w) in widths.iter().enumerate() {
+                let w = w.unwrap_or(flex);
+                let r =
+                    ui.allocate_ui_with_layout(vec2(w, h), Layout::top_down(Align::Min), |ui| {
+                        ui.set_width(w);
+                        ui.set_height(h);
+                        if shade.contains(&i) {
+                            ui.painter().rect_filled(ui.max_rect(), 0.0, p.bg);
+                        }
+                        egui::ScrollArea::vertical()
+                            .id_salt(("kit_pane", i))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                Frame::new().inner_margin(Margin::symmetric(20, 16)).show(
+                                    ui,
+                                    |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.spacing_mut().item_spacing.y = GAP;
+                                        add(ui, i);
+                                    },
+                                );
+                            });
+                    });
+                if i + 1 < widths.len() {
+                    let rect = r.response.rect;
+                    ui.painter()
+                        .vline(rect.right(), rect.y_range(), Stroke::new(1.0, p.line));
+                }
+            }
+        });
+    }
+
     pub fn foot(&mut self, foot: Foot<'_>) -> Act {
         foot.ui(self.ui)
     }

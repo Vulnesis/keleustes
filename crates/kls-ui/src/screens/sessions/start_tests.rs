@@ -73,7 +73,11 @@ fn an_untouched_dialog_sends_the_defaults() {
     assert_eq!(spec, want);
     assert_eq!(fields, StartFields::default());
     assert_eq!(origin, new_session_origin());
-    assert_eq!(on("n1").changed(), 0);
+    let none = ListData::default();
+    let hc = HarnessCtx::default();
+    let n = on("n1");
+    let f = Facts::new(&n, &none, &hc);
+    assert_eq!((n.launch(&f).set, n.launch(&f).after.len()), (0, 0));
 }
 
 #[test]
@@ -117,7 +121,10 @@ fn answers_gates_and_plan_mode_are_sent() {
     assert_eq!(f.gates.get("finish_review").unwrap(), "on");
     assert_eq!(f.gates.get("code_mode").unwrap(), "off");
     assert_eq!(f.gates.get("commit_mode").unwrap(), "off");
-    assert_eq!(n.changed(), 4);
+    let none = ListData::default();
+    let hc = HarnessCtx::default();
+    let f = Facts::new(&n, &none, &hc);
+    assert_eq!(n.launch(&f).set, 4, "mode, commit and two gates");
     n.answers = "not json".into();
     assert!(n.outgoing(&HarnessCtx::default()).is_err());
 }
@@ -488,4 +495,243 @@ fn local_models_are_offered_and_pick_their_own_provider() {
     );
     let m = f.local("llama-server", "minicpm4.1-8b").unwrap();
     assert_eq!((m.provider.as_str(), m.ready), ("local-minicpm", false));
+}
+
+fn claude_node() -> (Node, HarnessInfo) {
+    let h = HarnessInfo {
+        id: "claude-code".into(),
+        name: "Claude Code".into(),
+        state: "launch".into(),
+        path: "/usr/bin/claude".into(),
+        runs: vec!["json".into(), "terminal".into()],
+        ..Default::default()
+    };
+    let node = Node {
+        id: "n1".into(),
+        kind: "node".into(),
+        name: "dakwara".into(),
+        host: kls_store::HostInfo {
+            harnesses: vec![h.clone()],
+            capabilities: kls_store::Capabilities {
+                remote_control: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        cert_serial: String::new(),
+        created_at: 0,
+        last_seen_at: None,
+        revoked_at: None,
+        revoked_reason: None,
+        node_seq: 0,
+        server_acked: 0,
+    };
+    (node, h)
+}
+
+#[test]
+fn harness_options_go_on_the_request_and_the_plan_shows_what_runs() {
+    let (node, h) = claude_node();
+    let data = ListData {
+        nodes: vec![node].into(),
+        online: vec!["n1".into()].into(),
+        ..Default::default()
+    };
+    let ctx = HarnessCtx::default();
+    let mut n = on("n1");
+    n.picker.harness = Some("claude-code".into());
+    n.picker.run = "terminal".into();
+    n.sync_options();
+    n.opt_text.insert("effort".into(), "high".into());
+    n.opt_text
+        .insert("append_system_prompt".into(), "~/rules.md".into());
+    n.opt_file.insert("append_system_prompt".into());
+    n.opt_text.insert("allowed_tools".into(), " ".into());
+    n.after_start = "/fast\nRead AGENTS.md first.".into();
+    let Outgoing::Harness(req) = n.outgoing(&ctx).unwrap() else {
+        panic!("not a harness start");
+    };
+    assert_eq!(
+        serde_json::to_value(&req.options).unwrap(),
+        serde_json::json!({"effort": "high", "append_system_prompt": {"file": "~/rules.md"}})
+    );
+    assert_eq!(req.after_start, "/fast\nRead AGENTS.md first.");
+    let f = Facts::new(&n, &data, &ctx);
+    let plan = n.launch(&f);
+    assert_eq!(plan.error, None);
+    assert!(plan.cmd.starts_with("claude"), "{}", plan.cmd);
+    assert!(plan.cmd.contains("--effort high"), "{}", plan.cmd);
+    assert!(
+        plan.cmd.contains("--append-system-prompt-file ~/rules.md"),
+        "{}",
+        plan.cmd
+    );
+    assert_eq!(plan.set, 2);
+    assert_eq!(plan.after, ["/fast", "Send “Read AGENTS.md first.”"]);
+    // The preview is what the dispatch carries.
+    let sent = kls_core::harness::plan(&req, &[h], &Default::default(), &[]).unwrap();
+    let args = kls_core::harness::launch_plan(&req, &f.harnesses[0])
+        .unwrap()
+        .args;
+    assert_eq!(
+        sent.spec.options.get("harness_args").unwrap(),
+        &serde_json::to_string(&args).unwrap()
+    );
+    // Another harness starts its options afresh.
+    n.picker.harness = Some("codex".into());
+    n.sync_options();
+    assert!(n.opt_text.is_empty() && n.opt_file.is_empty());
+}
+
+#[test]
+fn what_cannot_be_passed_stops_the_start_and_says_why() {
+    let (node, _) = claude_node();
+    let data = ListData {
+        nodes: vec![node].into(),
+        online: vec!["n1".into()].into(),
+        ..Default::default()
+    };
+    let ctx = HarnessCtx::default();
+    let mut n = on("n1");
+    n.picker.harness = Some("claude-code".into());
+    n.sync_options();
+    n.opt_on.insert("skip_permissions".into());
+    let f = Facts::new(&n, &data, &ctx);
+    assert!(n.launch(&f).error.unwrap().contains("never passes"));
+    assert!(n.need(&f).unwrap().contains("never passes"));
+    n.opt_on.clear();
+    n.picker.run = "json".into();
+    n.after_start = "/a;b".into();
+    let f = Facts::new(&n, &data, &ctx);
+    assert!(n.need(&f).unwrap().contains("not a command"));
+}
+
+#[test]
+fn belai_guardrails_go_off_after_start_only() {
+    let mut n = on("n1");
+    n.guardrails_off = true;
+    n.after_start = "Read the plan.".into();
+    let (_, f, _) = started(&n);
+    assert_eq!(f.after_start, "/guardrails off\nRead the plan.");
+    let none = ListData::default();
+    let hc = HarnessCtx::default();
+    let facts = Facts::new(&n, &none, &hc);
+    assert_eq!(
+        n.launch(&facts).after,
+        ["/guardrails off", "Send “Read the plan.”"]
+    );
+    n.reset_options();
+    assert!(!n.guardrails_off && n.after_start.is_empty());
+    assert_eq!(n.prompt, " go \n", "the task stays");
+}
+
+/// The texts inside the window one frame paints.
+fn shown(shape: &egui::Shape, clip: egui::Rect, out: &mut String) {
+    match shape {
+        egui::Shape::Text(t) if clip.intersects(t.visual_bounding_rect()) => {
+            out.push_str(t.galley.text());
+            out.push('\n');
+        }
+        egui::Shape::Vec(v) => v.iter().for_each(|s| shown(s, clip, out)),
+        _ => {}
+    }
+}
+
+/// What the dialog's form shows at `width`.
+fn painted(model: &Model, n: &mut NewSession, data: &ListData, width: f32) -> String {
+    let ctx = model.egui_ctx();
+    let hctx = HarnessCtx::default();
+    let mut text = String::new();
+    for _ in 0..6 {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 3200.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let f = Facts::new(n, data, &hctx);
+            Dialog::new("t", icons::TERMINAL_WINDOW, "New session")
+                .width(1280.0)
+                .show(ui.ctx(), |d| n.form(d, model, &f));
+        });
+        out.textures_delta.clear();
+        text.clear();
+        for s in &out.shapes {
+            shown(&s.shape, s.clip_rect, &mut text);
+        }
+    }
+    text
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_dialog_shows_ready_agents_their_options_and_the_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = kls_core::Core::open(dir.path(), None).await.unwrap();
+    let hub = kls_node::hub(core).await.unwrap();
+    let model = Model::new(
+        hub,
+        tokio::runtime::Handle::current(),
+        egui::Context::default(),
+    );
+    let (mut node, _) = claude_node();
+    node.host.belai_version = "0.8.0".into();
+    node.host.harnesses.push(HarnessInfo {
+        id: "aider".into(),
+        name: "Aider".into(),
+        state: "configured".into(),
+        ..Default::default()
+    });
+    let data = ListData {
+        nodes: vec![node].into(),
+        online: vec!["n1".into()].into(),
+        ..Default::default()
+    };
+    let mut n = on("n1");
+    n.picker.harness = Some("claude-code".into());
+    n.picker.run = "terminal".into();
+    let wide = painted(&model, &mut n, &data, 1440.0);
+    for want in [
+        "belai",
+        "Claude Code",
+        "Show 1 unavailable",
+        "Effort",
+        "Append system prompt",
+        "Skip all permission checks",
+        "never passes --dangerously-skip-permissions",
+        "Send before hand-off",
+        "LAUNCH PLAN",
+        "Hand-off to you",
+        "Claude Code on dakwara · 0 at launch · 0 after start",
+    ] {
+        assert!(wide.contains(want), "{want} not in:\n{wide}");
+    }
+    assert!(!wide.contains("Aider"), "unavailable ones wait behind Show");
+    n.show_unavailable = true;
+    n.opt_text.insert("effort".into(), "max".into());
+    let shown = painted(&model, &mut n, &data, 1440.0);
+    assert!(
+        shown.contains("Aider") && shown.contains("config only"),
+        "{shown}"
+    );
+    assert!(shown.contains("--effort max"), "{shown}");
+    // Narrow, the plan goes under the form and nothing is lost.
+    let narrow = painted(&model, &mut n, &data, 900.0);
+    assert!(
+        narrow.contains("LAUNCH PLAN") && narrow.contains("Effort"),
+        "{narrow}"
+    );
+    // belai's own sections.
+    n.picker = AgentPicker::default();
+    let belai = painted(&model, &mut n, &data, 1440.0);
+    for want in [
+        "Guardrails and gates",
+        "Git and workspace",
+        "Behaviour",
+        "POST /sessions",
+    ] {
+        assert!(belai.contains(want), "{want} not in:\n{belai}");
+    }
+    assert!(belai.contains("This host takes no controls"), "{belai}");
 }

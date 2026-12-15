@@ -199,6 +199,38 @@ pub fn model_shape(s: &str) -> bool {
 /// The dispatch option that says how Keleustes runs the harness itself.
 pub const OPT_HARNESS_RUN: &str = "harness_run";
 
+/// Whether a start of `h` runs in JSON mode: asked, or the only way it
+/// runs there.
+pub fn runs_json(run: &str, h: &HarnessInfo) -> bool {
+    run == "json" || (run.is_empty() && !h.runs.is_empty() && h.runs.iter().all(|r| r == "json"))
+}
+
+/// What a harness start passes and applies, worked out as [`plan`] does it,
+/// so the New session dialog shows what will run.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LaunchPlan {
+    /// The arguments its options add (`harness_args`).
+    pub args: Vec<String>,
+    /// What is applied after start, before hand-off, as each step reads.
+    pub after_start: Vec<String>,
+    pub json: bool,
+}
+
+/// The [`LaunchPlan`] of `req` on `h`, or why [`plan`] would refuse it.
+pub fn launch_plan(
+    req: &HarnessRequest,
+    h: &HarnessInfo,
+) -> std::result::Result<LaunchPlan, String> {
+    let json = runs_json(&req.run, h);
+    let args = options::args(&h.id, &req.options, json)?;
+    let steps = crate::sessions::handoff::steps_of(&req.after_start)?;
+    Ok(LaunchPlan {
+        args,
+        after_start: steps.iter().map(|s| s.label()).collect(),
+        json,
+    })
+}
+
 /// Plans a harness dispatch against what the node advertises, the key
 /// policy and the vault's keys (metadata only). Pure: no I/O.
 pub fn plan(
@@ -258,11 +290,7 @@ pub fn plan(
     if key.is_none() {
         km = KeyMode::OwnLogin;
     }
-    // JSON when asked, or when that is the only way it runs there.
-    let json = req.run == "json"
-        || (req.run.is_empty() && !h.runs.is_empty() && h.runs.iter().all(|r| r == "json"));
-    let args = options::args(&h.id, &req.options, json)?;
-    crate::sessions::handoff::steps_of(&req.after_start)?;
+    let args = launch_plan(req, h)?.args;
     let mut opts: Vec<(String, String)> = Vec::new();
     if !req.run.is_empty() {
         opts.push((OPT_HARNESS_RUN.into(), req.run.clone()));

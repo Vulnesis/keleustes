@@ -18,6 +18,7 @@ Every form in the desktop app uses the fields in `crates/kls-ui/src/kit/field.rs
 | A setting that is on or off | `switch` |
 | A confirmation, or a picked row | `check` |
 | Long text | `area`, or `area_with` for buttons inside its frame |
+| Text, or a file that holds it | `text_or_file` |
 | Something nobody can edit here | `read_only` |
 | A filter above a list | `Field::search` and `filter` |
 
@@ -28,6 +29,7 @@ Every form in the desktop app uses the fields in `crates/kls-ui/src/kit/field.rs
 | Put fields side by side, stacking when narrow | `field::row` |
 | Put chips, buttons and fields on one line | `field::bar`, with `field::in_bar` around a field that has a label |
 | Hide less common options | `field::disclosure` ("More options") |
+| Lay a wide dialog out in columns that scroll on their own | `Parts::panes` |
 | List facts nobody can edit | `field::facts` |
 | Ask before deleting, revoking or stopping | `dialog::confirm` |
 | Put a full-height button on a page | `dialog::go_button`, `plain_button`, `danger_button` |
@@ -40,6 +42,7 @@ Every form in the desktop app uses the fields in `crates/kls-ui/src/kit/field.rs
 - Showing a form changes nothing. A stored value that is not among the choices is kept and shown, a blank number stays blank, and `tags_str` rewrites its string only when the list is edited.
 - State is never shown by colour alone: "Changed", "Needs a restart" and range errors are words.
 - A disabled field says why under it.
+- `.tag("launch")` or `.tag("after start")` says when a setting takes effect, and `.flag()` names the flag or command it becomes. The tag is a word, not only a colour.
 - A counter appears only where the code behind the field has a limit, in the unit that code counts (`Limit::Chars` or `Limit::Bytes`).
 - A dialog has one main action, named with a verb. Its footer says what will happen, or what is missing while the action is off.
 - Esc, Cancel and X close a dialog. A click outside closes it only while nothing in it has been edited. Esc closes an open dropdown first.

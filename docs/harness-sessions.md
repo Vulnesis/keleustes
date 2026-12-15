@@ -75,6 +75,28 @@ prompts are typed into it once it waits for one.
 - **Stop** closes the window with a signal, so it can never answer a question
   that is up.
 
+## The New session dialog
+
+Three columns: the agents, the form, and the launch plan.
+
+- **Agents.** belai and the harnesses the node can start. What it found but
+  cannot start (config only, no binary, not signed in) waits behind "Show N
+  unavailable", with why, and cannot be picked.
+- **Form.** The task, node and directory, then the chosen agent's own
+  sections: for belai, run, guardrails and gates, git and workspace, and
+  behaviour; for a harness, its session settings and then its launch options
+  by section. Each setting says when it takes effect (`launch` or `after
+  start`) and the flag it becomes. One that is blocked, or that JSON mode
+  cannot pass, is shown off with the reason.
+- **Launch plan.** What Start will do, worked out as the dispatch is
+  (`kls_core::harness::launch_plan`): the command or belai's request, what is
+  applied before hand-off, and the hand-off itself. "Reset to host defaults"
+  keeps the task, node and directory.
+- belai's guardrails can only be turned off after start (`/guardrails off`),
+  and only on a host with `--web-controls` and `--web-allow-guardrails-off`.
+- Narrower than 1100 px, the plan goes under the form; narrower than 760 px,
+  the agents go above it.
+
 ## Launch options
 
 Each harness has its own launch options, listed in
