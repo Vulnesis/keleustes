@@ -210,6 +210,8 @@ struct HarnessCtx {
     /// Per node: (`--web-controls`, `--web-allow-guardrails-off`), from its
     /// inventory.
     gates: HashMap<String, (bool, bool)>,
+    /// Saved New session settings.
+    presets: Vec<kls_store::presets::SessionPreset>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -529,6 +531,9 @@ impl Screen {
                 Ok(HarnessCtx {
                     policy: core.harness_key_policy().await?,
                     gates,
+                    presets: kls_core::sessions::presets::list(&core)
+                        .await
+                        .unwrap_or_default(),
                     keys: kls_core::vault::list_secrets(&core)
                         .await
                         .unwrap_or_default(),

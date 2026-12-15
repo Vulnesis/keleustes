@@ -3,9 +3,9 @@
 //! Fleet's Dispatch opens it too, with the host filled in ([`open_on_host`]).
 
 use super::{HarnessCtx, ListData, Screen, StateFilter, dispatch_of_route};
-use crate::kit::dialog::{Act, Dialog, Foot, Parts};
+use crate::kit::dialog::{Act, Dialog, Foot, Parts, go_button, plain_button};
 use crate::kit::field::{self, Field, GAP, Num, help_line, weight};
-use crate::model::Model;
+use crate::model::{Model, Notice};
 use crate::screens::attach::AttachBox;
 use crate::screens::harness_picker::{self, AgentPicker, NodeRow, Resumable, sentence};
 use crate::theme::{Palette, palette};
@@ -21,6 +21,7 @@ use kls_core::sessions::Dispatch;
 use kls_core::sessions::start::{self, EFFORTS, MAX_DIRS, StartFields};
 use kls_store::vault::SecretMeta;
 use kls_store::{Node, now_ms};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -69,7 +70,7 @@ pub fn open_on_host(model: &Model, preset: Preset) {
     model.go(crate::Screen::Sessions, None);
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum RunAs {
     #[default]
     Session,
@@ -147,6 +148,9 @@ pub(super) struct NewSession {
     attach: AttachBox,
     /// The host page it was opened from.
     host: Option<Preset>,
+    /// The preset picked, and the name of one being saved.
+    preset_id: String,
+    preset_name: Option<String>,
     /// The chosen harness's launch options (`harness::options`), by key:
     /// the text of each, the switches on, and the text-or-file ones set to
     /// File. They belong to `opts_of` and go when another is picked.
@@ -758,6 +762,160 @@ impl NewSession {
         lines.join("\n")
     }
 
+    fn preset_fields(&self) -> PresetFields {
+        PresetFields {
+            run: self.run,
+            agent: self.agent.clone(),
+            crew: self.crew.clone(),
+            mode: self.mode.clone(),
+            provider: self.provider.clone(),
+            model: self.model.clone(),
+            harness: self.picker.harness.clone(),
+            harness_mode: self.picker.mode.clone(),
+            harness_model: self.picker.model.clone(),
+            harness_run: self.picker.run.clone(),
+            dirs: self.extra_dirs(),
+            workspace: self.workspace.clone(),
+            effort: self.effort.clone(),
+            git_sync: self.git_sync,
+            ask: self.ask,
+            stay: self.stay,
+            stay_idle_min: self.stay_idle_min.clone(),
+            fill: self.fill,
+            clone: self.clone.clone(),
+            mcp: self.mcp.clone(),
+            answers: self.answers.clone(),
+            gate_on: self.gate_on.clone(),
+            commit_mode: self.commit_mode.clone(),
+            opt_text: self
+                .opt_text
+                .iter()
+                .filter(|(_, v)| !v.trim().is_empty())
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            opt_on: self.opt_on.clone(),
+            opt_file: self.opt_file.clone(),
+            after_start: self.after_start.clone(),
+            guardrails_off: self.guardrails_off,
+        }
+    }
+
+    /// Loads a preset into the form; the task, node and directory stay.
+    fn apply_preset(&mut self, p: PresetFields) {
+        self.run = p.run;
+        self.agent = p.agent;
+        self.crew = p.crew;
+        self.mode = p.mode;
+        self.provider = p.provider;
+        self.model = p.model;
+        self.picker = AgentPicker {
+            harness: p.harness,
+            mode: p.harness_mode,
+            model: p.harness_model,
+            run: p.harness_run,
+            ..Default::default()
+        };
+        self.dirs = p.dirs;
+        self.workspace = p.workspace;
+        self.effort = p.effort;
+        self.git_sync = p.git_sync;
+        self.ask = p.ask;
+        self.stay = p.stay;
+        self.stay_idle_min = p.stay_idle_min;
+        self.fill = p.fill;
+        self.clone = p.clone;
+        self.mcp = p.mcp;
+        self.answers = p.answers;
+        self.gate_on = p.gate_on;
+        self.commit_mode = p.commit_mode;
+        self.opt_text = p.opt_text;
+        self.opt_on = p.opt_on;
+        self.opt_file = p.opt_file;
+        self.opts_of = self.picker.harness.clone().unwrap_or_default();
+        self.after_start = p.after_start;
+        self.guardrails_off = p.guardrails_off;
+    }
+
+    /// Presets to load, and naming one to save.
+    fn presets_ui(&mut self, ui: &mut Ui, model: &Model, f: &Facts<'_>) {
+        if let Some(name) = self.preset_name.as_mut() {
+            let wrong = kls_core::sessions::presets::check_name(name).err();
+            let mut save = false;
+            let mut cancel = false;
+            field::bar(ui, |ui| {
+                field::in_bar(ui, 280.0, |ui| {
+                    Field::new("Preset name")
+                        .hint("Review on dakwara")
+                        .help("The agent and its options are kept; the task and directory are not.")
+                        .text(ui, name);
+                });
+                save = go_button(ui, "Save preset", wrong.is_none()).clicked();
+                cancel = plain_button(ui, "Cancel", true).clicked();
+            });
+            if cancel {
+                self.preset_name = None;
+            } else if save {
+                let name = name.clone();
+                let fields = serde_json::to_value(self.preset_fields()).unwrap_or_default();
+                let harness = self.harness().unwrap_or_default().to_string();
+                let node = f.node.map(|n| n.id.clone());
+                self.preset_name = None;
+                model.act(move |m| async move {
+                    let o = new_session_origin();
+                    kls_core::sessions::presets::save(
+                        m.core(),
+                        &name,
+                        &harness,
+                        node.as_deref(),
+                        &fields,
+                        &o,
+                    )
+                    .await?;
+                    Ok(Some(Notice::Info(format!("Saved the preset {name}"))))
+                });
+            }
+            return;
+        }
+        let presets = &f.ctx.presets;
+        if presets.is_empty() {
+            return;
+        }
+        let mut all = vec![(String::new(), "None".to_string())];
+        all.extend(presets.iter().map(|p| {
+            let who = if p.harness.is_empty() {
+                "belai"
+            } else {
+                &p.harness
+            };
+            (p.id.clone(), format!("{} · {who}", p.name))
+        }));
+        let mut picked = self.preset_id.clone();
+        let r = Field::new("Preset")
+            .help("Fills in the agent and its options.")
+            .width(360.0)
+            .select(ui, &mut picked, &all);
+        if r.changed() {
+            self.preset_id = picked.clone();
+            if let Some(p) = presets.iter().find(|p| p.id == picked)
+                && let Ok(fields) = serde_json::from_str::<PresetFields>(&p.fields_json)
+            {
+                self.apply_preset(fields);
+            }
+        }
+        if let Some(picked) = presets.iter().find(|p| p.id == self.preset_id) {
+            let p = palette(ui.ctx());
+            if kit::link(ui, &icons::label(icons::TRASH, "Delete preset"), p.muted).clicked() {
+                let (id, name) = (self.preset_id.clone(), picked.name.clone());
+                self.preset_id.clear();
+                model.act(move |m| async move {
+                    kls_core::sessions::presets::delete(m.core(), &id, &new_session_origin())
+                        .await?;
+                    Ok(Some(Notice::Info(format!("Deleted the preset {name}"))))
+                });
+            }
+        }
+    }
+
     /// Back to what the host does by itself; the task, node and directory
     /// stay.
     fn reset_options(&mut self) {
@@ -985,6 +1143,9 @@ impl NewSession {
     fn form_ui(&mut self, ui: &mut Ui, model: &Model, f: &Facts<'_>, opened: bool) {
         self.sync_options();
         let adopts = self.adopts(f.ctx).is_some();
+        if !self.auto() {
+            self.presets_ui(ui, model, f);
+        }
         let files = self.takes_files();
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
@@ -1764,6 +1925,41 @@ impl NewSession {
     }
 }
 
+/// What a preset keeps of the dialog: the agent and its options, not the
+/// task, node or directory.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct PresetFields {
+    run: RunAs,
+    agent: String,
+    crew: String,
+    mode: String,
+    provider: String,
+    model: String,
+    harness: Option<String>,
+    harness_mode: String,
+    harness_model: String,
+    harness_run: String,
+    dirs: Vec<String>,
+    workspace: String,
+    effort: String,
+    git_sync: Option<bool>,
+    ask: Option<bool>,
+    stay: bool,
+    stay_idle_min: String,
+    fill: bool,
+    clone: String,
+    mcp: Vec<(String, String)>,
+    answers: String,
+    gate_on: Vec<String>,
+    commit_mode: String,
+    opt_text: BTreeMap<String, String>,
+    opt_on: BTreeSet<String>,
+    opt_file: BTreeSet<String>,
+    after_start: String,
+    guardrails_off: bool,
+}
+
 /// What Start will do, for the launch plan.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Launch {
@@ -2146,6 +2342,10 @@ impl NewSession {
                 None
             }
             (Act::Go, Phase::Form) => self.attempt(hctx),
+            (Act::Also, Phase::Form) => {
+                self.preset_name.get_or_insert_with(String::new);
+                None
+            }
             (Act::Go, Phase::Failed(_)) => self.retry(hctx),
             (Act::Also, Phase::Failed(_)) => {
                 self.edit();
@@ -2182,7 +2382,10 @@ impl NewSession {
             "worker" => "Start worker",
             _ => "Start session",
         };
-        let foot = Foot::new(verb).icon(icons::PLAY).ready(need.is_none());
+        let mut foot = Foot::new(verb).icon(icons::PLAY).ready(need.is_none());
+        if !self.auto() && self.preset_name.is_none() {
+            foot = foot.also("Save as preset");
+        }
         d.foot(match need {
             Some(need) => foot.say(need),
             None => foot

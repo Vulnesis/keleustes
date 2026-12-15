@@ -3638,6 +3638,7 @@ dependencies = [
  "kls-store",
  "kls-update",
  "png",
+ "serde",
  "serde_json",
  "similar",
  "tempfile",
