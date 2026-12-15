@@ -24,6 +24,7 @@ pub mod node;
 pub mod overrides;
 pub mod reconcile;
 pub mod remote;
+pub mod repo_index;
 pub mod rules;
 pub mod settings;
 

@@ -926,15 +926,18 @@ impl Service {
         Ok(())
     }
 
-    /// Manage (or stop managing) repositories; a newly managed one is read at once.
+    /// Manage (or stop managing) repositories, all in one write (the Repos
+    /// screen's bulk bar sends many); a newly managed one is read at once.
+    /// One audit entry and one event name every key.
     pub async fn set_repos_managed(&self, repos: &[String], managed: bool) -> Result<usize> {
-        let store = self.core.store();
-        let mut n = 0;
-        for r in repos {
-            if store.gh_set_repo_managed(r, managed).await? {
-                n += 1;
-            }
+        if repos.is_empty() {
+            return Ok(0);
         }
+        let n = self
+            .core
+            .store()
+            .gh_set_repos_managed(repos, managed)
+            .await?;
         guard::audit(
             &self.core,
             USER,

@@ -780,6 +780,27 @@ impl Store {
         Ok(r.rows_affected() == 1)
     }
 
+    /// Sets `managed` on every repository in `full_names` in one
+    /// transaction. Returns how many it found (unknown keys are skipped).
+    pub async fn gh_set_repos_managed(
+        &self,
+        full_names: &[String],
+        managed: bool,
+    ) -> Result<usize> {
+        let mut tx = self.begin_write().await?;
+        let mut n = 0;
+        for f in full_names {
+            let r = sqlx::query(self.sql("UPDATE gh_repos SET managed = ? WHERE full_name = ?"))
+                .bind(b(managed))
+                .bind(f)
+                .execute(&mut *tx)
+                .await?;
+            n += r.rows_affected() as usize;
+        }
+        tx.commit().await?;
+        Ok(n)
+    }
+
     pub async fn gh_set_repo_mirroring(&self, full_name: &str, m: Mirroring) -> Result<bool> {
         let r = sqlx::query(self.sql(
             "UPDATE gh_repos SET mirror_pulls = ?, mirror_issues = ?, sync_labels = ? WHERE full_name = ?",
@@ -1986,6 +2007,12 @@ mod tests {
             assert_eq!(s.gh_repos(Some("acme")).await.unwrap().len(), 2);
             assert_eq!(s.gh_repos(None).await.unwrap().len(), 3);
             assert!(s.gh_set_repo_managed("acme/api", true).await.unwrap());
+            // The batch counts what it found and skips unknown keys.
+            let keys = ["acme/web".to_string(), "other/x".into(), "gone/y".into()];
+            assert_eq!(s.gh_set_repos_managed(&keys, true).await.unwrap(), 2);
+            assert_eq!(s.gh_managed_repos().await.unwrap().len(), 3);
+            assert_eq!(s.gh_set_repos_managed(&keys, false).await.unwrap(), 2);
+            assert_eq!(s.gh_managed_repos().await.unwrap().len(), 1);
             let m = Mirroring {
                 pulls: true,
                 issues: true,

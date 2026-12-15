@@ -1272,6 +1272,35 @@ async fn service_settings_and_switches() {
         1
     );
     assert!(core.store().gh_managed_repos().await.unwrap().is_empty());
+    // The bulk bar: many keys in one write, unknown ones skipped, and one
+    // audit entry naming them all.
+    core.store()
+        .gh_upsert_repo(&kls_store::github::GhRepo {
+            full_name: "gitlab.com/acme/ops".into(),
+            owner: "gitlab.com/acme".into(),
+            name: "ops".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let keys: Vec<String> = vec![
+        "acme/api".into(),
+        "gitlab.com/acme/ops".into(),
+        "gone/x".into(),
+    ];
+    assert_eq!(svc.set_repos_managed(&keys, true).await.unwrap(), 2);
+    assert_eq!(core.store().gh_managed_repos().await.unwrap().len(), 2);
+    assert_eq!(svc.set_repos_managed(&[], true).await.unwrap(), 0);
+    let led = core
+        .audit_entries(&kls_store::audit::LedgerQuery {
+            kinds: vec!["forge".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(led.iter().any(|e| e.subject["action"] == "repos_managed"
+        && e.subject["target"] == "acme/api,gitlab.com/acme/ops,gone/x"
+        && e.payload["detail"]["count"] == 2));
 }
 
 #[tokio::test]

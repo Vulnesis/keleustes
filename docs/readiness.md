@@ -291,6 +291,21 @@ ssh`, `GPG <last 8>`, `X.509 <last 8>`, or none), and whether
 global config sets it and `repo` when only the repository does. **Rescan**
 scans this machine at once, or asks another machine to scan.
 
+### Clones on the Repositories screen
+
+The Repositories screen's Machines list shows every scanned machine and
+every Fleet node, with the clones the scan found merged by path with the
+repositories belai offers. A node no scan covers lists belai's repositories
+alone, and its Rescan asks belai for a new inventory. Each clone links to a
+forge repository through its forge remote, or says why it cannot: Upstream,
+Forge not connected, or Local only ([Forges](forges.md#clones-and-forges)).
+Only a linked clone has a managed switch, and it is the forge repository's.
+
+A remote through an SSH host alias (`git@github-work:acme/api.git`) links
+like the host it stands for. The scan here resolves the alias with
+`ssh -G`; belai does the same on its machine and reports the real host,
+which Keleustes keeps for an SSH URL.
+
 ### A headless Keleustes on another machine
 
 There are two ways to report to main:
