@@ -23,8 +23,13 @@ pub const CALLER: &str = "poller";
 /// Rate limits older than this are read again (`gh api rate_limit` is free).
 pub const RATE_STALE_MS: i64 = 5 * 60_000;
 
-/// A managed org's repository list is read again after this (new repositories).
+/// A connection's orgs, and each enabled org's repository list, are read
+/// again after this (new orgs and new repositories).
 pub const ORG_REFRESH_MS: i64 = 60 * 60_000;
+
+/// Setting (suffixed `.<connection id>`) holding when the poller last
+/// listed that connection's orgs, in ms.
+pub const ORGS_AT_SETTING: &str = "forge.orgs_listed_at";
 
 /// One connection's part of a pass.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -201,11 +206,39 @@ async fn pass(
             rep.connections.push(part);
             continue;
         }
-        // New repositories in managed orgs, at most hourly.
-        for o in orgs
-            .iter()
-            .filter(|o| only.is_none() && o.managed && o.enabled)
-        {
+        // The signed-in account and its orgs, at most hourly: a connection
+        // lists its orgs without anyone pressing Refresh orgs.
+        let orgs_key = format!("{ORGS_AT_SETTING}.{}", conn.id);
+        let orgs_at = match store.setting(&orgs_key).await? {
+            Some(v) => v.parse::<i64>().unwrap_or(0),
+            None => 0,
+        };
+        let mut orgs = orgs.clone();
+        if only.is_none() && rep.at - orgs_at >= ORG_REFRESH_MS {
+            match sync::refresh_orgs(&c, CALLER, false).await {
+                Ok(_) => {
+                    store.set_setting(&orgs_key, &rep.at.to_string()).await?;
+                    orgs = store.gh_orgs().await?;
+                }
+                // The forge has no such listing (404): try again next hour.
+                Err(e) if crate::forge::api::absent(&e) => {
+                    store.set_setting(&orgs_key, &rep.at.to_string()).await?;
+                }
+                Err(e) => {
+                    if let Some((why, until)) = refusal(&e) {
+                        part.refused = Some(why.clone());
+                        rep.refused = Some(why);
+                        rep.resume_at = rep.resume_at.max(until);
+                        rep.connections.push(part);
+                        continue;
+                    }
+                    rep.errors.push(format!("{} orgs: {e:#}", conn.host));
+                }
+            }
+        }
+        // Repositories of every enabled org, managed or not, at most hourly
+        // (an org never listed is listed now).
+        for o in orgs.iter().filter(|o| only.is_none() && o.enabled) {
             let ours = if conn.is_github_com() {
                 !o.login.contains('/')
                     || !conns
@@ -214,7 +247,7 @@ async fn pass(
             } else {
                 o.login.starts_with(&format!("{}/", conn.host))
             };
-            if !ours || o.synced_at == 0 || rep.at - o.synced_at < ORG_REFRESH_MS {
+            if !ours || (o.synced_at > 0 && rep.at - o.synced_at < ORG_REFRESH_MS) {
                 continue;
             }
             if let Err(e) = sync::refresh_org_repos(&c, o, CALLER).await

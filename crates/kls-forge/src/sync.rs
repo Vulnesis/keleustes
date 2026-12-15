@@ -30,6 +30,8 @@ pub struct OrgRefresh {
     pub orgs: usize,
     pub repos: usize,
     pub added: Vec<String>,
+    /// Orgs whose repositories could not be listed, with the reason.
+    pub errors: Vec<String>,
 }
 
 /// The forge's own login of a stored org key.
@@ -44,7 +46,9 @@ async fn forge_login(c: &Client, org: &GhOrg) -> Result<String> {
 }
 
 /// Lists the signed-in account and its orgs (groups on GitLab); with
-/// `repos`, also the repositories of every managed org.
+/// `repos`, also the repositories of every enabled org, managed or not, so
+/// each repository can be managed on its own. An org the forge refuses is
+/// noted in `errors` and does not stop the others.
 pub async fn refresh_orgs(c: &Client, caller: &str, repos: bool) -> Result<OrgRefresh> {
     let store = c.core().store();
     let now = now_ms();
@@ -61,10 +65,15 @@ pub async fn refresh_orgs(c: &Client, caller: &str, repos: bool) -> Result<OrgRe
         }
         let mut row = o.clone();
         row.login = c.conn().org_key(&o.login);
+        // `synced_at` is when the org's repositories were last listed: 0
+        // until they are, so the poller lists a new org's repositories at
+        // its next pass.
+        row.synced_at = 0;
         if let Some(prev) = store.gh_org(&row.login).await? {
             row.managed = prev.managed;
             row.enabled = prev.enabled;
             row.repo_count = prev.repo_count;
+            row.synced_at = prev.synced_at;
         }
         store.gh_upsert_org(&row).await?;
         if !c.conn().is_github_com() {
@@ -73,10 +82,25 @@ pub async fn refresh_orgs(c: &Client, caller: &str, repos: bool) -> Result<OrgRe
                 .await?;
         }
         out.orgs += 1;
-        if repos && row.managed {
-            let r = refresh_org_repos(c, &row, caller).await?;
-            out.repos += r.repos;
-            out.added.extend(r.added);
+        if repos && row.enabled {
+            match refresh_org_repos(c, &row, caller).await {
+                Ok(r) => {
+                    out.repos += r.repos;
+                    out.added.extend(r.added);
+                }
+                // The forge refused this org (HTTP error, no such capability):
+                // note it and go on with the others. Rate limits, an unusable
+                // route or the kill switch stop the whole refresh.
+                Err(e)
+                    if matches!(
+                        e.downcast_ref::<GhError>(),
+                        Some(GhError::Http { .. } | GhError::Unsupported(_))
+                    ) =>
+                {
+                    out.errors.push(format!("{}: {e:#}", row.login));
+                }
+                Err(e) => return Err(e),
+            }
         }
     }
     c.core()
@@ -90,7 +114,8 @@ pub async fn refresh_orgs(c: &Client, caller: &str, repos: bool) -> Result<OrgRe
 }
 
 /// Lists one org's (or the user's own) repositories into the store. A
-/// repository new to an org listed before emits `github.repo.added`.
+/// repository new to a managed org listed before emits `github.repo.added`
+/// and starts managed: a managed org manages its new repositories.
 pub async fn refresh_org_repos(c: &Client, org: &GhOrg, caller: &str) -> Result<OrgRefresh> {
     let store = c.core().store();
     let login = forge_login(c, org).await?;
@@ -132,6 +157,7 @@ pub async fn refresh_org_repos(c: &Client, org: &GhOrg, caller: &str) -> Result<
                 .await?;
         }
         if added && listed_before && org.managed {
+            store.gh_set_repo_managed(&r.full_name, true).await?;
             c.core()
                 .emit(
                     kinds::REPO_ADDED,
