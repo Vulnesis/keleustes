@@ -20,6 +20,7 @@ pub mod fix;
 pub mod ingest;
 pub mod lookups;
 pub mod model;
+pub mod node;
 pub mod overrides;
 pub mod reconcile;
 pub mod remote;

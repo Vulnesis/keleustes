@@ -268,11 +268,16 @@ fn a_revoked_belai_can_be_launched_while_its_rc_runs() {
 
 #[test]
 fn a_remote_rejoin_has_the_nodes_name_and_program() {
-    let r = Remote::rejoin("build-box", false);
+    let r = Remote::rejoin("build-box", false, "n-1");
     assert_eq!(r.label, "build-box");
+    assert_eq!(
+        r.rejoin_node.as_deref(),
+        Some("n-1"),
+        "the token keeps its id"
+    );
     assert_eq!((r.opts.belai, r.opts.with_broker()), (true, false));
     assert_eq!(r.opts.validate(), Ok(()));
-    let r = Remote::rejoin("gpu", true);
+    let r = Remote::rejoin("gpu", true, "n-2");
     assert_eq!((r.opts.belai, r.opts.with_broker()), (false, true));
     assert_eq!(r.opts.validate(), Ok(()));
 }

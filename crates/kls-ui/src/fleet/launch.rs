@@ -130,6 +130,8 @@ struct Remote {
     ttl_minutes: String,
     /// The command last copied.
     copied: String,
+    /// The revoked node the token takes back under its own id.
+    rejoin_node: Option<String>,
 }
 
 impl Remote {
@@ -139,13 +141,15 @@ impl Remote {
             label: String::new(),
             ttl_minutes: (kls_node::token::DEFAULT_TTL_MS / 60_000).to_string(),
             copied: String::new(),
+            rejoin_node: None,
         }
     }
 
     /// For a host that has the programs and its projects already.
-    fn rejoin(name: &str, broker: bool) -> Self {
+    fn rejoin(name: &str, broker: bool, node_id: &str) -> Self {
         let mut r = Self::new();
         r.label = name.into();
+        r.rejoin_node = Some(node_id.into());
         r.opts.rejoin = true;
         (r.opts.belai, r.opts.broker) = (!broker, broker);
         r.opts.install = Install::Present;
@@ -240,7 +244,7 @@ impl Launch {
     pub(super) fn rejoin(model: &Model, node: &kls_store::Node, here: bool) -> Self {
         let broker = node.kind == "broker";
         let mut l = Self::new(if here { Side::Here } else { Side::Remote });
-        l.remote = Remote::rejoin(&node.name, broker);
+        l.remote = Remote::rejoin(&node.name, broker, &node.id);
         l.load(model, Some(broker))
     }
 
@@ -301,12 +305,16 @@ impl Launch {
                 ttl,
             } => {
                 let slot = self.minted.clone();
+                let rejoin = self.remote.rejoin_node.clone();
                 model.act(move |m| async move {
                     let mint = async |on: bool, kind: &str| -> anyhow::Result<_> {
                         if !on {
                             return Ok(None);
                         }
-                        let t = m.hub.mint_token_kind(&label, ttl, "owner", kind).await?;
+                        let t = m
+                            .hub
+                            .mint_token_full(&label, ttl, "owner", kind, rejoin.as_deref())
+                            .await?;
                         Ok(Some((t.token, t.expires_at)))
                     };
                     let b = mint(belai, "node").await?;

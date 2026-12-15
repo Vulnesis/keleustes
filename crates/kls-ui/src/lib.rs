@@ -494,6 +494,9 @@ impl eframe::App for App {
         }
         self.toasts.retain(|(_, until)| *until > now);
         if let Some((screen, focus)) = self.model.take_nav() {
+            // A link opens what it names, never the host view left open
+            // last time.
+            crate::screens::host::close(ui.ctx());
             self.screen = screen;
             if let Some(id) = focus {
                 if screen == Screen::Events {
@@ -571,6 +574,8 @@ impl eframe::App for App {
                         ui.add_space(4.0);
                         for s in *screens {
                             if nav_item(ui, *s, self.screen == *s, &count(*s)).clicked() {
+                                // Fleet opens on its list, whichever node was open.
+                                crate::screens::host::close(ui.ctx());
                                 self.screen = *s;
                             }
                             if *s == Screen::Models && self.screen == Screen::Models {
@@ -628,6 +633,7 @@ impl eframe::App for App {
                             .interact(egui::Sense::click())
                             .clicked()
                         {
+                            crate::screens::host::close(ui.ctx());
                             self.screen = Screen::Fleet;
                         }
                         ui.add_space(8.0);

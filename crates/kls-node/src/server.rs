@@ -92,7 +92,26 @@ impl Hub {
         by: &str,
         kind: &str,
     ) -> Result<token::Minted> {
+        self.mint_token_full(label, ttl_ms, by, kind, None).await
+    }
+
+    /// [`Self::mint_token_kind`]; with `rejoin`, the token takes that
+    /// revoked node back under its own id instead of making a new node.
+    pub async fn mint_token_full(
+        &self,
+        label: &str,
+        ttl_ms: i64,
+        by: &str,
+        kind: &str,
+        rejoin: Option<&str>,
+    ) -> Result<token::Minted> {
         let s = self.core.store();
+        if let Some(id) = rejoin {
+            match s.node(id).await? {
+                Some(n) if n.revoked_at.is_some() && n.kind == kind => {}
+                _ => anyhow::bail!("{id} is not a revoked {kind} node"),
+            }
+        }
         let listen = self.core.listen_addr().await?;
         let configured = s.setting(settings::ADVERTISE_ADDRS).await?;
         let addrs = token::advertise_addrs(configured.as_deref(), &listen);
@@ -103,19 +122,20 @@ impl Hub {
             self.pki.server_spki_sha256(),
             now_ms() + ttl_ms,
         );
-        s.insert_join_token_kind(
+        s.insert_join_token_full(
             &minted.id,
             &minted.secret_sha256,
             label,
             minted.expires_at,
             kind,
+            rejoin,
         )
         .await?;
         self.core
             .emit(
                 kinds::TOKEN_MINTED,
                 &minted.id,
-                &serde_json::json!({ "label": label, "expiresAt": minted.expires_at, "by": by, "kind": kind }),
+                &serde_json::json!({ "label": label, "expiresAt": minted.expires_at, "by": by, "kind": kind, "rejoin": rejoin }),
             )
             .await?;
         Ok(minted)
@@ -432,6 +452,81 @@ struct Service {
     hub: Hub,
 }
 
+impl Service {
+    /// The second half of a join with a rejoin token: the revoked node
+    /// `node_id` comes back under its own id, and any other live node of its
+    /// kind on the same host is revoked, since the host now answers as this
+    /// one.
+    async fn rejoin(
+        &self,
+        node_id: &str,
+        host: &kls_store::HostInfo,
+        serial: &str,
+        tok: &kls_store::JoinToken,
+        kind: &str,
+        cert_der: Vec<u8>,
+    ) -> Result<Response<pb::JoinResponse>, Status> {
+        let store = self.hub.core.store();
+        let was = store
+            .node(node_id)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| Status::failed_precondition("the node to rejoin no longer exists"))?;
+        if !store
+            .rejoin_node(node_id, host, serial, &tok.id, kind)
+            .await
+            .map_err(internal)?
+        {
+            return Err(Status::failed_precondition(format!(
+                "{} is not a revoked {kind} node",
+                was.name
+            )));
+        }
+        let same = |a: &str, b: &str| !a.is_empty() && a == b;
+        let replaced: Vec<String> = store
+            .nodes()
+            .await
+            .map_err(internal)?
+            .into_iter()
+            .filter(|n| {
+                n.id != node_id
+                    && n.revoked_at.is_none()
+                    && n.kind == kind
+                    && (same(&n.host.host_id, &host.host_id)
+                        || same(&n.host.hostname, &host.hostname))
+            })
+            .map(|n| n.id)
+            .collect();
+        for id in &replaced {
+            let why = format!("replaced by the rejoin of {} ({node_id})", was.name);
+            self.hub.revoke(id, &why).await.map_err(internal)?;
+        }
+        self.hub
+            .core
+            .emit(
+                kinds::NODE_REJOINED,
+                node_id,
+                &serde_json::json!({
+                    "name": was.name,
+                    "hostname": host.hostname,
+                    "kind": kind,
+                    "replaced": replaced,
+                }),
+            )
+            .await
+            .map_err(internal)?;
+        tracing::info!(%node_id, name = %was.name, "node rejoined");
+        Ok(Response::new(pb::JoinResponse {
+            node_id: node_id.to_string(),
+            server_id: self.hub.core.server_id().await.map_err(internal)?,
+            server_name: self.hub.core.server_name().await.map_err(internal)?,
+            client_cert_der: cert_der,
+            ca_cert_der: self.hub.pki.ca_cert_der().to_vec(),
+            tls_server_name: TLS_SERVER_NAME.into(),
+        }))
+    }
+}
+
 fn host_info(h: &pb::HostAdvert) -> HostInfo {
     let caps = h.capabilities.clone().unwrap_or_default();
     HostInfo {
@@ -576,18 +671,30 @@ impl NodeRpc for Service {
             return Err(refused());
         }
         let secret = req.secret;
-        let node_id = uuid::Uuid::now_v7().to_string();
+        let store = self.hub.core.store();
+        // A rejoin token takes a revoked node back under its own id; the
+        // certificate names the id, so it is read before the token is spent
+        // and checked again against the redeemed token below.
+        let rejoin = store
+            .join_token_rejoin_node(&req.token_id)
+            .await
+            .map_err(internal)?;
+        let node_id = rejoin
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
         // Check the CSR before spending the token.
         let (cert_der, serial) = self
             .hub
             .pki
             .sign_node(&req.csr_der, &node_id)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
-        let store = self.hub.core.store();
         let tok = store
             .redeem_join_token(&req.token_id, &token::secret_hash(&secret), &node_id)
             .await
             .map_err(|_| refused())?;
+        if tok.rejoin_node != rejoin {
+            return Err(refused());
+        }
         let host = req.host.as_ref().map(host_info).unwrap_or_default();
         let name = if !tok.label.is_empty() {
             tok.label.clone()
@@ -605,6 +712,11 @@ impl NodeRpc for Service {
         };
         if !req.kind.is_empty() && req.kind != kind {
             return Err(Status::permission_denied(format!("this is a {kind} token")));
+        }
+        if rejoin.is_some() {
+            return self
+                .rejoin(&node_id, &host, &serial, &tok, kind, cert_der)
+                .await;
         }
         store
             .insert_node_kind(&node_id, &name, &host, &serial, &tok.id, kind)

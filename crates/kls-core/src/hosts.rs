@@ -568,6 +568,10 @@ pub struct RcGates {
     pub allow_guardrails_off: bool,
     pub no_clone: bool,
     pub allow_private_cidr: bool,
+    /// Flags a relaunch saved for rc's next start, by rc_restart param.
+    pub saved_flags: BTreeMap<String, String>,
+    /// rc saves a relaunch's flags and takes rc_restart's `persist`.
+    pub keeps_flags: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1003,11 +1007,67 @@ pub fn touches_a2a(kind: &str, params: &BTreeMap<String, String>) -> bool {
 
 /// The last inventory a node reported.
 pub async fn inventory(core: &Core, node_id: &str) -> Result<Option<(i64, Inventory)>> {
-    Ok(core
-        .store()
-        .host_inventory(node_id)
-        .await?
-        .map(|r| (r.at, serde_json::from_str(&r.json).unwrap_or_default())))
+    Ok(core.store().host_inventory(node_id).await?.and_then(|r| {
+        match serde_json::from_str(&r.json) {
+            Ok(i) => Some((r.at, i)),
+            Err(e) => {
+                // An unreadable report is no report: the view says so, where
+                // an empty default would show every fact as missing.
+                tracing::warn!(node = node_id, "host inventory unreadable: {e}");
+                None
+            }
+        }
+    }))
+}
+
+/// Joined nodes that have not reported for this long are not reporting.
+pub const REPORT_WAIT_MS: i64 = 3 * 60_000;
+
+/// Whether a node's inventory is there, on its way, or missing and why.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ReportState {
+    /// The last report's server time.
+    Reported(i64),
+    /// Joined or back recently: the first report is on its way.
+    Waiting { since: i64 },
+    /// No report, and why.
+    NotReporting(String),
+}
+
+impl HostView {
+    pub fn report_state(&self, now: i64) -> ReportState {
+        if let Some((at, _)) = &self.inventory {
+            return ReportState::Reported(*at);
+        }
+        let Some(n) = &self.node else {
+            return ReportState::NotReporting("Keleustes does not know this node".into());
+        };
+        if n.revoked_at.is_some() {
+            return ReportState::NotReporting("The node is revoked".into());
+        }
+        // The heartbeat keeps last_seen_at fresh, so only the join dates a wait.
+        let since = n.created_at;
+        let fresh = now - since < REPORT_WAIT_MS;
+        if n.last_seen_at.is_none() {
+            return if fresh {
+                ReportState::Waiting { since }
+            } else {
+                ReportState::NotReporting("It has not connected since it joined".into())
+            };
+        }
+        if !self.online {
+            return ReportState::NotReporting("It is offline and has never reported".into());
+        }
+        if fresh {
+            return ReportState::Waiting { since };
+        }
+        ReportState::NotReporting(match n.kind.as_str() {
+            "broker" => "The broker is linked but sends no inventory. Update kls-broker".into(),
+            _ => "belai is linked but sends no inventory. It runs as `belai connect serve` \
+                  or with --keleustes-manage=off, or its reports fail (see belai's rc.log)"
+                .into(),
+        })
+    }
 }
 
 /// Whether the node has an open link. A link this process does not hold (a
@@ -1602,6 +1662,15 @@ pub async fn apply_update(core: &Core, node_id: &str, u: Update) -> Result<HostA
     if changed {
         audit(core, &row, kind, "host", outcome, &row.error, extra).await?;
         crate::sessions::purge::removed(core, &row).await?;
+        // A relaunch's flags become the startup flags of belai here.
+        if row.kind == "rc_restart"
+            && row.state == "done"
+            && !row.dry_run
+            && let Err(e) =
+                crate::belai::bootstrap::keep_relaunch(core, node_id, &row.params()).await
+        {
+            tracing::warn!("keeping relaunch flags: {e:#}");
+        }
     }
     Ok(row)
 }

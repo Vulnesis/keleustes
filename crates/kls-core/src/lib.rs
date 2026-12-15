@@ -37,6 +37,7 @@ pub mod llm;
 pub mod native;
 pub mod needs;
 pub mod operability;
+pub mod rejoin;
 pub mod repo_profile;
 pub mod selfops;
 pub mod sessions;
@@ -53,6 +54,8 @@ pub mod kinds {
     pub const NODE_OFFLINE: &str = "node.offline";
     pub const NODE_UPDATED: &str = "node.updated";
     pub const NODE_REVOKED: &str = "node.revoked";
+    /// A revoked node joined again under its own id.
+    pub const NODE_REJOINED: &str = "node.rejoined";
     pub const TOKEN_MINTED: &str = "token.minted";
     // Areas add theirs as `<area>.<what>` constants in their own module
     // (for example `sessions::kinds`); the UI reloads by prefix.

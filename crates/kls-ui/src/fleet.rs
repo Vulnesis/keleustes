@@ -33,6 +33,78 @@ pub struct Fleet {
     lib_confirm: bool,
     /// A hook install waiting on its files' confirmation (P5 item 1).
     lib_files: Option<crate::screens::library::FilesConfirm>,
+    /// Which nodes the table lists; Active unless the owner picks another.
+    filter: NodeFilter,
+    /// Revokes started here, by node id, so the row can show them happen.
+    revoking: Revoking,
+    /// The open Rejoin window.
+    rejoin_picker: Option<RejoinPicker>,
+}
+
+/// The table's node filter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum NodeFilter {
+    #[default]
+    Active,
+    Revoked,
+    All,
+}
+
+/// Where a revoke started in Fleet has got to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Phase {
+    /// Sent; the hub has not answered.
+    Revoking,
+    /// Revoked at this time (ms); the row stays in Active a moment.
+    Revoked(i64),
+}
+
+/// How long a just-revoked node stays in the Active list.
+pub(crate) const REVOKED_LINGER_MS: i64 = 3_000;
+
+type Revoking = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Phase>>>;
+
+/// What a row shows for `n`: a revoke in flight or just done overrides the
+/// stored state.
+pub(crate) fn phase_of(
+    n: &Node,
+    phases: &std::collections::HashMap<String, Phase>,
+) -> Option<Phase> {
+    phases.get(&n.id).copied()
+}
+
+/// Whether the table lists `n` under `filter` at `now`.
+pub(crate) fn listed(n: &Node, filter: NodeFilter, phase: Option<Phase>, now: i64) -> bool {
+    let lingering = match phase {
+        Some(Phase::Revoking) => true,
+        Some(Phase::Revoked(at)) => now - at < REVOKED_LINGER_MS,
+        None => false,
+    };
+    match filter {
+        NodeFilter::All => true,
+        NodeFilter::Revoked => n.revoked_at.is_some() && !matches!(phase, Some(Phase::Revoking)),
+        NodeFilter::Active => n.revoked_at.is_none() || lingering,
+    }
+}
+
+/// The node kind as the owner knows it.
+pub(crate) fn kind_label(kind: &str) -> &str {
+    match kind {
+        "node" | "" => "belai",
+        "broker" => "Model broker",
+        "keleustes" => "Keleustes",
+        k => k,
+    }
+}
+
+/// The first block of a node id, enough to tell rows apart.
+pub(crate) fn short_id(id: &str) -> String {
+    let head: String = id.chars().take(8).collect();
+    if id.chars().count() > 8 {
+        format!("{head}…")
+    } else {
+        head
+    }
 }
 
 #[derive(Clone, Default)]
@@ -117,27 +189,170 @@ pub(crate) fn revoke_dialog(ctx: &egui::Context, name: &str) -> Act {
     )
 }
 
-/// Whether `n` was revoked and its host has not joined again since.
+/// Whether `n` was revoked and can join again under its own id
+/// (`kls_core::rejoin`).
 pub(crate) fn can_rejoin(n: &Node, nodes: &[Node]) -> bool {
-    let same = |a: &str, b: &str| !a.is_empty() && a == b;
-    n.revoked_at.is_some()
-        && matches!(n.kind.as_str(), "node" | "broker")
-        && !nodes.iter().any(|x| {
-            x.revoked_at.is_none()
-                && x.kind == n.kind
-                && (same(&x.host.host_id, &n.host.host_id)
-                    || same(&x.host.hostname, &n.host.hostname))
-        })
+    kls_core::rejoin::can_rejoin(n, nodes)
 }
 
-/// Whether `n` is on this machine: it is the node belai here is or was
-/// (`local`), or it has this machine's name.
-fn is_here(n: &Node, nodes: &[Node], local: &str, hostname: &str) -> bool {
-    let name = nodes
-        .iter()
-        .find(|x| x.id == local)
-        .map_or(hostname, |x| x.host.hostname.as_str());
-    (!local.is_empty() && n.id == local) || (!name.is_empty() && n.host.hostname == name)
+type CanRejoin<'a> = Vec<(&'a Node, kls_core::rejoin::Eligible)>;
+type CannotRejoin<'a> = Vec<(&'a Node, kls_core::rejoin::Ineligible)>;
+
+/// The revoked nodes as the Rejoin window lists them: those that can
+/// rejoin, newest revoke first, and those that cannot, with why.
+pub(crate) fn rejoin_lists(nodes: &[Node]) -> (CanRejoin<'_>, CannotRejoin<'_>) {
+    let (mut yes, mut no) = (Vec::new(), Vec::new());
+    for n in nodes {
+        match kls_core::rejoin::eligibility(n, nodes) {
+            Some(Ok(e)) => yes.push((n, e)),
+            Some(Err(why)) => no.push((n, why)),
+            None => {}
+        }
+    }
+    yes.sort_by_key(|(n, _)| std::cmp::Reverse(n.revoked_at));
+    no.sort_by_key(|(n, _)| std::cmp::Reverse(n.revoked_at));
+    (yes, no)
+}
+
+/// Whether the program on this machine is `n`, revoked: then a launch here
+/// takes it back. Any other revoked node rejoins by a command, which also
+/// works when pasted on this machine.
+fn rejoins_here(n: &Node) -> bool {
+    match n.kind.as_str() {
+        "broker" => {
+            let s = kls_core::llm::bootstrap::status();
+            s.revoked && s.node_id == n.id
+        }
+        _ => {
+            let s = belai::bootstrap::status();
+            s.revoked && s.node_id == n.id
+        }
+    }
+}
+
+/// The Rejoin window: which revoked node to take back.
+#[derive(Default)]
+struct RejoinPicker {
+    picked: Option<String>,
+}
+
+impl RejoinPicker {
+    fn show(&mut self, ctx: &egui::Context, nodes: &[Node]) -> (Act, Option<String>) {
+        let (yes, no) = rejoin_lists(nodes);
+        if self
+            .picked
+            .as_ref()
+            .is_none_or(|id| !yes.iter().any(|(n, _)| &n.id == id))
+        {
+            self.picked = yes.first().map(|(n, _)| n.id.clone());
+        }
+        let now = kls_store::now_ms();
+        let act = Dialog::new(
+            "rejoin_node",
+            icons::ARROW_CLOCKWISE,
+            "Rejoin a revoked node",
+        )
+        .width(640.0)
+        .show(ctx, |d| {
+            d.body(|ui| {
+                let p = palette(ui.ctx());
+                ui.label(
+                    RichText::new(
+                        "A revoked node comes back under its own id, with its name, \
+                             sessions and audit trail. Its host stops answering as any \
+                             other node of its kind.",
+                    )
+                    .color(p.muted),
+                );
+                ui.label(kit::caps(&format!("Can rejoin · {}", yes.len()), p.muted));
+                if yes.is_empty() {
+                    kit::empty(ui, icons::CHECK, "No revoked node can rejoin");
+                }
+                for (n, e) in &yes {
+                    let on = self.picked.as_deref() == Some(n.id.as_str());
+                    let (r, _) = kit::list_row(ui, ("rejoin", &n.id), on, |ui| {
+                        ui.vertical(|ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(&n.name).strong());
+                                kit::tag(ui, kind_label(&n.kind));
+                                ui.label(kit::mono(&short_id(&n.id), 11.0, p.muted));
+                            });
+                            let when = n.revoked_at.map(|t| fmt::ago(now, t)).unwrap_or_default();
+                            let how = if rejoins_here(n) {
+                                "rejoins from this machine"
+                            } else {
+                                "rejoins by a command run on its host"
+                            };
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} · revoked {when} · {how}",
+                                    n.host.hostname
+                                ))
+                                .size(12.0)
+                                .color(p.muted),
+                            );
+                            if !e.replaces.is_empty() {
+                                let names: Vec<&str> = e
+                                    .replaces
+                                    .iter()
+                                    .filter_map(|id| nodes.iter().find(|x| &x.id == id))
+                                    .map(|x| x.name.as_str())
+                                    .collect();
+                                ui.label(
+                                    RichText::new(icons::label(
+                                        icons::WARNING,
+                                        &format!(
+                                            "Replaces {}: it is revoked when {} is back",
+                                            names.join(", "),
+                                            n.name
+                                        ),
+                                    ))
+                                    .size(12.0)
+                                    .color(p.amber),
+                                );
+                            }
+                        });
+                    });
+                    if r.clicked() {
+                        self.picked = Some(n.id.clone());
+                    }
+                }
+                if !no.is_empty() {
+                    let more = format!("Cannot rejoin · {}", no.len());
+                    field::disclosure(ui, "rejoin_no", (&more, &more), false, |ui| {
+                        for (n, why) in &no {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(&n.name).strong());
+                                ui.label(kit::mono(&short_id(&n.id), 11.0, p.muted));
+                                ui.label(RichText::new(why.say(nodes)).color(p.muted));
+                            });
+                        }
+                    });
+                }
+            });
+            let picked = yes
+                .iter()
+                .find(|(n, _)| self.picked.as_deref() == Some(n.id.as_str()));
+            let (verb, say) = match picked {
+                Some((n, _)) if rejoins_here(n) => (
+                    format!("Rejoin {}", n.name),
+                    "Joins it on this machine".to_string(),
+                ),
+                Some((n, _)) => (
+                    format!("Rejoin {}", n.name),
+                    format!("Makes a single-use command to run on {}", n.host.hostname),
+                ),
+                None => ("Rejoin".into(), "Choose a node".into()),
+            };
+            d.foot(
+                Foot::new(&verb)
+                    .icon(icons::ARROW_CLOCKWISE)
+                    .say(say)
+                    .ready(picked.is_some()),
+            )
+        });
+        (act, self.picked.clone())
+    }
 }
 
 /// The "Runs" choices; blank is a schedule typed by hand.
@@ -352,15 +567,38 @@ impl Fleet {
         self.add = Some(launch::Launch::open(model));
     }
 
-    /// Opens the window that joins a revoked node's host again.
-    pub fn rejoin(&mut self, model: &Model, node_id: &str) {
+    /// Opens the Rejoin window with `node_id` picked.
+    pub fn rejoin(&mut self, _model: &Model, node_id: &str) {
+        self.rejoin_picker = Some(RejoinPicker {
+            picked: Some(node_id.into()),
+        });
+    }
+
+    /// Takes the revoked node back: a launch here when the program on this
+    /// machine is that node, otherwise the command for its host.
+    fn start_rejoin(&mut self, model: &Model, node_id: &str) {
         let snap = model.snapshot();
         let Some(n) = snap.nodes.iter().find(|n| n.id == node_id) else {
             return;
         };
-        let local = belai::bootstrap::status().node_id;
-        let here = is_here(n, &snap.nodes, &local, &belai::bootstrap::hostname());
-        self.add = Some(launch::Launch::rejoin(model, n, here));
+        self.add = Some(launch::Launch::rejoin(model, n, rejoins_here(n)));
+    }
+
+    fn rejoin_dialog(&mut self, ctx: &egui::Context, model: &Model, snap: &Snapshot) {
+        let Some(picker) = &mut self.rejoin_picker else {
+            return;
+        };
+        let (act, picked) = picker.show(ctx, &snap.nodes);
+        match act {
+            Act::Go => {
+                self.rejoin_picker = None;
+                if let Some(id) = picked {
+                    self.start_rejoin(model, &id);
+                }
+            }
+            Act::Close => self.rejoin_picker = None,
+            _ => {}
+        }
     }
 
     pub fn ui(
@@ -375,9 +613,21 @@ impl Fleet {
             return;
         }
         let p = palette(ui.ctx());
+        let can = snap
+            .nodes
+            .iter()
+            .filter(|n| can_rejoin(n, &snap.nodes))
+            .count();
         kit::page_header(ui, icons::HARD_DRIVES, "Fleet", |ui| {
             if primary_button(ui, &icons::label(icons::PLUS, "Add node")).clicked() {
                 self.add = Some(launch::Launch::open(model));
+            }
+            let label = icons::label(icons::ARROW_CLOCKWISE, &format!("Rejoin node · {can}"));
+            if kit::ghost_button(ui, &label)
+                .on_hover_text("Take a revoked node back under its own id")
+                .clicked()
+            {
+                self.rejoin_picker = Some(RejoinPicker::default());
             }
         });
 
@@ -407,6 +657,8 @@ impl Fleet {
                     launch::broker_state(ui, &kls_core::llm::bootstrap::status());
                 });
         } else {
+            self.filter_bar(ui, snap);
+            ui.add_space(8.0);
             egui::ScrollArea::horizontal()
                 .id_salt("fleet_nodes")
                 .show(ui, |ui| self.table(ui, model, snap));
@@ -418,6 +670,7 @@ impl Fleet {
 
         self.revoke_dialog(ui.ctx(), model);
         self.rename_dialog(ui.ctx(), model, snap);
+        self.rejoin_dialog(ui.ctx(), model, snap);
         if let Some(l) = &mut self.add
             && !l.ui(ui.ctx(), model, &snap.listen_addr)
         {
@@ -425,21 +678,90 @@ impl Fleet {
         }
     }
 
+    /// Active, Revoked, All, with counts; and what happens to revoked rows.
+    fn filter_bar(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        let p = palette(ui.ctx());
+        let now = kls_store::now_ms();
+        let phases = self.revoking.lock().unwrap().clone();
+        let count = |f: NodeFilter| {
+            snap.nodes
+                .iter()
+                .filter(|n| listed(n, f, phase_of(n, &phases), now))
+                .count()
+        };
+        let options = [
+            (
+                NodeFilter::Active,
+                format!("Active {}", count(NodeFilter::Active)),
+            ),
+            (
+                NodeFilter::Revoked,
+                format!("Revoked {}", count(NodeFilter::Revoked)),
+            ),
+            (NodeFilter::All, format!("All {}", count(NodeFilter::All))),
+        ];
+        ui.horizontal_wrapped(|ui| {
+            ui.allocate_ui(egui::vec2(320.0, 34.0), |ui| {
+                Field::bare("").segments(ui, &mut self.filter, &options);
+            });
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(
+                    "Revoked nodes leave this list a few seconds after revoking. \
+                     Their history stays in Audit.",
+                )
+                .size(12.0)
+                .color(p.muted),
+            );
+        });
+    }
+
     fn table(&mut self, ui: &mut egui::Ui, model: &Model, snap: &Snapshot) {
-        let ctx = ui.ctx().clone();
         let now = kls_store::now_ms();
         let p = palette(ui.ctx());
+        let phases = {
+            let mut g = self.revoking.lock().unwrap();
+            // A revoke that finished a while ago has nothing left to show.
+            g.retain(|_, ph| match ph {
+                Phase::Revoking => true,
+                Phase::Revoked(at) => now - *at < REVOKED_LINGER_MS + 1_000,
+            });
+            if !g.is_empty() {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(250));
+            }
+            g.clone()
+        };
+        let filter = self.filter;
+        let rows: Vec<&Node> = snap
+            .nodes
+            .iter()
+            .filter(|n| listed(n, filter, phase_of(n, &phases), now))
+            .collect();
+        if rows.is_empty() {
+            kit::empty(
+                ui,
+                icons::HARD_DRIVES,
+                match filter {
+                    NodeFilter::Revoked => "No revoked nodes",
+                    _ => "No active nodes. Add one, or rejoin a revoked one.",
+                },
+            );
+            return;
+        }
         kit::card(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             egui::Frame::new()
                 .inner_margin(egui::Margin::symmetric(12, 4))
                 .show(ui, |ui| {
+                    // Rows do not open anything: the Open button does, so a
+                    // click can never land on a node other than the one named.
                     TableBuilder::new(ui)
                         .striped(false)
-                        .sense(egui::Sense::click())
                         .resizable(true)
+                        .column(Column::auto().at_least(100.0))
+                        .column(Column::auto().at_least(140.0))
                         .column(Column::auto().at_least(90.0))
-                        .column(Column::auto().at_least(120.0))
                         .column(Column::auto().at_least(160.0))
                         .column(Column::auto().at_least(60.0))
                         .column(Column::auto().at_least(150.0))
@@ -451,11 +773,12 @@ impl Fleet {
                                 .clip(true)
                                 .resizable(false),
                         )
-                        .column(Column::auto().at_least(112.0))
+                        .column(Column::auto().at_least(150.0))
                         .header(30.0, |mut h| {
                             for t in [
                                 "Status",
                                 "Name",
+                                "Kind",
                                 "Host",
                                 "Version",
                                 "Update",
@@ -470,22 +793,39 @@ impl Fleet {
                             }
                         })
                         .body(|mut body| {
-                            for n in &snap.nodes {
+                            for n in rows.iter().copied() {
                                 let is_online = snap.online.contains(&n.id);
-                                body.row(38.0, |mut row| {
-                                    let node_id = n.id.clone();
+                                let phase = phase_of(n, &phases);
+                                // A revoke in flight, or just done, is the row's state.
+                                let revoked = n.revoked_at.is_some()
+                                    || matches!(phase, Some(Phase::Revoked(_)));
+                                let busy = matches!(phase, Some(Phase::Revoking));
+                                body.row(44.0, |mut row| {
                                     row.col(|ui| {
                                         kit::rule(ui);
-                                        let (txt, state) = if n.revoked_at.is_some() {
+                                        if phase.is_some() {
+                                            ui.multiply_opacity(0.55);
+                                        }
+                                        let (txt, state) = if busy {
+                                            ("Revoking…", "warning")
+                                        } else if revoked {
                                             ("Revoked", "revoked")
                                         } else if is_online {
                                             ("Online", "online")
                                         } else {
                                             ("Offline", "offline")
                                         };
-                                        let c = kit::status_color(&p, state);
+                                        let c = if busy {
+                                            p.amber
+                                        } else {
+                                            kit::status_color(&p, state)
+                                        };
                                         ui.horizontal(|ui| {
-                                            kit::dot(ui, c);
+                                            if busy {
+                                                ui.add(egui::Spinner::new().size(10.0).color(c));
+                                            } else {
+                                                kit::dot(ui, c);
+                                            }
                                             let r = ui.label(RichText::new(txt).color(c));
                                             if let Some(why) = &n.revoked_reason {
                                                 r.on_hover_text(why);
@@ -494,8 +834,17 @@ impl Fleet {
                                     });
                                     row.col(|ui| {
                                         kit::rule(ui);
-                                        ui.label(RichText::new(&n.name).strong())
-                                            .on_hover_text(&n.id);
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 0.0;
+                                            ui.label(RichText::new(&n.name).strong())
+                                                .on_hover_text(&n.id);
+                                            ui.label(kit::mono(&short_id(&n.id), 11.0, p.muted))
+                                                .on_hover_text(&n.id);
+                                        });
+                                    });
+                                    row.col(|ui| {
+                                        kit::rule(ui);
+                                        ui.label(RichText::new(kind_label(&n.kind)).color(p.muted));
                                     });
                                     row.col(|ui| {
                                         kit::rule(ui);
@@ -575,11 +924,14 @@ impl Fleet {
                                     });
                                     row.col(|ui| {
                                         kit::rule(ui);
-                                        if n.revoked_at.is_none() {
+                                        if !busy && !revoked {
                                             ui.horizontal(|ui| {
-                                                if kit::ghost_button(ui, icons::CARET_RIGHT)
-                                                    .on_hover_text("Open")
-                                                    .clicked()
+                                                if kit::ghost_button(
+                                                    ui,
+                                                    &icons::label(icons::CARET_RIGHT, "Open"),
+                                                )
+                                                .on_hover_text(format!("Open {}", n.name))
+                                                .clicked()
                                                 {
                                                     crate::screens::host::open(
                                                         ui.ctx(),
@@ -588,6 +940,7 @@ impl Fleet {
                                                     );
                                                 }
                                                 if is_online
+                                                    && n.kind == "node"
                                                     && kit::ghost_button(ui, icons::SLIDERS)
                                                         .on_hover_text(
                                                             "Relaunch belai rc with new flags \
@@ -615,7 +968,8 @@ impl Fleet {
                                                         Some((n.id.clone(), n.name.clone()));
                                                 }
                                             });
-                                        } else if can_rejoin(n, &snap.nodes)
+                                        } else if !busy
+                                            && can_rejoin(n, &snap.nodes)
                                             && ui
                                                 .button(icons::label(
                                                     icons::ARROW_CLOCKWISE,
@@ -627,9 +981,6 @@ impl Fleet {
                                             self.rejoin(model, &n.id);
                                         }
                                     });
-                                    if row.response().clicked() {
-                                        crate::screens::host::open(&ctx, &node_id, None);
-                                    }
                                 });
                             }
                         });
@@ -643,9 +994,32 @@ impl Fleet {
         };
         let act = revoke_dialog(ctx, &name);
         if act == Act::Go {
+            let phases = self.revoking.clone();
+            phases.lock().unwrap().insert(id.clone(), Phase::Revoking);
+            let ctx = ctx.clone();
             model.act(move |m| async move {
-                m.hub.revoke(&id, "revoked from Fleet").await?;
-                Ok(Some(Notice::Info("Node revoked".into())))
+                let done = async {
+                    let changed = m.hub.revoke(&id, "revoked from Fleet").await?;
+                    let o = kls_core::hosts::Origin::fleet("nodes");
+                    kls_core::hosts::record_revoke(m.core(), &id, changed, o).await
+                }
+                .await;
+                {
+                    let mut g = phases.lock().unwrap();
+                    match &done {
+                        // The row shows Revoked a moment, then leaves Active.
+                        Ok(()) => {
+                            g.insert(id.clone(), Phase::Revoked(kls_store::now_ms()));
+                        }
+                        // It goes back as it was; the error is the toast.
+                        Err(_) => {
+                            g.remove(&id);
+                        }
+                    }
+                }
+                ctx.request_repaint();
+                done?;
+                Ok(Some(Notice::Info(format!("{name} revoked"))))
             });
         }
         if matches!(act, Act::Go | Act::Close) {
@@ -1397,12 +1771,13 @@ mod tests {
     }
 
     #[test]
-    fn a_revoked_node_rejoins_until_its_host_has() {
+    fn a_revoked_node_rejoins_even_when_its_host_joined_again() {
         let on = |id: &str, kind: &str, host: &str, revoked: bool| {
             let mut n = node(id, &[], &[], &[]);
             n.kind = kind.into();
             n.host.hostname = host.into();
             n.revoked_at = revoked.then_some(1);
+            n.last_seen_at = Some(1);
             n
         };
         let mut all = vec![
@@ -1416,14 +1791,9 @@ mod tests {
             ids.map(|n| n.id.clone()).collect()
         };
         assert_eq!(can(&all), ["a", "b", "c"]);
+        // The rejoin takes the host back from the node that joined since.
         all.push(on("e", "node", "box", false));
-        assert_eq!(can(&all), ["b", "c"], "belai on box joined again");
-
-        assert!(is_here(&all[1], &all, "", "box"));
-        assert!(!is_here(&all[2], &all, "", "box"));
-        // Without a hostname of its own, belai's node names this machine.
-        assert!(is_here(&all[1], &all, "a", ""));
-        assert!(!is_here(&all[2], &all, "", ""));
+        assert_eq!(can(&all), ["a", "b", "c"], "belai on box joined again");
     }
 
     #[test]

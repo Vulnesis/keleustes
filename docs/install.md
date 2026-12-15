@@ -245,6 +245,36 @@ it is running, so the window asks first.
 on another machine. The command holds single-use join tokens, so treat it as a
 secret until it has run or the tokens have expired.
 
+### Fleet: revoked nodes, rejoin and relaunch
+
+Fleet lists active nodes by default. **Revoked** and **All** show the rest.
+A node you revoke shows *Revoking…*, then *Revoked*, and leaves the active
+list a few seconds later. Its history stays in Audit. Clicking a row opens
+nothing: **Open** opens that node.
+
+**Rejoin node** lists the revoked belai and broker nodes that can come back.
+A node can rejoin when it connected at least once and is the latest revoked
+node of its kind on its host. It rejoins under its own id, name and history.
+A live node of the same kind on that host is revoked when it is back, and the
+dialog says so first. The others are listed with why not: never connected, or
+a newer revoked node on the same host. The local node rejoins on this machine.
+For another host, **Add node** gives the command to run there.
+
+**Relaunch** (belai only) restarts `belai rc` with changed flags. With
+**Start with these flags from now on** checked (the default), the flags stay
+for every later start: belai saves them in `~/.vulnesis/belai/rc/rc-flags.json`
+and applies them whenever `belai rc` starts, and for belai on this machine
+Keleustes also saves them as this host's launch options. Flags typed on the
+command line win, and `belai rc --reset-flags` forgets the saved ones. The
+checkbox shows only for a belai that keeps flags. An older belai keeps them
+until it next starts.
+
+A node's view shows, on every tab, whether its report is in, is on its way
+(within 3 minutes of joining), or is missing and why. A broker has the
+Overview, Products, Diagnostics and Audit tabs only. The Repos tab joins
+belai's repositories with the ones the [readiness](readiness.md#fleet-nodes)
+scan found on that machine.
+
 ## Nix
 
 ```sh

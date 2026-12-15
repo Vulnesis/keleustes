@@ -56,6 +56,11 @@ pub struct Status {
     pub manual: Vec<String>,
     /// Its enrollment is another Keleustes's: a launch must replace it.
     pub elsewhere: bool,
+    /// This Keleustes revoked the broker here; a launch rejoins it as
+    /// `node_id`.
+    pub revoked: bool,
+    /// The node the broker here is or was. Empty: not joined.
+    pub node_id: String,
 }
 
 impl Status {
@@ -176,6 +181,8 @@ fn at_rest(join: &Join, l: &Local) -> Status {
     };
     Status {
         elsewhere: *join == Join::Elsewhere,
+        revoked: *join == Join::Revoked,
+        node_id: l.node_id.clone(),
         ..Status::new(phase, text)
     }
 }
@@ -311,9 +318,18 @@ async fn steps(
     let r = async {
         if rejoin {
             set(st, Phase::Working, "Joining the model broker…");
-            let (id, token) = minter
-                .mint_broker_join("model broker on this machine")
-                .await?;
+            // A revoked broker comes back as the node it was.
+            let (id, token) = if join == Join::Revoked {
+                let name = match core.store().node(&l.node_id).await? {
+                    Some(n) => n.name,
+                    None => "model broker on this machine".into(),
+                };
+                minter.mint_rejoin(&name, "broker", &l.node_id).await?
+            } else {
+                minter
+                    .mint_broker_join("model broker on this machine")
+                    .await?
+            };
             token_id = Some(id);
             let (exe, opts) = (exe.clone(), opts.clone());
             blocking(move || local::join(&exe, &token, &opts)).await?;

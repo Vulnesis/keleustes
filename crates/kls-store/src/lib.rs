@@ -332,6 +332,8 @@ pub struct JoinToken {
     pub used_by_node: Option<String>,
     /// The node kind a join with this token creates ("node" or "broker").
     pub kind: String,
+    /// The revoked node this token rejoins under its own id, if any.
+    pub rejoin_node: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -545,11 +547,27 @@ impl Store {
         expires_at: i64,
         kind: &str,
     ) -> Result<()> {
+        self.insert_join_token_full(id, secret_sha256, label, expires_at, kind, None)
+            .await
+    }
+
+    /// [`Self::insert_join_token_kind`], and the revoked node a join with
+    /// it takes back (`rejoin_node`), keeping that node's id.
+    pub async fn insert_join_token_full(
+        &self,
+        id: &str,
+        secret_sha256: &str,
+        label: &str,
+        expires_at: i64,
+        kind: &str,
+        rejoin_node: Option<&str>,
+    ) -> Result<()> {
         if !matches!(kind, "node" | "broker" | "keleustes") {
             bail!("unknown node kind {kind:?}");
         }
         sqlx::query(self.sql(
-            "INSERT INTO join_tokens (id, secret_sha256, label, created_at, expires_at, kind) VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO join_tokens (id, secret_sha256, label, created_at, expires_at, kind, rejoin_node) \
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
         ))
         .bind(id)
         .bind(secret_sha256)
@@ -557,6 +575,7 @@ impl Store {
         .bind(now_ms())
         .bind(expires_at)
         .bind(kind)
+        .bind(rejoin_node)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -574,7 +593,7 @@ impl Store {
         let row = sqlx::query(self.sql(
             "UPDATE join_tokens SET used_at = ?, used_by_node = ? \
              WHERE id = ? AND secret_sha256 = ? AND used_at IS NULL AND expires_at > ? \
-             RETURNING id, label, created_at, expires_at, used_at, used_by_node, kind",
+             RETURNING id, label, created_at, expires_at, used_at, used_by_node, kind, rejoin_node",
         ))
         .bind(now)
         .bind(node_id)
@@ -592,12 +611,29 @@ impl Store {
             used_at: r.try_get("used_at")?,
             used_by_node: r.try_get("used_by_node")?,
             kind: r.try_get("kind")?,
+            rejoin_node: r.try_get("rejoin_node")?,
+        })
+    }
+
+    /// The node an unused token would rejoin. Read before the token is
+    /// redeemed (the certificate names the node id); proves nothing alone,
+    /// so the join checks it again against the redeemed token.
+    pub async fn join_token_rejoin_node(&self, id: &str) -> Result<Option<String>> {
+        let row = sqlx::query(
+            self.sql("SELECT rejoin_node FROM join_tokens WHERE id = ? AND used_at IS NULL"),
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(match row {
+            Some(r) => r.try_get("rejoin_node")?,
+            None => None,
         })
     }
 
     pub async fn list_join_tokens(&self) -> Result<Vec<JoinToken>> {
         let rows = sqlx::query(
-            "SELECT id, label, created_at, expires_at, used_at, used_by_node, kind FROM join_tokens ORDER BY created_at DESC",
+            "SELECT id, label, created_at, expires_at, used_at, used_by_node, kind, rejoin_node FROM join_tokens ORDER BY created_at DESC",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -611,6 +647,7 @@ impl Store {
                     used_at: r.try_get("used_at")?,
                     used_by_node: r.try_get("used_by_node")?,
                     kind: r.try_get("kind")?,
+                    rejoin_node: r.try_get("rejoin_node")?,
                 })
             })
             .collect()
@@ -668,6 +705,56 @@ impl Store {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Takes a revoked node back under its own id: no longer revoked, the
+    /// new certificate's serial, the host as it joined, and the link state
+    /// of a fresh join (its frame counters start again, and nothing queued
+    /// for the old process is sent to the new one). False when `id` is not
+    /// a revoked node of `kind`.
+    pub async fn rejoin_node(
+        &self,
+        id: &str,
+        host: &HostInfo,
+        cert_serial: &str,
+        token_id: &str,
+        kind: &str,
+    ) -> Result<bool> {
+        let mut tx = self.begin_write().await?;
+        let res = sqlx::query(self.sql(
+            "UPDATE nodes SET revoked_at = NULL, revoked_reason = NULL, cert_serial = ?, \
+             joined_via_token = ?, hostname = ?, os = ?, arch = ?, belai_version = ?, host_id = ?, \
+             capabilities_json = ?, trusted_dirs_json = ?, agents_json = ?, crews_json = ?, \
+             harnesses_json = ?, harnesses_at = ?, node_seq = 0, server_acked = 0, last_seen_at = ? \
+             WHERE id = ? AND kind = ? AND revoked_at IS NOT NULL",
+        ))
+        .bind(cert_serial)
+        .bind(token_id)
+        .bind(&host.hostname)
+        .bind(&host.os)
+        .bind(&host.arch)
+        .bind(&host.belai_version)
+        .bind(&host.host_id)
+        .bind(serde_json::to_string(&host.capabilities)?)
+        .bind(serde_json::to_string(&host.trusted_dirs)?)
+        .bind(serde_json::to_string(&host.agents)?)
+        .bind(serde_json::to_string(&host.crews)?)
+        .bind(serde_json::to_string(&host.harnesses)?)
+        .bind(host.harnesses_at)
+        .bind(now_ms())
+        .bind(id)
+        .bind(kind)
+        .execute(&mut *tx)
+        .await?;
+        if res.rows_affected() != 1 {
+            return Ok(false);
+        }
+        sqlx::query(self.sql("DELETE FROM node_outbox WHERE node_id = ?"))
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     pub async fn update_node_host(&self, id: &str, host: &HostInfo) -> Result<()> {

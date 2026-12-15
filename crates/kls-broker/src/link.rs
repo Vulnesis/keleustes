@@ -336,14 +336,25 @@ async fn upload_logs(
     }
 }
 
-/// The host inventory a broker reports: the action kinds it runs and its
-/// runtimes as tools.
+/// The host inventory a broker reports: itself as its one product, the
+/// action kinds it runs and its runtimes as tools.
 pub async fn inventory(b: &Broker) -> pb::HostInventory {
-    let components = crate::update::fact(b).await.into_iter().collect();
+    let fact = crate::update::fact(b).await;
+    let me = pb::ProductStatus {
+        product: "broker".into(),
+        state: "active".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        install_method: fact.as_ref().map(|f| f.channel.clone()).unwrap_or_default(),
+        running: true,
+        probed_at_ms: crate::nonce::now_ms(),
+        ..Default::default()
+    };
+    let components = fact.into_iter().collect();
     let updates = !crate::update::off();
     let m = b.machine.read().await;
     pb::HostInventory {
         at_ms: crate::nonce::now_ms(),
+        products: vec![me],
         tools: m
             .runtimes
             .iter()
