@@ -279,6 +279,18 @@ Reporters on other machines use the `Host.Readiness` call over the node link:
   never retires anything.
 - Reports that arrive late or out of order are ignored.
 
+### Fleet nodes
+
+A Fleet node's Repos tab reads the machine it runs on. That is the machine a
+reporter with the node's id reports. Failing that, it is the only scanned
+machine with the node's hostname; two machines with one name match neither.
+Each repository shows its upstream (the `origin` remote, else the first), its
+branch, its signing key (`SSH <algorithm>` or `SSH <file>` for `gpg.format
+ssh`, `GPG <last 8>`, `X.509 <last 8>`, or none), and whether
+`commit.gpgsign` and `tag.gpgsign` are on. Each one says `global` when your
+global config sets it and `repo` when only the repository does. **Rescan**
+scans this machine at once, or asks another machine to scan.
+
 ### A headless Keleustes on another machine
 
 There are two ways to report to main:

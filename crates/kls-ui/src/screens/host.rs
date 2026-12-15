@@ -21,6 +21,7 @@ use egui::RichText;
 use kls_core::hosts::{
     self, ActionRequest, Class, HostActionRowExt, HostView, Inventory, Level, Origin, PlanStep,
 };
+use kls_readiness::node::{NodeReadiness, RepoReadiness};
 use kls_store::host::HostActionRow;
 use kls_store::sessions::{Session, SessionQuery};
 use std::collections::BTreeMap;
@@ -71,6 +72,15 @@ impl Tab {
             Tab::Provision => "provision",
             Tab::Diagnostics => "diagnostics",
             Tab::Audit => "audit",
+        }
+    }
+
+    /// The tabs a node of this kind has: a broker runs no sessions, agents,
+    /// schedules, library or repos, so it shows only what it reports.
+    pub fn for_kind(kind: &str) -> &'static [Tab] {
+        match kind {
+            "broker" => &[Tab::Overview, Tab::Products, Tab::Diagnostics, Tab::Audit],
+            _ => &Tab::ALL,
         }
     }
 
@@ -161,7 +171,7 @@ fn slot(ctx: &egui::Context) -> Shared {
     })
 }
 
-/// Opens a node's view (Fleet row click).
+/// Opens a node's view (the Open button on its Fleet row).
 pub fn open(ctx: &egui::Context, node_id: &str, tab: Option<Tab>) {
     slot(ctx).lock().unwrap().pending = Some(Target {
         node: node_id.into(),
@@ -192,9 +202,13 @@ pub fn open_relaunch(ctx: &egui::Context, node_id: &str) {
     ctx.request_repaint();
 }
 
-/// Closes the view (back to the Fleet table).
+/// Closes the view (back to the Fleet table). An `open` after this, in the
+/// same frame, still opens: only what was pending before is dropped.
 pub fn close(ctx: &egui::Context) {
-    slot(ctx).lock().unwrap().close = true;
+    let s = slot(ctx);
+    let mut s = s.lock().unwrap();
+    s.close = true;
+    s.pending = None;
 }
 
 /// Draws the open host view, if any. Returns whether it drew.
@@ -204,7 +218,6 @@ pub fn show(ui: &mut egui::Ui, model: &Model, snap: &Snapshot) -> bool {
         let mut s = shared.lock().unwrap();
         if std::mem::take(&mut s.close) {
             s.screen = None;
-            s.pending = None;
         }
         if let Some(t) = s.pending.take() {
             match s.screen.as_mut() {
@@ -748,6 +761,12 @@ struct RelaunchForm {
     flags: RelaunchFlags,
     was: RelaunchFlags,
     force_after_s: String,
+    /// Keep these flags for the next start (rc_restart's `persist`).
+    keep: bool,
+    /// The host's rc saves a relaunch's flags and takes `persist`.
+    keeps: bool,
+    /// The flags the host's rc starts with now, by rc_restart param.
+    saved: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -788,14 +807,29 @@ impl RelaunchForm {
             flags: f.clone(),
             was: f,
             force_after_s: "300".into(),
+            keep: true,
+            keeps: inv.gates.keeps_flags,
+            saved: inv.gates.saved_flags.clone(),
         }
     }
 
-    /// rc_restart's parameters: only the flags that changed, so the host
-    /// keeps the rest of its argv as it is.
+    /// rc_restart's parameters: the drain, the flags that changed (so the
+    /// host keeps the rest of its argv as it is), and `persist=false` when
+    /// they are for this relaunch only. A host whose rc does not keep flags
+    /// never gets `persist`: it refuses params it does not know.
     fn params(&self) -> Vec<(&'static str, String)> {
-        let (f, w) = (&self.flags, &self.was);
         let mut out = vec![("force_after_s", self.force_after_s.trim().to_string())];
+        out.extend(self.changes());
+        if self.keeps && !self.keep {
+            out.push(("persist", "false".into()));
+        }
+        out
+    }
+
+    /// The flags that differ from what the host reported.
+    fn changes(&self) -> Vec<(&'static str, String)> {
+        let (f, w) = (&self.flags, &self.was);
+        let mut out = Vec::new();
         let b = |v: bool| v.to_string();
         for (k, now, was) in [
             ("web_controls", f.web_controls, w.web_controls),
@@ -848,7 +882,7 @@ impl RelaunchForm {
         {
             return Some("Caps take whole numbers");
         }
-        if self.params().len() == 1 {
+        if self.changes().is_empty() {
             return Some("Nothing changed");
         }
         None
@@ -970,6 +1004,10 @@ pub struct HostScreen {
     install: Option<InstallForm>,
     uninstall: Option<UninstallForm>,
     repo_filter: String,
+    /// The node's machine as readiness scans saw it (Repos tab).
+    readiness: Loader<Option<Arc<kls_readiness::node::NodeReadiness>>>,
+    /// The repository the Repos inspector shows.
+    repo_sel: Option<String>,
     agents_repo: Option<String>,
     log_lines: u32,
     plan_sel: Option<String>,
@@ -1013,6 +1051,18 @@ impl HostScreen {
             async move { hosts::view(&core, &n).await }
         });
         let node = t.node.clone();
+        let readiness = Loader::new(model, &["readiness.", "node."], move |core| {
+            let n = node.clone();
+            async move {
+                let Some(node) = core.store().node(&n).await? else {
+                    return Ok(None);
+                };
+                Ok(kls_readiness::node::of_node(&core, &node)
+                    .await?
+                    .map(Arc::new))
+            }
+        });
+        let node = t.node.clone();
         let sessions = Loader::new(model, &["session."], move |core| {
             let n = node.clone();
             async move {
@@ -1040,6 +1090,8 @@ impl HostScreen {
             install: None,
             uninstall: None,
             repo_filter: String::new(),
+            readiness,
+            repo_sel: None,
             agents_repo: None,
             log_lines: 200,
             plan_sel: None,
@@ -1180,8 +1232,12 @@ impl HostScreen {
         let mut keep = true;
         self.header(ui, model, snap, &view, &node, &g, &mut keep);
         self.banners(ui, &view);
+        let tabs = Tab::for_kind(&node.kind);
+        if !tabs.contains(&self.tab) {
+            self.tab = Tab::Overview;
+        }
         ui.horizontal_wrapped(|ui| {
-            for t in Tab::ALL {
+            for &t in tabs {
                 if kit::tab(ui, &icons::label(t.icon(), t.title()), self.tab == t).clicked() {
                     self.tab = t;
                 }
@@ -1210,7 +1266,7 @@ impl HostScreen {
             .map(|(_, i)| i.clone())
             .unwrap_or_default();
         self.edit_dialog(ui.ctx(), model, &inv, &node.name);
-        self.relaunch_dialog(ui.ctx(), model, &g);
+        self.relaunch_dialog(ui.ctx(), model, &g, &node.name);
         self.parts_dialog(ui.ctx(), model, &inv, &node.name);
         self.install_dialog(ui.ctx(), model, &inv, &node.name);
         self.uninstall_dialog(ui.ctx(), model, &node.name);
@@ -1295,9 +1351,17 @@ impl HostScreen {
     ) {
         let p = palette(ui.ctx());
         let now = kls_store::now_ms();
-        if kit::ghost_button(ui, &icons::label(icons::ARROW_LEFT, "Fleet")).clicked() {
-            *keep = false;
-        }
+        let broker = node.kind == "broker";
+        ui.horizontal(|ui| {
+            if kit::ghost_button(ui, &icons::label(icons::ARROW_LEFT, "Fleet")).clicked() {
+                *keep = false;
+            }
+            ui.label(
+                RichText::new(format!("System / Fleet / {}", node.name))
+                    .small()
+                    .color(p.muted),
+            );
+        });
         let inv = view.inventory.as_ref().map(|(_, i)| i);
         ui.horizontal_wrapped(|ui| {
             ui.label(
@@ -1317,16 +1381,41 @@ impl HostScreen {
             let c = kit::status_color(&p, st);
             kit::dot(ui, c);
             ui.label(RichText::new(txt).color(c));
+            kit::tag(ui, crate::fleet::kind_label(&node.kind));
+            if !node.host.hostname.is_empty() {
+                ui.label(kit::mono(&node.host.hostname, 12.0, p.text));
+            }
             ui.label(kit::mono(
                 &format!("{}/{}", node.host.os, node.host.arch),
                 12.0,
                 p.muted,
             ));
-            let ver = inv
-                .map(|i| i.belai.version.clone())
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| node.host.belai_version.clone());
-            ui.label(kit::mono(&format!("belai {ver}"), 12.0, p.text));
+            let (program, ver) = if broker {
+                let v = inv
+                    .and_then(|i| i.product(hosts::BROKER_PRODUCT))
+                    .map(|s| s.version.clone())
+                    .unwrap_or_default();
+                ("kls-broker", v)
+            } else {
+                let v = inv
+                    .map(|i| i.belai.version.clone())
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| node.host.belai_version.clone());
+                ("belai", v)
+            };
+            if !ver.is_empty() {
+                ui.label(kit::mono(&format!("{program} {ver}"), 12.0, p.text));
+            }
+            if ui
+                .add(
+                    egui::Label::new(kit::mono(&crate::fleet::short_id(&node.id), 12.0, p.muted))
+                        .sense(egui::Sense::click()),
+                )
+                .on_hover_text(format!("{}\nClick to copy", node.id))
+                .clicked()
+            {
+                ui.ctx().copy_text(node.id.clone());
+            }
             if let Some(i) = inv.filter(|i| i.belai.update_available) {
                 kit::chip(ui, &format!("↑ {}", i.belai.latest), p.gold_text);
             }
@@ -1334,25 +1423,35 @@ impl HostScreen {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.spacing_mut().interact_size.y = field::HEIGHT;
-            let level = g.level.map(Level::as_str).unwrap_or("-");
-            kit::chip(ui, &format!("gate: {level}"), p.cyan)
-                .on_hover_text("belai rc --keleustes-manage");
-            let shell = if g.shell { "shell on" } else { "shell off" };
-            kit::chip(ui, &icons::label(icons::LOCK_SIMPLE, shell), p.muted);
-            let c = &node.host.capabilities;
-            for (on, t) in [
-                (c.remote_control, "rc"),
-                (c.gh_authenticated, "gh"),
-                (c.terminal, "terminal"),
-            ] {
-                kit::tag(ui, &format!("{t} {}", if on { "✓" } else { "✗" }));
+            if !broker {
+                let level = g.level.map(Level::as_str).unwrap_or("not reported");
+                kit::chip(ui, &format!("gate: {level}"), p.cyan)
+                    .on_hover_text("belai rc --keleustes-manage");
+                let shell = if g.shell { "shell on" } else { "shell off" };
+                kit::chip(ui, &icons::label(icons::LOCK_SIMPLE, shell), p.muted);
+                let c = &node.host.capabilities;
+                for (on, t) in [
+                    (c.remote_control, "rc"),
+                    (c.gh_authenticated, "gh"),
+                    (c.terminal, "terminal"),
+                ] {
+                    kit::tag(ui, &format!("{t} {}", if on { "✓" } else { "✗" }));
+                }
             }
-            if let Some((at, _)) = &view.inventory {
-                ui.label(RichText::new(fmt::ago(now, *at)).color(p.muted))
-                    .on_hover_text(fmt::when(*at));
-            } else {
-                ui.label(RichText::new("no inventory").color(p.muted))
-                    .on_hover_text("Host update needed");
+            match view.report_state(now) {
+                hosts::ReportState::Reported(at) => {
+                    ui.label(
+                        RichText::new(format!("reported {}", fmt::ago(now, at))).color(p.muted),
+                    )
+                    .on_hover_text(fmt::when(at));
+                }
+                hosts::ReportState::Waiting { .. } => {
+                    ui.label(RichText::new("waiting for its first report").color(p.muted));
+                }
+                hosts::ReportState::NotReporting(why) => {
+                    ui.label(RichText::new("not reported").color(p.amber))
+                        .on_hover_text(why);
+                }
             }
             if self.gated(
                 ui,
@@ -1426,11 +1525,17 @@ impl HostScreen {
 
     fn overview(&mut self, ui: &mut egui::Ui, model: &Model, view: &HostView, g: &Gates) {
         let p = palette(ui.ctx());
-        let inv = view
-            .inventory
+        let reported = view.inventory.is_some();
+        let inv = inventory_or_card(ui, view);
+        let kind = view
+            .node
             .as_ref()
-            .map(|(_, i)| i.clone())
-            .unwrap_or_default();
+            .map(|n| n.kind.as_str())
+            .unwrap_or("node");
+        let ready = match self.readiness.get() {
+            Some(Ok(r)) => r,
+            _ => None,
+        };
         ui.columns(3, |cols| {
             kit::section(
                 &mut cols[0],
@@ -1439,6 +1544,15 @@ impl HostScreen {
                 false,
                 |_| {},
                 |ui| {
+                    if let Some(r) = &ready {
+                        let open = r.machine_actions.len()
+                            + r.repos.iter().map(|x| x.actions.len()).sum::<usize>();
+                        status_line(
+                            ui,
+                            open == 0,
+                            &format!("readiness {open} open · {} repos", r.repos.len()),
+                        );
+                    }
                     let ok = inv.preflight.iter().filter(|c| c.status == "ok").count();
                     let rtt = hosts::link_rtt_ms(&view.actions)
                         .map(|ms| format!("  ≤{ms}ms"))
@@ -1447,22 +1561,37 @@ impl HostScreen {
                     if let Some(left) = inv.cert_left_ms(kls_store::now_ms()) {
                         status_line(ui, left > CERT_WARN_MS, &format!("cert {}", days(left)));
                     }
-                    status_line(
-                        ui,
-                        ok == inv.preflight.len(),
-                        &format!("preflight {ok}/{}", inv.preflight.len()),
-                    );
+                    if !inv.preflight.is_empty() {
+                        status_line(
+                            ui,
+                            ok == inv.preflight.len(),
+                            &format!("preflight {ok}/{}", inv.preflight.len()),
+                        );
+                    }
+                    if !inv.tools.is_empty() {
+                        let up = inv.tools.iter().filter(|t| t.ok).count();
+                        status_line(
+                            ui,
+                            up > 0,
+                            &format!("runtimes {up}/{} installed", inv.tools.len()),
+                        );
+                    }
                     ui.horizontal_wrapped(|ui| {
                         for t in &inv.tools {
                             let c = if t.ok { p.green } else { p.muted };
                             ui.label(
                                 RichText::new(format!(
                                     "{} {}",
-                                    if t.ok { "✓" } else { "-" },
+                                    if t.ok { "✓" } else { "○" },
                                     t.name
                                 ))
                                 .color(c),
-                            );
+                            )
+                            .on_hover_text(if t.ok {
+                                "installed"
+                            } else {
+                                "not installed"
+                            });
                         }
                     });
                 },
@@ -1474,13 +1603,12 @@ impl HostScreen {
                 false,
                 |_| {},
                 |ui| {
-                    for id in hosts::PRODUCTS {
-                        let st = inv.product(id).cloned().unwrap_or_default();
+                    for id in products_of(kind) {
+                        let (state, version) = product_word(reported, inv.product(id));
                         ui.horizontal(|ui| {
                             ui.label(icons::label(product_icon(id), product_name(id)));
-                            let state = if st.state.is_empty() { "-" } else { &st.state };
                             ui.label(RichText::new(state).color(state_color(&p, state)));
-                            ui.label(kit::mono(&st.version, 12.0, p.muted));
+                            ui.label(kit::mono(version, 12.0, p.muted));
                         });
                     }
                 },
@@ -1495,7 +1623,7 @@ impl HostScreen {
                     let l = &inv.limits;
                     let pair = |a: u32, b: u32| {
                         if b == 0 {
-                            "-".to_string()
+                            format!("{a} live")
                         } else {
                             format!("{a} / {b}")
                         }
@@ -1511,10 +1639,27 @@ impl HostScreen {
                         ),
                         None => (l.sessions, l.workers),
                     };
+                    if kind == "broker" {
+                        ui.label(
+                            RichText::new("A broker serves models: see Local models")
+                                .color(p.muted),
+                        );
+                        return;
+                    }
+                    if !reported && view.status.is_none() {
+                        ui.label(RichText::new("not reported").color(p.muted));
+                        return;
+                    }
                     ui.label(format!("sessions {}", pair(sess, l.max_sessions)));
                     ui.label(format!("workers  {}", pair(work, l.max_workers)));
                     ui.label(format!("jobs     {}", pair(l.jobs, l.max_jobs)));
-                    ui.label(format!("disk sessions {}", bytes(inv.disk.sessions)));
+                    if reported {
+                        let disk = match inv.disk.sessions {
+                            0 => "none".to_string(),
+                            n => bytes(n),
+                        };
+                        ui.label(format!("disk sessions {disk}"));
+                    }
                 },
             );
         });
@@ -1544,8 +1689,41 @@ impl HostScreen {
             !waiting.is_empty(),
             |_| {},
             |ui| {
-                if waiting.is_empty() && !inv.belai.update_available {
+                let open: Vec<&kls_store::readiness::ReadinessAction> = ready
+                    .iter()
+                    .flat_map(|r| {
+                        r.machine_actions
+                            .iter()
+                            .chain(r.repos.iter().flat_map(|x| x.actions.iter()))
+                    })
+                    .collect();
+                if waiting.is_empty() && !inv.belai.update_available && open.is_empty() {
                     kit::empty(ui, icons::CHECK, "Nothing");
+                }
+                for a in open.iter().take(5) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(icons::label(icons::LIST_CHECKS, &a.title));
+                        kit::tag(ui, &a.severity);
+                        if !a.repo_path.is_empty() {
+                            ui.label(kit::mono(&a.repo_path, 12.0, p.muted));
+                        }
+                        if kit::ghost_button(ui, &icons::label(icons::ARROW_RIGHT, "Open"))
+                            .clicked()
+                        {
+                            if a.repo_path.is_empty() {
+                                model.go(crate::Screen::Readiness, Some(a.id.clone()));
+                            } else {
+                                self.repo_sel = Some(a.repo_path.clone());
+                                self.tab = Tab::Repos;
+                            }
+                        }
+                    });
+                }
+                if open.len() > 5 {
+                    ui.label(
+                        RichText::new(format!("and {} more readiness actions", open.len() - 5))
+                            .color(p.muted),
+                    );
                 }
                 for a in &waiting {
                     let h = a.handoff().unwrap_or_default();
@@ -1599,13 +1777,17 @@ impl HostScreen {
 
     fn products(&mut self, ui: &mut egui::Ui, model: &Model, view: &HostView, g: &Gates) {
         let p = palette(ui.ctx());
-        let inv = view
-            .inventory
-            .as_ref()
-            .map(|(_, i)| i.clone())
-            .unwrap_or_default();
+        let Some(inv) = inventory_or_state(ui, view) else {
+            return;
+        };
         let now = kls_store::now_ms();
-        for id in hosts::PRODUCTS {
+        let kind = view
+            .node
+            .as_ref()
+            .map(|n| n.kind.as_str())
+            .unwrap_or("node");
+        for &id in products_of(kind) {
+            let reported = inv.product(id).is_some();
             let st = inv
                 .product(id)
                 .cloned()
@@ -1630,18 +1812,21 @@ impl HostScreen {
                 |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 14.0;
-                        let state = if st.state.is_empty() {
-                            "-"
-                        } else {
-                            st.state.as_str()
-                        };
+                        let (state, _) = product_word(true, reported.then_some(&st));
                         kit::dot(ui, state_color(&p, state));
                         ui.label(RichText::new(state).color(state_color(&p, state)));
+                        let word = |s: &str, none: &'static str| {
+                            if s.is_empty() {
+                                none.to_string()
+                            } else {
+                                s.to_string()
+                            }
+                        };
                         kit::field(ui, "Version", |ui| {
-                            ui.label(kit::mono(or_dash(&st.version), 12.0, p.text))
+                            ui.label(kit::mono(&word(&st.version, "none"), 12.0, p.text))
                         });
                         kit::field(ui, "Latest", |ui| {
-                            ui.label(kit::mono(or_dash(&st.latest), 12.0, p.muted))
+                            ui.label(kit::mono(&word(&st.latest, "unknown"), 12.0, p.muted))
                         });
                         kit::field(ui, "Auth / mode", |ui| ui.label(auth_mode(&st)));
                         if !st.entitlement.is_empty() {
@@ -1739,8 +1924,32 @@ impl HostScreen {
                                 .copy_text(serde_json::to_string_pretty(&st).unwrap_or_default());
                         }
                     });
-                    egui::CollapsingHeader::new(RichText::new("Checks").color(p.muted))
-                        .id_salt(("checks", id))
+                    let has_detail = !st.checks.is_empty()
+                        || !st.path.is_empty()
+                        || !st.units.is_empty()
+                        || !st.degraded.is_empty();
+                    if !has_detail {
+                        ui.label(
+                            RichText::new(if reported {
+                                "No checks: the host's probe reported none for this product"
+                            } else {
+                                "No checks: the host has not reported this product"
+                            })
+                            .small()
+                            .color(p.muted),
+                        );
+                        return;
+                    }
+                    let failing = st.checks.iter().filter(|c| c.status != "ok").count();
+                    let head = match (st.checks.len(), failing) {
+                        (0, _) => "Details".to_string(),
+                        (n, 0) => format!("Checks · {n} ok"),
+                        (n, f) => format!("Checks · {n} · {f} not ok"),
+                    };
+                    // Collapsed unless a link names this product; the salt
+                    // drops the open state an older build left behind.
+                    egui::CollapsingHeader::new(RichText::new(head).color(p.muted))
+                        .id_salt(("product_checks", id))
                         .default_open(open)
                         .show(ui, |ui| {
                             for c in &st.checks {
@@ -2058,6 +2267,25 @@ impl HostScreen {
             .as_ref()
             .map(|(_, i)| i.clone())
             .unwrap_or_default();
+        let ready = match self.readiness.get() {
+            Some(Ok(r)) => r,
+            _ => None,
+        };
+        if view.inventory.is_none() && ready.is_none() {
+            report_card(ui, view);
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "No readiness scan covers this machine either. Scan roots are set on \
+                     Readiness.",
+                )
+                .color(p.muted),
+            );
+            return;
+        }
+        if let Some(r) = &ready {
+            self.scan_line(ui, model, r);
+        }
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().interact_size.y = field::HEIGHT;
             Field::search("Search name or path")
@@ -2081,120 +2309,404 @@ impl HostScreen {
                 self.clone.open = true;
             }
         });
+        // belai's offered and trusted repositories, and the repositories the
+        // readiness scan found on disk, one row per path.
+        let mut rows: BTreeMap<&str, (Option<&hosts::HostRepo>, Option<&RepoReadiness>)> =
+            BTreeMap::new();
+        for r in &inv.repos {
+            rows.entry(r.path.as_str()).or_default().0 = Some(r);
+        }
+        if let Some(rd) = &ready {
+            for r in &rd.repos {
+                rows.entry(r.path.as_str()).or_default().1 = Some(r);
+            }
+        }
         let f = self.repo_filter.to_lowercase();
+        let shown: Vec<_> = rows
+            .into_iter()
+            .filter(|(path, (b, _))| {
+                f.is_empty()
+                    || path.to_lowercase().contains(&f)
+                    || b.is_some_and(|b| b.name.to_lowercase().contains(&f))
+            })
+            .collect();
         egui::Grid::new("host-repos")
-            .num_columns(8)
+            .num_columns(9)
             .striped(true)
             .spacing([14.0, 6.0])
             .show(ui, |ui| {
                 for h in [
-                    "Repo", "Path", "Branch", "State", "Trusted", "Agents", "Scans", "",
+                    "Repo",
+                    "Path",
+                    "Upstream",
+                    "Branch",
+                    "Signing key",
+                    "Signing enforced",
+                    "Readiness",
+                    "Trusted",
+                    "",
                 ] {
                     kit::th(ui, h);
                 }
                 ui.end_row();
-                for r in inv.repos.iter().filter(|r| {
-                    f.is_empty()
-                        || r.path.to_lowercase().contains(&f)
-                        || r.name.to_lowercase().contains(&f)
-                }) {
-                    match r.link() {
-                        Some(_) => {
-                            if kit::link(ui, &format!("{}/{} ↗", r.owner, r.name), p.cyan)
-                                .on_hover_text("Open in Repos")
-                                .clicked()
-                            {
-                                model.go(
-                                    crate::Screen::Repos,
-                                    Some(format!("{}/{}", r.owner, r.name)),
-                                );
-                            }
-                        }
-                        None => {
-                            ui.label(RichText::new("(no remote)").color(p.muted));
-                        }
-                    }
-                    ui.label(kit::mono(&r.path, 12.0, p.muted));
-                    ui.label(kit::mono(or_dash(&r.branch), 12.0, p.text));
-                    let dirty = r.git.as_ref().is_some_and(|g| g.dirty);
-                    ui.label(if r.git.is_none() {
-                        RichText::new("-").color(p.muted)
-                    } else if dirty {
-                        RichText::new("! dirty").color(p.amber)
-                    } else {
-                        RichText::new("✓ clean").color(p.green)
-                    });
-                    ui.label(if r.trusted { "✓" } else { "✗" });
-                    let on = r.agents.iter().filter(|t| t.on).count();
-                    if kit::link(ui, &on.to_string(), p.cyan)
-                        .on_hover_text("Agents")
-                        .clicked()
-                    {
-                        self.agents_repo = Some(r.path.clone());
-                        self.tab = Tab::Agents;
-                    }
-                    ui.label(r.detections.scans.join(" "));
-                    ui.horizontal(|ui| {
-                        if r.trusted {
-                            if self.gated(ui, g, "repo_untrust", icons::PROHIBIT, "Untrust") {
-                                self.request(model, "repo_untrust", &[("path", &r.path)]);
-                            }
-                        } else if self.gated(ui, g, "repo_trust", icons::SHIELD_CHECK, "Trust") {
-                            self.request(model, "repo_trust", &[("path", &r.path)]);
-                        }
-                        let stale: Vec<String> = inv
-                            .worktrees
-                            .iter()
-                            .filter(|w| w.stale && worktree_of(w, r))
-                            .map(|w| w.path.clone())
-                            .collect();
-                        ui.menu_button(icons::DOTS_THREE, |ui| {
-                            if !stale.is_empty()
-                                && self.gated(
-                                    ui,
-                                    g,
-                                    "worktree_drop",
-                                    icons::TRASH,
-                                    &format!("Drop stale worktrees ({})", stale.len()),
-                                )
-                            {
-                                for w in &stale {
-                                    self.request(model, "worktree_drop", &[("path", w)]);
-                                }
-                                ui.close();
-                            }
-                            if kit::ghost_button(
-                                ui,
-                                &icons::label(icons::TERMINAL_WINDOW, "Sessions here"),
-                            )
-                            .clicked()
-                            {
-                                self.session_cwd = Some(r.path.clone());
-                                self.tab = Tab::Sessions;
-                                ui.close();
-                            }
-                            let off = view
-                                .node
-                                .as_ref()
-                                .and_then(|n| dispatch_off(&n.host, n.revoked_at.is_some(), g));
-                            let here = icons::label(icons::PLAY, "Dispatch here");
-                            if ui
-                                .add_enabled_ui(off.is_none(), |ui| kit::ghost_button(ui, &here))
-                                .inner
-                                .on_disabled_hover_text(off.unwrap_or_default())
-                                .clicked()
-                            {
-                                self.dispatch = Some(r.path.clone());
-                                ui.close();
-                            }
-                        });
-                    });
+                for (path, (b, rd)) in &shown {
+                    self.repo_row(ui, model, view, g, &inv, path, *b, *rd, ready.is_some());
                     ui.end_row();
                 }
             });
-        if inv.repos.is_empty() {
+        if shown.is_empty() {
             kit::empty(ui, icons::GIT_BRANCH, "No repos");
         }
+        let sel = self.repo_sel.clone().and_then(|s| {
+            shown
+                .iter()
+                .find(|(p, _)| **p == s)
+                .and_then(|(_, (_, r))| *r)
+        });
+        if let Some(r) = sel {
+            ui.add_space(10.0);
+            self.repo_inspector(ui, r);
+        }
+    }
+
+    /// "Scanned N repositories under R roots · 3m ago · took 2.1s  Rescan".
+    fn scan_line(&mut self, ui: &mut egui::Ui, model: &Model, r: &NodeReadiness) {
+        let p = palette(ui.ctx());
+        let now = kls_store::now_ms();
+        ui.horizontal_wrapped(|ui| {
+            let roots: Vec<String> = serde_json::from_str(&r.host.roots_json).unwrap_or_default();
+            let mut say = format!("Scanned {} repositories", r.repos.len());
+            if !roots.is_empty() {
+                say.push_str(&format!(" under {}", roots.join(", ")));
+            }
+            if r.host.last_report_at > 0 {
+                say.push_str(&format!(" · {}", fmt::ago(now, r.host.last_report_at)));
+            }
+            if let Some(run) = &r.last_run {
+                if run.finished_at > run.started_at {
+                    let s = (run.finished_at - run.started_at) as f64 / 1000.0;
+                    say.push_str(&format!(" · took {s:.1}s"));
+                }
+                if !run.complete {
+                    say.push_str(" · incomplete");
+                }
+            }
+            ui.label(RichText::new(icons::label(icons::LIST_CHECKS, &say)).color(p.muted));
+            if let Some(run) = r.last_run.as_ref().filter(|r| !r.error.is_empty()) {
+                ui.label(RichText::new(icons::label(icons::WARNING, &run.error)).color(p.amber));
+            }
+            if kit::ghost_button(ui, &icons::label(icons::ARROW_CLOCKWISE, "Rescan"))
+                .on_hover_text("Scan this machine's repositories again")
+                .clicked()
+            {
+                let (key, local) = (r.machine_key.clone(), r.local);
+                model.act(move |m| async move {
+                    if local {
+                        let r = kls_readiness::scan_local(m.core(), "owner", None).await?;
+                        return Ok(Some(Notice::Info(format!(
+                            "Scanned {} repositories: {} open",
+                            r.repos, r.counts.open
+                        ))));
+                    }
+                    kls_readiness::request_rescan(m.core(), &key, &[], false, "owner").await?;
+                    Ok(Some(Notice::Info("Rescan requested".into())))
+                });
+            }
+            if kit::ghost_button(ui, &icons::label(icons::FOLDER_SIMPLE, "Scan roots…"))
+                .on_hover_text("Where readiness looks for repositories")
+                .clicked()
+            {
+                model.go(crate::Screen::Readiness, Some("machines".into()));
+            }
+            let open = r.machine_actions.len();
+            if open > 0 {
+                kit::chip(
+                    ui,
+                    &icons::label(icons::WARNING, &format!("{open} machine actions")),
+                    p.amber,
+                );
+            }
+        });
+        ui.add_space(6.0);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn repo_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        model: &Model,
+        view: &HostView,
+        g: &Gates,
+        inv: &Inventory,
+        path: &str,
+        b: Option<&hosts::HostRepo>,
+        rd: Option<&RepoReadiness>,
+        scanned: bool,
+    ) {
+        let p = palette(ui.ctx());
+        // Repo: belai's forge link, else the scanned upstream, else the dir.
+        let up = rd.and_then(|r| r.upstream.as_ref());
+        match b.and_then(|r| r.link().map(|_| r)) {
+            Some(r) => {
+                if kit::link(ui, &format!("{}/{} ↗", r.owner, r.name), p.cyan)
+                    .on_hover_text("Open in Repos")
+                    .clicked()
+                {
+                    model.go(
+                        crate::Screen::Repos,
+                        Some(format!("{}/{}", r.owner, r.name)),
+                    );
+                }
+            }
+            None => match up.filter(|u| u.on_forge()) {
+                Some(u) => {
+                    ui.label(format!("{}/{}", u.owner, u.repo));
+                }
+                None => {
+                    let dir = path.rsplit(['/', '\\']).next().unwrap_or(path);
+                    ui.label(dir);
+                }
+            },
+        }
+        ui.label(kit::mono(path, 12.0, p.muted));
+        match up {
+            Some(u) if !u.forge.is_empty() => {
+                ui.label(format!("{} · {}", u.forge, u.host))
+                    .on_hover_text(format!("{} {}", u.name, u.url));
+            }
+            Some(u) => {
+                ui.label(kit::mono(&u.url, 12.0, p.text))
+                    .on_hover_text(format!("{}: no known forge", u.name));
+            }
+            None if rd.is_some() => {
+                ui.label(RichText::new("no remote").color(p.muted));
+            }
+            None => {
+                ui.label(RichText::new("not scanned").color(p.muted));
+            }
+        }
+        let branch = rd
+            .map(|r| r.branch.as_str())
+            .or(b.map(|r| r.branch.as_str()))
+            .unwrap_or("");
+        let dirty =
+            rd.is_some_and(|r| r.dirty) || b.and_then(|r| r.git.as_ref()).is_some_and(|g| g.dirty);
+        ui.horizontal(|ui| {
+            ui.label(kit::mono(
+                if branch.is_empty() {
+                    "detached"
+                } else {
+                    branch
+                },
+                12.0,
+                p.text,
+            ));
+            if dirty {
+                ui.label(RichText::new("!").color(p.amber))
+                    .on_hover_text("Uncommitted changes");
+            }
+        });
+        match rd {
+            Some(r) if r.signing_key.is_empty() => {
+                ui.label(RichText::new("none").color(p.amber));
+            }
+            Some(r) => {
+                ui.label(kit::mono(&r.signing_key, 12.0, p.text));
+            }
+            None => {
+                ui.label(
+                    RichText::new(if scanned { "not scanned" } else { "no scan" }).color(p.muted),
+                );
+            }
+        }
+        match rd {
+            Some(r) => {
+                let word = |e: kls_readiness::node::Enforced| {
+                    if e.on() {
+                        format!("✓ {}", e.word())
+                    } else {
+                        "✗".into()
+                    }
+                };
+                let c = if r.commit_signing.on() {
+                    p.green
+                } else {
+                    p.amber
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "commit {} · tag {}",
+                        word(r.commit_signing),
+                        word(r.tag_signing)
+                    ))
+                    .color(c),
+                )
+                .on_hover_text(
+                    "commit.gpgsign and tag.gpgsign, and the config scope that sets each",
+                );
+            }
+            None => {
+                ui.label("");
+            }
+        }
+        match rd {
+            Some(r) => {
+                let open = r.actions.len();
+                let (txt, c) = if open == 0 {
+                    ("✓ ready".to_string(), p.green)
+                } else {
+                    (format!("▲ {open} open"), p.amber)
+                };
+                let sel = self.repo_sel.as_deref() == Some(path);
+                if ui
+                    .selectable_label(sel, RichText::new(txt).color(c))
+                    .on_hover_text("Show this repository's checks")
+                    .clicked()
+                {
+                    self.repo_sel = if sel { None } else { Some(path.to_string()) };
+                }
+            }
+            None => {
+                ui.label("");
+            }
+        }
+        match b {
+            Some(r) => {
+                ui.label(if r.trusted { "✓" } else { "✗" });
+            }
+            None => {
+                ui.label(RichText::new("not offered").color(p.muted))
+                    .on_hover_text("belai does not offer this directory");
+            }
+        }
+        ui.horizontal(|ui| {
+            let Some(r) = b else {
+                if g.state("repo_trust") != GateState::Hidden
+                    && self.gated(ui, g, "repo_trust", icons::SHIELD_CHECK, "Trust")
+                {
+                    self.request(model, "repo_trust", &[("path", path)]);
+                }
+                return;
+            };
+            if r.trusted {
+                if self.gated(ui, g, "repo_untrust", icons::PROHIBIT, "Untrust") {
+                    self.request(model, "repo_untrust", &[("path", &r.path)]);
+                }
+            } else if self.gated(ui, g, "repo_trust", icons::SHIELD_CHECK, "Trust") {
+                self.request(model, "repo_trust", &[("path", &r.path)]);
+            }
+            let stale: Vec<String> = inv
+                .worktrees
+                .iter()
+                .filter(|w| w.stale && worktree_of(w, r))
+                .map(|w| w.path.clone())
+                .collect();
+            ui.menu_button(icons::DOTS_THREE, |ui| {
+                let on = r.agents.iter().filter(|t| t.on).count();
+                if kit::ghost_button(ui, &icons::label(icons::ROBOT, &format!("Agents ({on})")))
+                    .clicked()
+                {
+                    self.agents_repo = Some(r.path.clone());
+                    self.tab = Tab::Agents;
+                    ui.close();
+                }
+                if !stale.is_empty()
+                    && self.gated(
+                        ui,
+                        g,
+                        "worktree_drop",
+                        icons::TRASH,
+                        &format!("Drop stale worktrees ({})", stale.len()),
+                    )
+                {
+                    for w in &stale {
+                        self.request(model, "worktree_drop", &[("path", w)]);
+                    }
+                    ui.close();
+                }
+                if kit::ghost_button(ui, &icons::label(icons::TERMINAL_WINDOW, "Sessions here"))
+                    .clicked()
+                {
+                    self.session_cwd = Some(r.path.clone());
+                    self.tab = Tab::Sessions;
+                    ui.close();
+                }
+                let off = view
+                    .node
+                    .as_ref()
+                    .and_then(|n| dispatch_off(&n.host, n.revoked_at.is_some(), g));
+                let here = icons::label(icons::PLAY, "Dispatch here");
+                if ui
+                    .add_enabled_ui(off.is_none(), |ui| kit::ghost_button(ui, &here))
+                    .inner
+                    .on_disabled_hover_text(off.unwrap_or_default())
+                    .clicked()
+                {
+                    self.dispatch = Some(r.path.clone());
+                    ui.close();
+                }
+            });
+        });
+    }
+
+    /// The selected repository's open readiness actions, with their remedies.
+    fn repo_inspector(&mut self, ui: &mut egui::Ui, r: &RepoReadiness) {
+        let p = palette(ui.ctx());
+        kit::section(
+            ui,
+            icons::LIST_CHECKS,
+            &format!("Readiness · {}", r.path),
+            true,
+            |ui| {
+                if kit::ghost_button(ui, icons::X)
+                    .on_hover_text("Close")
+                    .clicked()
+                {
+                    self.repo_sel = None;
+                }
+            },
+            |ui| {
+                if r.actions.is_empty() {
+                    ui.label(RichText::new("✓ No open actions for this repository").color(p.green));
+                }
+                if !r.tag_signing.on() {
+                    ui.label(
+                        RichText::new("▲ Tags are not signed by config (tag.gpgsign is off)")
+                            .color(p.amber),
+                    );
+                }
+                for a in &r.actions {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        kit::tag(ui, &a.severity);
+                        ui.label(RichText::new(&a.title).strong());
+                        ui.label(kit::mono(&a.rule_id, 11.0, p.muted));
+                    });
+                    if !a.subject.is_empty() {
+                        ui.label(RichText::new(&a.subject).color(p.muted));
+                    }
+                    let remedies: Vec<kls_readiness::model::Remedy> =
+                        serde_json::from_str(&a.remedies_json).unwrap_or_default();
+                    for m in remedies {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(icons::label(icons::ARROW_RIGHT, &m.label));
+                            if !m.command.is_empty() {
+                                ui.label(kit::mono(&m.command, 12.0, p.text));
+                                if kit::ghost_button(ui, icons::COPY)
+                                    .on_hover_text("Copy")
+                                    .clicked()
+                                {
+                                    ui.ctx().copy_text(m.command.clone());
+                                }
+                            }
+                            if !m.url.is_empty() && kit::link(ui, "Open ↗", p.cyan).clicked() {
+                                ui.ctx().open_url(egui::OpenUrl::new_tab(&m.url));
+                            }
+                        });
+                    }
+                }
+            },
+        );
     }
 
     fn clone_dialog(&mut self, ctx: &egui::Context, model: &Model) {
@@ -2240,11 +2752,9 @@ impl HostScreen {
 
     fn agents(&mut self, ui: &mut egui::Ui, model: &Model, view: &HostView, g: &Gates) {
         let p = palette(ui.ctx());
-        let inv = view
-            .inventory
-            .as_ref()
-            .map(|(_, i)| i.clone())
-            .unwrap_or_default();
+        let Some(inv) = inventory_or_state(ui, view) else {
+            return;
+        };
         if self.agents_repo.is_none() {
             self.agents_repo = inv.repos.first().map(|r| r.path.clone());
         }
@@ -2667,11 +3177,7 @@ impl HostScreen {
         g: &Gates,
     ) {
         let p = palette(ui.ctx());
-        let inv = view
-            .inventory
-            .as_ref()
-            .map(|(_, i)| i.clone())
-            .unwrap_or_default();
+        let inv = inventory_or_card(ui, view);
         let lib = &view.library;
         let caps = &node.host.capabilities;
         let ok = |kind: &str| -> Result<(), &'static str> {
@@ -2941,11 +3447,9 @@ impl HostScreen {
     // ---- config ------------------------------------------------------------------------------
 
     fn config(&mut self, ui: &mut egui::Ui, model: &Model, view: &HostView, g: &Gates) {
-        let inv = view
-            .inventory
-            .as_ref()
-            .map(|(_, i)| i.clone())
-            .unwrap_or_default();
+        let Some(inv) = inventory_or_state(ui, view) else {
+            return;
+        };
         let mut scopes = vec![(None, "Global".to_string())];
         scopes.extend(
             inv.repos
@@ -3156,7 +3660,7 @@ impl HostScreen {
 
     /// Relaunch with new flags: belai rc drains, then re-execs with the
     /// flags changed here. The host's dry run is the preview to confirm.
-    fn relaunch_dialog(&mut self, ctx: &egui::Context, model: &Model, g: &Gates) {
+    fn relaunch_dialog(&mut self, ctx: &egui::Context, model: &Model, g: &Gates, host: &str) {
         let Some(mut f) = self.relaunch.take() else {
             return;
         };
@@ -3165,11 +3669,42 @@ impl HostScreen {
             .width(520.0)
             .show(ctx, |d| {
                 d.body(|ui| {
+                    let p = palette(ui.ctx());
                     ui.label(
                         "belai rc stops taking work, waits for its sessions and workers, then \
-                         restarts with these flags. They last until it is next started by hand \
-                         or by a service.",
+                         restarts with these flags.",
                     );
+                    let now = if f.saved.is_empty() {
+                        "as typed when rc was started".to_string()
+                    } else {
+                        f.saved
+                            .iter()
+                            .map(|(k, v)| format!("{k}={v}"))
+                            .collect::<Vec<_>>()
+                            .join(" · ")
+                    };
+                    ui.label(
+                        RichText::new(format!("Startup flags now: {now}"))
+                            .small()
+                            .color(p.muted),
+                    );
+                    if f.keeps {
+                        Field::new("Start with these flags from now on")
+                            .help(format!(
+                                "Saved in Keleustes and on {host}. A start by hand, at login or \
+                                 by Keleustes uses them. Flags typed on rc's command line win."
+                            ))
+                            .check(ui, &mut f.keep);
+                    } else {
+                        ui.label(
+                            RichText::new(format!(
+                                "belai on {host} keeps these flags until it is next started. \
+                                 A newer belai keeps them for every start."
+                            ))
+                            .small()
+                            .color(p.muted),
+                        );
+                    }
                     let (fl, was) = (&mut f.flags, &f.was);
                     Field::new("--web-controls")
                         .help("Sessions take mode, model and switch changes from Keleustes. A workflow that tests on this host needs it.")
@@ -3474,11 +4009,7 @@ impl HostScreen {
             .iter()
             .find(|x| Some(&x.id) == self.plan_sel.as_ref())
             .cloned();
-        let inv = view
-            .inventory
-            .as_ref()
-            .map(|(_, i)| i.clone())
-            .unwrap_or_default();
+        let inv = inventory_or_card(ui, view);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().interact_size.y = field::HEIGHT;
             let plans: Vec<(Option<String>, &str)> = view
@@ -3917,11 +4448,7 @@ impl HostScreen {
     ) {
         let p = palette(ui.ctx());
         let now = kls_store::now_ms();
-        let inv = view
-            .inventory
-            .as_ref()
-            .map(|(_, i)| i.clone())
-            .unwrap_or_default();
+        let inv = inventory_or_card(ui, view);
         kit::section(
             ui,
             icons::LIST_CHECKS,
@@ -4341,6 +4868,26 @@ fn product_name(id: &str) -> &'static str {
     }
 }
 
+/// The products a node of this kind can have: a broker is its own product.
+fn products_of(kind: &str) -> &'static [&'static str] {
+    if kind == "broker" {
+        &[hosts::BROKER_PRODUCT]
+    } else {
+        &hosts::PRODUCTS
+    }
+}
+
+/// A product's state and version in words: never a bare dash.
+fn product_word(reported: bool, st: Option<&hosts::ProductStatus>) -> (&str, &str) {
+    match st {
+        None if reported => ("not reported", ""),
+        None => ("no report yet", ""),
+        Some(s) if s.state.is_empty() => ("not reported", s.version.as_str()),
+        Some(s) if s.state == "absent" => ("not installed", ""),
+        Some(s) => (s.state.as_str(), s.version.as_str()),
+    }
+}
+
 fn product_icon(id: &str) -> &'static str {
     match id {
         "cli" => icons::TERMINAL,
@@ -4380,7 +4927,8 @@ fn auth_mode(s: &hosts::ProductStatus) -> String {
             s.mode,
             if s.running { "running" } else { "stopped" }
         ),
-        _ => "-".into(),
+        "sensor" => "mode not reported".into(),
+        _ => "no sign-in".into(),
     }
 }
 
@@ -4389,9 +4937,62 @@ fn state_color(p: &crate::theme::Palette, state: &str) -> egui::Color32 {
         "active" | "configured" | "installed" | "ok" | "done" | "accepted" => p.green,
         "degraded" | "warn" | "needs_human" | "running" | "queued" => p.amber,
         "error" | "failed" | "refused" => p.red,
-        "absent" | "unsupported" | "skip" | "cancelled" | "-" | "" => p.muted,
+        "absent" | "unsupported" | "skip" | "cancelled" | "-" | "" | "not reported"
+        | "not installed" | "no report yet" => p.muted,
         s => kit::status_color(p, s),
     }
+}
+
+/// The host's inventory, or (drawn in its place) why there is none: waiting
+/// for the first report, or not reporting and why (board 7).
+fn inventory_or_state(ui: &mut egui::Ui, view: &HostView) -> Option<Inventory> {
+    if let Some((_, i)) = &view.inventory {
+        return Some(i.clone());
+    }
+    report_card(ui, view);
+    None
+}
+
+/// The inventory for a tab that also shows other facts: a missing report
+/// gets its card above them, and the tab reads an empty inventory.
+fn inventory_or_card(ui: &mut egui::Ui, view: &HostView) -> Inventory {
+    let inv = inventory_or_state(ui, view);
+    if inv.is_none() {
+        ui.add_space(10.0);
+    }
+    inv.unwrap_or_default()
+}
+
+fn report_card(ui: &mut egui::Ui, view: &HostView) {
+    let p = palette(ui.ctx());
+    let now = kls_store::now_ms();
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        match view.report_state(now) {
+            hosts::ReportState::Reported(_) => {}
+            hosts::ReportState::Waiting { since } => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("Waiting for the first report").strong());
+                });
+                ui.label(
+                    RichText::new(format!(
+                        "Joined {}. A host reports within a minute of linking.",
+                        fmt::ago(now, since)
+                    ))
+                    .color(p.muted),
+                );
+            }
+            hosts::ReportState::NotReporting(why) => {
+                ui.label(
+                    RichText::new(icons::label(icons::WARNING, "Not reported"))
+                        .strong()
+                        .color(p.amber),
+                );
+                ui.label(RichText::new(why).color(p.muted));
+            }
+        }
+    });
 }
 
 fn status_line(ui: &mut egui::Ui, ok: bool, text: &str) {
@@ -4639,12 +5240,35 @@ mod tests {
                 ("max_workers", "6".to_string()),
             ]
         );
+        // An rc that keeps no flags is never sent `persist`.
+        f.keep = false;
+        assert_eq!(f.params().len(), 4);
+        f.keeps = true;
+        assert_eq!(f.params().last(), Some(&("persist", "false".to_string())));
+        f.keep = true;
+        assert_eq!(f.params().len(), 4);
         f.flags.web_controls = false;
         f.flags.guardrails_off = true;
         assert_eq!(f.problem(), Some("Guardrails off needs web controls"));
         f.flags.guardrails_off = false;
         f.flags.max = "lots".into();
         assert_eq!(f.problem(), Some("Caps take whole numbers"));
+    }
+
+    #[test]
+    fn a_broker_gets_only_the_tabs_it_reports() {
+        assert_eq!(Tab::for_kind("node"), &Tab::ALL);
+        let b = Tab::for_kind("broker");
+        assert_eq!(b.first(), Some(&Tab::Overview));
+        assert!(b.contains(&Tab::Products) && b.contains(&Tab::Audit));
+        assert!(!b.contains(&Tab::Repos) && !b.contains(&Tab::Sessions));
+        assert_eq!(products_of("broker"), &[hosts::BROKER_PRODUCT]);
+        assert_eq!(product_word(true, None).0, "not reported");
+        let absent = hosts::ProductStatus {
+            state: "absent".into(),
+            ..Default::default()
+        };
+        assert_eq!(product_word(true, Some(&absent)).0, "not installed");
     }
 
     #[test]

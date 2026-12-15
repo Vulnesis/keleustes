@@ -228,6 +228,12 @@ message RcGates {
   bool allow_guardrails_off = 4;
   bool no_clone = 5;
   bool allow_private_cidr = 6;
+  // The flags a relaunch saved for rc's next start (rc-flags.json), by
+  // rc_restart param name. Flags on rc's own command line win over these.
+  map<string, string> saved_flags = 7;
+  // This rc saves a relaunch's flags for its next start, and takes
+  // rc_restart's persist param ("false": this relaunch only).
+  bool keeps_flags = 8;
 }
 
 message DiskUsage {

@@ -157,6 +157,23 @@ impl kls_core::belai::bootstrap::JoinMinter for crate::Hub {
             .await?;
         Ok((m.id, m.token))
     }
+    async fn mint_rejoin(
+        &self,
+        label: &str,
+        kind: &str,
+        node_id: &str,
+    ) -> Result<(String, String)> {
+        let m = self
+            .mint_token_full(
+                label,
+                BOOTSTRAP_TTL_MS,
+                "keleustes:bootstrap",
+                kind,
+                Some(node_id),
+            )
+            .await?;
+        Ok((m.id, m.token))
+    }
 }
 
 #[cfg(test)]

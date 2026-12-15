@@ -1336,3 +1336,49 @@ async fn an_update_names_a_known_component_and_a_stable_release() {
         );
     }
 }
+
+#[test]
+fn report_state_says_why_a_node_has_no_inventory() {
+    let node = |kind: &str, seen: Option<i64>| kls_store::Node {
+        id: "n".into(),
+        name: "n".into(),
+        host: Default::default(),
+        cert_serial: String::new(),
+        created_at: 1_000,
+        last_seen_at: seen,
+        revoked_at: None,
+        revoked_reason: None,
+        node_seq: 0,
+        server_acked: 0,
+        kind: kind.into(),
+    };
+    let late = 1_000 + REPORT_WAIT_MS + 1;
+    let mut v = HostView {
+        node: Some(node("node", None)),
+        ..Default::default()
+    };
+    assert_eq!(v.report_state(2_000), ReportState::Waiting { since: 1_000 });
+    assert!(
+        matches!(v.report_state(late), ReportState::NotReporting(w) if w.contains("not connected"))
+    );
+    v.node = Some(node("node", Some(late)));
+    assert!(matches!(v.report_state(late), ReportState::NotReporting(w) if w.contains("offline")));
+    v.online = true;
+    assert_eq!(v.report_state(2_000), ReportState::Waiting { since: 1_000 });
+    assert!(
+        matches!(v.report_state(late), ReportState::NotReporting(w) if w.contains("connect serve"))
+    );
+    v.node = Some(node("broker", Some(late)));
+    assert!(
+        matches!(v.report_state(late), ReportState::NotReporting(w) if w.contains("kls-broker"))
+    );
+    v.inventory = Some((7, Inventory::default()));
+    assert_eq!(v.report_state(late), ReportState::Reported(7));
+    let mut gone = node("node", Some(late));
+    gone.revoked_at = Some(late);
+    v = HostView {
+        node: Some(gone),
+        ..Default::default()
+    };
+    assert!(matches!(v.report_state(late), ReportState::NotReporting(w) if w.contains("revoked")));
+}

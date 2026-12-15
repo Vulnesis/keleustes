@@ -459,6 +459,13 @@ pub fn inventory_of(i: pb::HostInventory) -> hosts::Inventory {
             allow_guardrails_off: g.allow_guardrails_off,
             no_clone: g.no_clone,
             allow_private_cidr: g.allow_private_cidr,
+            saved_flags: g
+                .saved_flags
+                .into_iter()
+                .take(32)
+                .map(|(k, v)| (cap(k, 64), cap(v, 256)))
+                .collect(),
+            keeps_flags: g.keeps_flags,
         },
         disk: hosts::DiskUsage {
             sessions: d.sessions,

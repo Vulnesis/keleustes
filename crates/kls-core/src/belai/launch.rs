@@ -78,6 +78,36 @@ impl RcOptions {
         }
     }
 
+    /// Takes the flags an rc_restart set (its relaunch parameters, as
+    /// belai names them), so the next start of belai uses them too.
+    /// Parameters that are not flags (`force_after_s`, `persist`) are
+    /// ignored. True when anything changed.
+    pub fn apply_relaunch(&mut self, params: &std::collections::BTreeMap<String, String>) -> bool {
+        let before = self.clone();
+        let num = |v: &String| v.trim().parse::<u32>().ok();
+        for (k, v) in params {
+            let on = v.trim() == "true";
+            match k.as_str() {
+                "web_controls" => self.web_controls = on,
+                "web_allow_guardrails_off" => self.web_guardrails_off = on,
+                "web_project_settings" => self.web_project_settings = on,
+                "web_shell" => self.web_shell = on,
+                "no_clone" => self.no_clone = on,
+                "max" => self.max = num(v).or(self.max),
+                "max_workers" => self.max_workers = num(v).or(self.max_workers),
+                "factory_reserved_workers" => {
+                    self.reserved_workers = num(v).or(self.reserved_workers)
+                }
+                // belai takes seconds; the option is minutes, rounded up.
+                "idle_s" => {
+                    self.idle_minutes = num(v).map(|s| s.div_ceil(60).max(1)).or(self.idle_minutes)
+                }
+                _ => {}
+            }
+        }
+        *self != before
+    }
+
     /// The flags after `belai rc`, without `--detach`. A switch whose parent
     /// is off is left out.
     pub fn args(&self) -> Vec<String> {
@@ -893,6 +923,39 @@ mod tests {
             )
         );
         assert!(!d.path().join("pwned").exists());
+    }
+
+    #[test]
+    fn a_relaunch_becomes_the_next_starts_flags() {
+        let mut o = RcOptions {
+            dirs: vec!["/w".into()],
+            max: Some(4),
+            ..RcOptions::this_host()
+        };
+        let p: std::collections::BTreeMap<String, String> = [
+            ("force_after_s", "300"),
+            ("web_controls", "true"),
+            ("web_shell", "true"),
+            ("max", "8"),
+            ("idle_s", "90"),
+            ("persist", "true"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        assert!(o.apply_relaunch(&p));
+        assert!(o.web_controls && o.web_shell);
+        assert_eq!((o.max, o.idle_minutes), (Some(8), Some(2)));
+        assert_eq!(o.dirs, ["/w"], "what the relaunch did not name stays");
+        let args = o.args().join(" ");
+        assert!(
+            args.contains("--max 8") && args.contains("--web-shell"),
+            "{args}"
+        );
+        assert!(!o.apply_relaunch(&p), "a second time changes nothing");
+        let off = [("web_shell".to_string(), "false".to_string())].into();
+        assert!(o.apply_relaunch(&off));
+        assert!(!o.web_shell);
     }
 
     #[test]

@@ -638,6 +638,22 @@ pub trait JoinMinter: Send + Sync {
     async fn mint_join(&self, label: &str) -> Result<(String, String)>;
     /// The same for a model broker on this machine.
     async fn mint_broker_join(&self, label: &str) -> Result<(String, String)>;
+    /// A token that takes the revoked node `node_id` of `kind` ("node" or
+    /// "broker") back under its own id. A minter that cannot do that mints
+    /// a plain join, which makes a new node.
+    async fn mint_rejoin(
+        &self,
+        label: &str,
+        kind: &str,
+        node_id: &str,
+    ) -> Result<(String, String)> {
+        let _ = node_id;
+        if kind == "broker" {
+            self.mint_broker_join(label).await
+        } else {
+            self.mint_join(label).await
+        }
+    }
 }
 
 fn path_of(sys: &dyn Sys, env: &Env, tool: Tool) -> Option<PathBuf> {
@@ -930,6 +946,35 @@ pub async fn saved_options(core: &Core) -> Option<RcOptions> {
     serde_json::from_str(&raw)
         .inspect_err(|e| tracing::warn!("{}: {e}", keys::RC_OPTIONS))
         .ok()
+}
+
+/// A relaunch of the belai on this machine (`node_id`) finished: unless it
+/// asked to last only this run (`persist=false`), its flags are kept for
+/// the next start of Keleustes or of this machine. Nothing for any other
+/// node: belai there keeps its own (`rc-flags.json`).
+pub async fn keep_relaunch(
+    core: &Core,
+    node_id: &str,
+    params: &std::collections::BTreeMap<String, String>,
+) -> Result<bool> {
+    if params.get("persist").map(String::as_str) == Some("false") {
+        return Ok(false);
+    }
+    let here = status().node_id;
+    if here.is_empty() || here != node_id {
+        return Ok(false);
+    }
+    let mut opts = saved_options(core)
+        .await
+        .unwrap_or_else(RcOptions::this_host);
+    if !opts.apply_relaunch(params) {
+        return Ok(false);
+    }
+    core.store()
+        .set_setting(keys::RC_OPTIONS, &serde_json::to_string(&opts)?)
+        .await?;
+    tracing::info!(%node_id, "relaunch flags kept for the next start of belai here");
+    Ok(true)
 }
 
 /// Asks whether belai rc runs on this machine and changes nothing.
@@ -1288,7 +1333,17 @@ async fn start_rc(
                 s.phase = Phase::Connecting;
                 s.message = "Joining belai on this machine…".into();
             });
-            let (token_id, token) = match minter.mint_join(&label).await {
+            // A revoked belai comes back as the node it was, if that node
+            // is still on record.
+            let minted = match &here {
+                Profile::Revoked { node_id }
+                    if core.store().node(node_id).await.ok().flatten().is_some() =>
+                {
+                    minter.mint_rejoin(&label, "node", node_id).await
+                }
+                _ => minter.mint_join(&label).await,
+            };
+            let (token_id, token) = match minted {
                 Ok(t) => t,
                 Err(e) => {
                     fail(
