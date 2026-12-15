@@ -195,6 +195,7 @@ impl Live {
             native: &self.book.native,
             resume: self.begun,
             trusted: self.book.s.trusted,
+            extra: &self.book.s.extra,
         };
         let run = match checked {
             Err(e) => Err(e.to_string()),

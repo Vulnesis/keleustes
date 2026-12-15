@@ -20,6 +20,7 @@ use std::collections::BTreeMap;
 
 /// A2A announce and mandatory acks (Phase 2).
 pub mod announce;
+pub mod options;
 
 pub mod kinds {
     pub const HARNESS_DISPATCHED: &str = "harness.dispatched";
@@ -149,6 +150,9 @@ pub struct HarnessRequest {
     pub actor: String,
     pub run_id: String,
     pub card_id: String,
+    /// The harness's launch options, by key (`options::of`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub options: BTreeMap<String, serde_json::Value>,
 }
 
 /// The harness fields a dispatch carries (Dispatch.harness and friends,
@@ -250,6 +254,20 @@ pub fn plan(
     if key.is_none() {
         km = KeyMode::OwnLogin;
     }
+    // JSON when asked, or when that is the only way it runs there.
+    let json = req.run == "json"
+        || (req.run.is_empty() && !h.runs.is_empty() && h.runs.iter().all(|r| r == "json"));
+    let args = options::args(&h.id, &req.options, json)?;
+    let mut opts: Vec<(String, String)> = Vec::new();
+    if !req.run.is_empty() {
+        opts.push((OPT_HARNESS_RUN.into(), req.run.clone()));
+    }
+    if !args.is_empty() {
+        opts.push((
+            options::OPT_HARNESS_ARGS.into(),
+            serde_json::to_string(&args).unwrap_or_default(),
+        ));
+    }
     let spec = DispatchSpec {
         kind: "session".into(),
         cwd: req.cwd.trim().into(),
@@ -258,10 +276,7 @@ pub fn plan(
         card_id: req.card_id.clone(),
         run_id: req.run_id.clone(),
         vault_providers: key.iter().map(|k| k.provider.clone()).collect(),
-        options: (!req.run.is_empty())
-            .then(|| (OPT_HARNESS_RUN.to_string(), req.run.clone()))
-            .into_iter()
-            .collect(),
+        options: opts.into_iter().collect(),
         ..Default::default()
     };
     let fields = HarnessFields {

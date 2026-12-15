@@ -43,8 +43,10 @@ pub struct Start {
     pub harness: String,
     pub name: String,
     pub how: How,
-    /// The flags of the chosen mode, in a terminal.
+    /// The flags of the chosen mode, in a terminal, and then its options.
     pub flags: Vec<String>,
+    /// The arguments its chosen options add, checked against the catalog.
+    pub extra: Vec<String>,
     pub bin: PathBuf,
     pub pre: Vec<String>,
     pub version: String,

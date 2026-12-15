@@ -75,6 +75,29 @@ prompts are typed into it once it waits for one.
 - **Stop** closes the window with a signal, so it can never answer a question
   that is up.
 
+## Launch options
+
+Each harness has its own launch options, listed in
+`crates/kls-core/src/harness/options.json` by harness id. Claude Code, Codex
+and pi were checked against their `--help` (`conf` H); Gemini CLI against its
+docs (M). A harness that is not listed has no launch options yet.
+
+- An option is a switch, a select, a line of text, a list (separated by
+  spaces, the flag repeated for each), or text or file. Text or file passes
+  the text, or a path on the node with the file flag.
+- A value that starts with `-` is refused, as is a select value not listed,
+  control characters, more than 16 list items or more than 32 arguments in
+  all. An unset, empty or off option adds nothing.
+- An option that would pass a never flag (skip permissions, bypass the
+  sandbox, yolo) is listed as blocked, with the reason. It is shown but cannot
+  be set, and setting it refuses the start.
+- In JSON mode only options marked `json_ok` can be set.
+- The arguments go in the dispatch option `harness_args`, a JSON array. belai
+  passes them with `belai rc-harness -arg`. Keleustes's own runner checks
+  them again: each flag must be one an unblocked option passes, so nothing
+  outside the list reaches the harness, and in a terminal the never flags are
+  checked once more.
+
 ## In both
 
 - Stop and Interrupt reach every command the harness started.

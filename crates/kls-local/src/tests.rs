@@ -209,6 +209,44 @@ async fn a_session_runs_goes_on_and_stops() {
     assert_eq!(s.end_reason, "user_stop");
 }
 
+/// Starts a session with launch options `opts`; the dispatch id or why not.
+async fn with_options(r: &Rig, opts: serde_json::Value) -> Result<String> {
+    let n = r.node().await;
+    let req = HarnessRequest {
+        node_id: n.id.clone(),
+        harness: r.harness.clone(),
+        cwd: r.work.join("repo").display().to_string(),
+        prompt: "say hello".into(),
+        actor: "owner".into(),
+        options: serde_json::from_value(opts).unwrap(),
+        ..Default::default()
+    };
+    r.core
+        .dispatch_harness(&req, &n.host.harnesses, &[], &r.hub)
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn launch_options_reach_the_harness_and_blocked_ones_do_not() {
+    let r = Rig::new().await;
+    let opts = serde_json::json!({
+        "effort": "high",
+        "append_system_prompt": {"text": "Never push to main."},
+    });
+    let d = with_options(&r, opts).await.unwrap();
+    r.session(&d, "idle").await;
+    let args = std::fs::read_to_string(r.work.join("repo/args.log")).unwrap();
+    assert!(
+        args.contains("--effort high --append-system-prompt Never push to main."),
+        "{args}"
+    );
+    let e = with_options(&r, serde_json::json!({"skip_permissions": true}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("never passes"), "{e}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_question_waits_for_the_owner() {
     let r = Rig::new().await;
