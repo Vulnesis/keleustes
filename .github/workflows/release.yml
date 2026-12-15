@@ -95,7 +95,10 @@ jobs:
           - { asset: keleustes-linux-amd64,       runner: '["self-hosted","vulnesis-cf-large"]', container: 'ubuntu:22.04', target: x86_64-unknown-linux-gnu,  protoc: linux-x86_64,      smoke: true }
           - { asset: keleustes-linux-arm64,       runner: '["ubuntu-22.04-arm"]', target: aarch64-unknown-linux-gnu, protoc: linux-aarch_64,    smoke: true }
           - { asset: keleustes-darwin-arm64,      runner: '["macos-latest"]',     target: aarch64-apple-darwin,      protoc: osx-universal_binary, smoke: true }
-          - { asset: keleustes-darwin-amd64,      runner: '["macos-latest"]',     target: x86_64-apple-darwin,       protoc: osx-universal_binary, smoke: false }
+          # Built natively on the Intel pool, so it is smoke-tested too and does
+          # not wait on GitHub's arm64 macOS pool, which turned jobs away for 15
+          # minutes at a time on 2026-12-15 (keleustes #164, #165, #166).
+          - { asset: keleustes-darwin-amd64,      runner: '["macos-15-intel"]',   target: x86_64-apple-darwin,       protoc: osx-universal_binary, smoke: true }
           - { asset: keleustes-windows-amd64.exe, runner: '["windows-latest"]',   target: x86_64-pc-windows-msvc,    protoc: win64,             smoke: true }
     defaults:
       run:
