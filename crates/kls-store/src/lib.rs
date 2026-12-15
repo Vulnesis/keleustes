@@ -1011,6 +1011,7 @@ pub mod candidates;
 pub mod chat;
 pub mod engine;
 pub mod github;
+pub mod handoffs;
 pub mod host;
 pub mod library_accepted;
 pub mod library_fs;

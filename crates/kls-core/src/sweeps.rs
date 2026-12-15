@@ -255,6 +255,7 @@ pub fn start(core: &Core) -> tokio::task::JoinHandle<()> {
                 },
                 _ = delivery.tick() => {
                     delivery_tick(&core).await;
+                    crate::sessions::handoff::sweep(&core).await;
                 }
                 _ = acks.tick() => {
                     ack_tick(&core).await;
@@ -275,6 +276,7 @@ pub fn start(core: &Core) -> tokio::task::JoinHandle<()> {
 }
 
 async fn on_event(core: &Core, ev: &kls_store::Event) {
+    crate::sessions::handoff::on_event(core, ev).await;
     // #33: budget changes go out to running work (belai::budget).
     crate::belai::budget::on_event(core, ev).await;
     if ev.kind == crate::kinds::NODE_OFFLINE {

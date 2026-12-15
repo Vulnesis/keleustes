@@ -99,6 +99,8 @@ struct Detail {
     read_only: bool,
     /// "Migrated from codex"; empty for a session that was not.
     migrated: String,
+    /// What Keleustes applies after start; the person's input waits for it.
+    handoff: Option<kls_core::sessions::handoff::View>,
 }
 
 /// Entries already loaded for the selected session, so a new entry costs
@@ -276,6 +278,8 @@ pub struct Screen {
     /// Continue, Follow and Teleport of native sessions.
     native: NativeActions,
     delete: Option<session_delete::Dialog>,
+    /// The session whose hand-off was last seen still applying.
+    handoff_wait: String,
 }
 
 async fn load_list(core: kls_core::Core, per_host: i64) -> anyhow::Result<ListData> {
@@ -327,7 +331,7 @@ impl Screen {
         let selected: Arc<Mutex<Option<String>>> = Arc::default();
         let cache: Arc<Mutex<EntryCache>> = Arc::default();
         let sel = selected.clone();
-        let detail = Loader::new(model, &["session."], move |core| {
+        let detail = Loader::new(model, &["session.", "handoff."], move |core| {
             let sel = sel.clone();
             let cache = cache.clone();
             async move {
@@ -419,7 +423,11 @@ impl Screen {
                     Some(s) => core.migrated_from(&s.dispatch_id).await?,
                     None => None,
                 };
+                let handoff = kls_core::sessions::handoff::of_session(&core, &id)
+                    .await
+                    .unwrap_or_default();
                 Ok(Detail {
+                    handoff,
                     read_only,
                     migrated: migrated
                         .map(|h| format!("Migrated from {h}"))
@@ -566,6 +574,7 @@ impl Screen {
             per_host,
             native: NativeActions::default(),
             delete: None,
+            handoff_wait: String::new(),
         }
     }
 
@@ -1240,6 +1249,8 @@ impl Screen {
                             _ => {}
                         }
                         let is_harness = kls_core::harness::session_harness(&s).is_some();
+                        let locked =
+                            open && self.handoff_ui(ui, model, &s, detail.handoff.as_ref());
                         if detail.read_only {
                             ui.label(
                                 RichText::new(icons::label(
@@ -1251,7 +1262,10 @@ impl Screen {
                             .on_hover_text(
                                 "It runs in its own harness on the host; this view only mirrors it",
                             );
-                        } else if open && is_harness && accepts.as_ref().is_some_and(|a| a.controls)
+                        } else if open
+                            && !locked
+                            && is_harness
+                            && accepts.as_ref().is_some_and(|a| a.controls)
                         {
                             let allow = match no_terminal(&detail) {
                                 true => Vec::new(),
@@ -1259,7 +1273,7 @@ impl Screen {
                             };
                             super::harness_screen::keys_ui(ui, model, &s.id, &allow);
                             ui.add_space(6.0);
-                        } else if open && accepts.as_ref().is_some_and(|a| a.controls) {
+                        } else if open && !locked && accepts.as_ref().is_some_and(|a| a.controls) {
                             self.controls_ui(ui, model, &s.id, accepts.as_ref().unwrap());
                             let cps = detail
                                 .extras
@@ -1277,7 +1291,7 @@ impl Screen {
                             ui.add_space(6.0);
                         }
                         if open {
-                            if !detail.read_only {
+                            if !detail.read_only && !locked {
                                 let node = node_name(data, &s.node_id);
                                 let files = !without_belai(data, &s);
                                 self.composer_ui(ui, model, &s.id, &node, accepts.as_ref(), files);
@@ -1352,7 +1366,10 @@ impl Screen {
                 });
                 ui.add_space(4.0);
                 match self.tab {
-                    DetailTab::Screen if screen => self.screen_tab(ui, model, data, &s),
+                    DetailTab::Screen if screen => {
+                        let locked = detail.handoff.as_ref().is_some_and(|h| h.locked());
+                        self.screen_tab(ui, model, data, &s, locked)
+                    }
                     DetailTab::A2a if !bare => {
                         let agent = format!("{}:{}", s.node_id, s.id);
                         if self.a2a.as_ref().is_none_or(|p| p.agent_id() != agent) {
@@ -1368,7 +1385,14 @@ impl Screen {
     }
 
     /// A harness session's live terminal (output only) and its allowed keys.
-    fn screen_tab(&mut self, ui: &mut egui::Ui, model: &Model, data: &ListData, s: &Session) {
+    fn screen_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        model: &Model,
+        data: &ListData,
+        s: &Session,
+        locked: bool,
+    ) {
         if self
             .screen_view
             .as_ref()
@@ -1403,11 +1427,87 @@ impl Screen {
                     .map(|x| x.allow_keys.clone())
             })
             .unwrap_or_default();
-        if s.is_open() {
+        if s.is_open() && !locked {
             super::harness_screen::keys_ui(ui, model, &s.id, &allow);
         }
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(100));
+    }
+
+    /// The hand-off banner: what Keleustes is applying before the session
+    /// is the person's, and what became of it. True while their input
+    /// waits. A hand-off seen applying that turns ready says so once.
+    fn handoff_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        model: &Model,
+        s: &Session,
+        h: Option<&kls_core::sessions::handoff::View>,
+    ) -> bool {
+        let Some(h) = h else {
+            return false;
+        };
+        let p = palette(ui.ctx());
+        let locked = h.locked();
+        if locked {
+            self.handoff_wait = s.id.clone();
+        } else if self.handoff_wait == s.id {
+            self.handoff_wait.clear();
+            model.notify(Notice::Info(format!("Ready for you: {}", s.title)));
+        }
+        let missed: Vec<_> = h.notes.iter().filter(|n| n.outcome != "applied").collect();
+        if !locked && missed.is_empty() {
+            return false;
+        }
+        let edge = if locked { p.cyan } else { p.amber };
+        kit::card(ui)
+            .stroke(egui::Stroke::new(1.0, edge))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let head = match h.state.as_str() {
+                    kls_core::sessions::handoff::STARTING => {
+                        "Starting · your input waits until set-up is done".to_string()
+                    }
+                    kls_core::sessions::handoff::APPLYING => format!(
+                        "Applying step {} of {} · {}",
+                        (h.done + 1).min(h.total),
+                        h.total,
+                        h.current
+                    ),
+                    _ => format!(
+                        "Ready for you · {} of {} steps not applied",
+                        missed.len(),
+                        h.total
+                    ),
+                };
+                let icon = if locked {
+                    icons::HOURGLASS
+                } else {
+                    icons::CHECK_CIRCLE
+                };
+                ui.label(
+                    RichText::new(icons::label(icon, &head))
+                        .color(edge)
+                        .strong(),
+                );
+                if locked {
+                    kit::meter(ui, h.done as f32 / h.total.max(1) as f32, edge);
+                }
+                for n in &missed {
+                    ui.label(
+                        RichText::new(format!("{} · {}: {}", n.label, n.outcome, n.detail))
+                            .color(p.muted)
+                            .small(),
+                    );
+                }
+            });
+        ui.add_space(8.0);
+        if locked {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(500));
+        }
+        locked
     }
 
     fn command(&self, model: &Model, session_id: &str, name: &'static str) {

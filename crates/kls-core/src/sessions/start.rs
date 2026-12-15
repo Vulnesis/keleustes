@@ -67,6 +67,9 @@ pub struct StartFields {
     /// [`crate::attachments::store_file`]).
     #[serde(default)]
     pub attachments: Vec<crate::attachments::AttachmentRef>,
+    /// Lines applied after start, before hand-off ([`super::handoff`]).
+    #[serde(default)]
+    pub after_start: String,
 }
 
 fn plain(s: &str, extra: &str, max: usize) -> bool {
@@ -354,6 +357,7 @@ impl StartFields {
 
     /// Checks every set field against what belai takes for `kind`.
     pub fn validate(&self, kind: &str) -> Result<(), String> {
+        super::handoff::steps_of(&self.after_start)?;
         let session = kind == "session";
         let workers = matches!(kind, "worker" | "crew");
         if !session && !workers {
@@ -466,6 +470,7 @@ impl StartFields {
             "dirs": self.dirs, "workspace": self.workspace, "effort": self.effort,
             "gitSync": self.git_sync, "ask": self.ask, "fill": self.fill, "stay": self.stay,
             "stayIdleMaxS": self.stay_idle_max_s,
+            "afterStart": super::handoff::steps_of(&self.after_start).map(|s| s.len()).unwrap_or_default(),
             "clone": self.clone.as_ref().map(|c| format!("{}/{}@{}", c.owner, c.name, c.branch)),
             "mcp": self.mcp.iter().map(|m| format!("{}:{}<-{}", m.server, m.key, m.secret)).collect::<Vec<_>>(),
             "answers": (!self.answers_json.is_empty()).then(|| json!({
@@ -613,6 +618,8 @@ pub async fn dispatch(
         "nodeId": node_id, "kind": kind, "fields": fields.audit_json(),
         "origin": origin, "dispatchId": id,
     });
+    let steps = super::handoff::steps_of(&fields.after_start).unwrap_or_default();
+    super::handoff::arm(core, &id, &steps).await?;
     core.emit(kinds::START_DISPATCHED, &id, &data).await?;
     audit(
         core,
