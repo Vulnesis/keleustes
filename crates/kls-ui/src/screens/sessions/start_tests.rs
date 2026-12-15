@@ -431,3 +431,61 @@ fn a_node_without_belai_gets_a_harness_session() {
     assert!(rows(&["own".into()])[0].usable);
     assert_eq!(rows(&[]), [], "it shows only while it serves");
 }
+
+#[test]
+fn local_models_are_offered_and_pick_their_own_provider() {
+    let node = Node {
+        id: "n1".into(),
+        kind: "node".into(),
+        name: "dakwara".into(),
+        host: kls_store::HostInfo {
+            capabilities: kls_store::Capabilities {
+                remote_control: true,
+                providers: vec!["llama-server".into()],
+                models: vec![kls_store::ProviderModels {
+                    provider: "llama-server".into(),
+                    models: vec!["default".into()],
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        cert_serial: String::new(),
+        created_at: 0,
+        last_seen_at: None,
+        revoked_at: None,
+        revoked_reason: None,
+        node_seq: 0,
+        server_acked: 0,
+    };
+    let data = ListData {
+        nodes: vec![node].into(),
+        online: vec!["n1".into()].into(),
+        ..Default::default()
+    };
+    let local = |provider: &str, model: &str, ready: bool| kls_core::llm::providers::SessionModel {
+        provider: provider.into(),
+        model: model.into(),
+        name: model.into(),
+        node_id: "b1".into(),
+        ready,
+    };
+    let ctx = HarnessCtx {
+        local_models: vec![
+            local("local-nanbeige", "nanbeige4.1-3b", true),
+            local("local-minicpm", "minicpm4.1-8b", false),
+        ],
+        ..Default::default()
+    };
+    let n = on("n1");
+    let f = Facts::new(&n, &data, &ctx);
+    let all = vec!["default", "nanbeige4.1-3b", "minicpm4.1-8b"];
+    assert_eq!(f.models("llama-server"), all, "the host's, then local ones");
+    assert_eq!(f.models(""), all, "host default lists every provider's");
+    assert!(
+        f.local("llama-server", "default").is_none(),
+        "the host's own"
+    );
+    let m = f.local("llama-server", "minicpm4.1-8b").unwrap();
+    assert_eq!((m.provider.as_str(), m.ready), ("local-minicpm", false));
+}
