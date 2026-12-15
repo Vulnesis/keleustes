@@ -531,9 +531,11 @@ impl eframe::App for App {
         };
         let online = snap.online.len();
         let joined = snap.nodes.iter().filter(|n| n.revoked_at.is_none()).count();
+        let in_memory = self.screens.models.loaded_count();
         let count = |s: Screen| -> String {
             match s {
                 Screen::Sessions if live > 0 => live.to_string(),
+                Screen::Models if in_memory > 0 => in_memory.to_string(),
                 Screen::Checkpoints if needs > 0 => needs.to_string(),
                 Screen::Fleet if joined > 0 => format!("{online}/{joined}"),
                 _ => String::new(),
@@ -577,9 +579,13 @@ impl eframe::App for App {
                                 // Fleet opens on its list, whichever node was open.
                                 crate::screens::host::close(ui.ctx());
                                 self.screen = *s;
-                            }
-                            if *s == Screen::Models && self.screen == Screen::Models {
-                                model_steps(ui);
+                                // Local models always opens on what is in memory.
+                                if *s == Screen::Models {
+                                    screens::models::set_step(
+                                        ui.ctx(),
+                                        screens::models::Step::Overview,
+                                    );
+                                }
                             }
                         }
                         ui.add_space(12.0);
@@ -735,51 +741,6 @@ fn nav_row(
         );
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-/// The Local models steps under the Models row: a mono step number and the
-/// step name, the current one in the gold wash.
-fn model_steps(ui: &mut egui::Ui) {
-    let pal = theme::palette(ui.ctx());
-    let current = screens::models::step(ui.ctx());
-    for (i, step) in screens::models::Step::ALL.iter().enumerate() {
-        let active = current == *step;
-        let (rect, resp) =
-            ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
-        let painter = ui.painter_at(rect);
-        if active {
-            painter.rect_filled(rect, kit::RADIUS_NAV, pal.gold_wash);
-        } else if resp.hovered() {
-            painter.rect_filled(rect, kit::RADIUS_NAV, pal.panel2);
-        }
-        let fg = if active {
-            pal.gold_text
-        } else if resp.hovered() {
-            pal.text
-        } else {
-            pal.muted
-        };
-        painter.text(
-            rect.left_center() + egui::vec2(28.0, 0.0),
-            egui::Align2::CENTER_CENTER,
-            (i + 1).to_string(),
-            egui::FontId::monospace(11.0),
-            if active { pal.gold_text } else { pal.muted },
-        );
-        painter.text(
-            rect.left_center() + egui::vec2(42.0, 0.0),
-            egui::Align2::LEFT_CENTER,
-            step.title(),
-            egui::FontId::proportional(13.5),
-            fg,
-        );
-        if resp
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .clicked()
-        {
-            screens::models::set_step(ui.ctx(), *step);
-        }
-    }
 }
 
 #[cfg(test)]

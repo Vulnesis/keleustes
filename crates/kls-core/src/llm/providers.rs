@@ -475,6 +475,9 @@ pub async fn delete(core: &Core, id: &str) -> Result<bool> {
     }
     let gone = core.store().delete_llm_provider(id).await?;
     core.store().delete_provider_run(id).await?;
+    if super::idle::limit(core, id).await? > 0 {
+        super::idle::set_limit(core, id, 0).await?;
+    }
     if let Some(s) = crate::vault::existing_secret(core, &vault_provider(id), &key_env(id)).await? {
         crate::vault::delete_secret(core, &s.id).await?;
     }

@@ -240,6 +240,14 @@ message ModelServer {
   string base_url = 17;
   // 0-100 while loading, when the runtime reports it.
   uint32 load_pct = 18;
+  // Resident memory of the server's process group, bytes (Linux; 0 when
+  // unknown).
+  uint64 mem_bytes = 19;
+  // GPU memory the server's processes hold, bytes (NVIDIA; 0 when unknown).
+  uint64 vram_bytes = 20;
+  // Milliseconds since the server last had a request in flight or queued, or
+  // since it started; 0 while one is.
+  uint64 idle_ms = 21;
 }
 
 message ModelDownload {

@@ -240,8 +240,18 @@ struct Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
+        self.server.stats.touch();
         self.server.stats.in_flight.fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+/// The answer while a model is being unloaded.
+fn unloading() -> Response {
+    oai_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "server_error",
+        "the model is being unloaded",
+    )
 }
 
 async fn forward(
@@ -323,6 +333,9 @@ pub async fn handle(
     if p.sup.draining.load(Ordering::SeqCst) {
         return relaunching();
     }
+    if server.closing.load(Ordering::SeqCst) {
+        return unloading();
+    }
 
     let mode_hdr = h.get(NONCE_MODE).and_then(|v| v.to_str().ok());
     let report = if mode_hdr.is_some() {
@@ -357,6 +370,7 @@ pub async fn handle(
         }
     };
 
+    server.stats.touch();
     server.stats.queued.fetch_add(1, Ordering::Relaxed);
     let permit = tokio::time::timeout(QUEUE_WAIT, server.permits.clone().acquire_owned()).await;
     server.stats.queued.fetch_sub(1, Ordering::Relaxed);
@@ -379,6 +393,9 @@ pub async fn handle(
     // already closed the door on it.
     if p.sup.draining.load(Ordering::SeqCst) {
         return relaunching();
+    }
+    if server.closing.load(Ordering::SeqCst) {
+        return unloading();
     }
 
     let mut rb = p

@@ -47,71 +47,45 @@ fn unlisted<'a>(brokers: &[BrokerView], here: Option<&'a Local>) -> Option<&'a L
     here.filter(|l| l.active && !brokers.iter().any(|b| b.id == l.node_id))
 }
 
+/// Whether the broker's service runs on this machine, so it can be
+/// restarted from here.
+pub(super) fn can_restart(b: &BrokerView, here: Option<&Local>) -> bool {
+    here.is_some_and(|l| l.node_id == b.id && l.active)
+}
+
 impl Screen {
-    fn here(&self) -> Option<Local> {
+    pub(super) fn here(&self) -> Option<Local> {
         self.here.get().and_then(|r| r.ok()).flatten()
     }
 
-    /// "Free all memory", over the list of brokers.
-    pub(super) fn free_all_button(&mut self, ui: &mut egui::Ui, data: &Data) {
-        let busy: Vec<_> = data
-            .brokers
-            .iter()
-            .filter(|b| controls(b, None).0)
-            .map(|b| (b.id.clone(), b.name.clone()))
-            .collect();
-        if busy.len() > 1 && kit::ghost_button(ui, "Free memory on all").clicked() {
-            self.ask = Some(Ask::Free(busy));
-        }
+    /// The controls the Machine panel offers a broker: (free memory, stop,
+    /// start), from what can reach it.
+    pub(super) fn controls(&self, b: &BrokerView) -> (bool, bool, bool) {
+        controls(b, self.here().as_ref())
     }
 
-    pub(super) fn broker_buttons(&mut self, ui: &mut egui::Ui, model: &Model, b: &BrokerView) {
-        let here = self.here();
-        let (free, stop, start) = controls(b, here.as_ref());
-        if free
-            && kit::ghost_button(ui, "Free memory")
-                .on_hover_text("Stop every model on this broker; the broker stays linked")
-                .clicked()
-        {
-            self.ask = Some(Ask::Free(vec![(b.id.clone(), b.name.clone())]));
-        }
-        if stop && kit::danger_button(ui, &icons::label(icons::POWER, "Stop broker")).clicked() {
-            self.ask = Some(Ask::Stop {
-                id: b.id.clone(),
-                name: b.name.clone(),
-            });
-        }
-        if start
-            && let Some(l) = here
-            && kit::ghost_button(ui, &icons::label(icons::PLAY, "Start broker")).clicked()
-        {
-            let again = self.here.kicker();
-            model.act(move |_| async move {
-                let r = power::start_local(l).await;
-                again();
-                r.map(|_| Some(Notice::Info("broker started".into())))
-            });
-        }
+    /// Starts the broker service on this machine.
+    pub(super) fn start_here(&self, model: &Model, l: Local) {
+        let again = self.here.kicker();
+        model.act(move |_| async move {
+            let r = power::start_local(l).await;
+            again();
+            r.map(|_| Some(Notice::Info("broker started".into())))
+        });
     }
 
-    pub(super) fn stop_model_button(
-        &self,
-        ui: &mut egui::Ui,
-        model: &Model,
-        b: &BrokerView,
-        provider: &str,
-    ) {
-        if b.online
-            && kit::ghost_button(ui, &icons::label(icons::STOP, "Stop"))
-                .on_hover_text("Stop this model's server and free its memory")
-                .clicked()
-        {
-            let (node, id) = (b.id.clone(), provider.to_string());
-            model.act(move |m| async move {
-                power::stop_server(m.core(), &node, &id).await?;
-                Ok(Some(Notice::Info(format!("stopping {id}"))))
-            });
-        }
+    /// Restarts the broker service on this machine; its models load again.
+    pub(super) fn restart_here(&self, model: &Model, l: Local) {
+        let again = self.here.kicker();
+        model.act(move |_| async move {
+            let r = power::restart_local(l).await;
+            again();
+            r.map(|_| {
+                Some(Notice::Info(
+                    "broker restarted; its models are loading again".into(),
+                ))
+            })
+        });
     }
 
     /// A broker that runs here without a link: revoked, or joined to another
@@ -143,14 +117,14 @@ impl Screen {
         let Some(ask) = self.ask.clone() else { return };
         let (title, verb, text) = match &ask {
             Ask::Free(b) if b.len() == 1 => (
-                format!("Free memory on {}?", b[0].1),
-                "Stop models",
-                "Every model on it stops and its providers turn off. Requests in progress fail. The broker stays linked.",
+                format!("Unload every model on {}?", b[0].1),
+                "Unload all",
+                "Each model gets up to 30 seconds to finish the requests it is serving, then its memory is freed. They stay unloaded until you load them again. The machine stays linked.",
             ),
             Ask::Free(b) => (
-                format!("Free memory on {} brokers?", b.len()),
-                "Stop models",
-                "Every model on them stops and their providers turn off. Requests in progress fail. The brokers stay linked.",
+                format!("Unload every model on {} machines?", b.len()),
+                "Unload all",
+                "Each model gets up to 30 seconds to finish the requests it is serving, then its memory is freed. They stay unloaded until you load them again. The machines stay linked.",
             ),
             Ask::Stop { name, .. } => (
                 format!("Stop {name}?"),

@@ -96,6 +96,9 @@ pub fn status_of(s: pb::BrokerStatus) -> st::BrokerStatus {
                 errors: v.errors,
                 base_url: v.base_url,
                 load_pct: v.load_pct,
+                mem_bytes: v.mem_bytes,
+                vram_bytes: v.vram_bytes,
+                idle_ms: v.idle_ms,
             })
             .collect(),
         downloads: s

@@ -65,6 +65,8 @@ pub const KINDS: [(&str, Class); 14] = [
 
 /// How long a stopped broker stays linked to report that it stopped.
 const LAST_WORDS: Duration = Duration::from_secs(2);
+/// Seconds an unload gives requests in flight to finish, by default.
+const DRAIN_S: u64 = 30;
 
 pub fn class_of(kind: &str) -> Option<Class> {
     KINDS.iter().find(|(k, _)| *k == kind).map(|(_, c)| *c)
@@ -436,7 +438,13 @@ async fn dispatch(
         }
         "server_stop" => {
             let provider = checked_provider(param(a, "provider_id"))?.to_string();
-            let stopped = b.sup.stop(&provider).await;
+            // Requests in flight get a moment to finish unless the caller
+            // asks for none (`drain_s` 0); never more than two minutes.
+            let drain = param(a, "drain_s")
+                .parse::<u64>()
+                .unwrap_or(DRAIN_S)
+                .min(120);
+            let stopped = b.sup.unload(&provider, Duration::from_secs(drain)).await;
             b.specs.lock().unwrap().remove(&provider);
             save_specs(b);
             if stopped == Some(false) {
