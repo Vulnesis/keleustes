@@ -94,6 +94,10 @@ Three columns: the agents, the form, and the launch plan.
   keeps the task, node and directory.
 - belai's guardrails can only be turned off after start (`/guardrails off`),
   and only on a host with `--web-controls` and `--web-allow-guardrails-off`.
+- **Presets.** "Save as preset" names the agent and its options (not the
+  task, node or directory); a name already used is replaced. "Preset" at the
+  top loads one back. Saving and deleting are audited as `session_preset` and
+  wait while the kill switch is on.
 - Narrower than 1100 px, the plan goes under the form; narrower than 760 px,
   the agents go above it.
 

@@ -1019,6 +1019,7 @@ pub mod libsearch;
 pub mod llm;
 pub mod llm_runs;
 pub mod native;
+pub mod presets;
 pub mod readiness;
 pub mod router;
 pub mod sessions;

@@ -25,6 +25,8 @@ pub mod handoff;
 pub mod original;
 /// How a session ended, and role-manager decisions in transcripts (WP5).
 pub mod outcome;
+// Named New session settings.
+pub mod presets;
 /// Deleting a session from its host and from here, and scanning hosts now.
 pub mod purge;
 /// Resume or fork a belai session, run an approved plan (#46, #52).

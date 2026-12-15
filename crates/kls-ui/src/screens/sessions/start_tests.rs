@@ -704,6 +704,7 @@ async fn the_dialog_shows_ready_agents_their_options_and_the_plan() {
         "LAUNCH PLAN",
         "Hand-off to you",
         "Claude Code on dakwara · 0 at launch · 0 after start",
+        "Save as preset",
     ] {
         assert!(wide.contains(want), "{want} not in:\n{wide}");
     }
@@ -734,4 +735,36 @@ async fn the_dialog_shows_ready_agents_their_options_and_the_plan() {
         assert!(belai.contains(want), "{want} not in:\n{belai}");
     }
     assert!(belai.contains("This host takes no controls"), "{belai}");
+}
+
+#[test]
+fn a_preset_keeps_the_agent_and_options_but_not_the_task() {
+    let mut n = on("n1");
+    n.picker.harness = Some("claude-code".into());
+    n.picker.run = "terminal".into();
+    n.sync_options();
+    n.opt_text.insert("effort".into(), "high".into());
+    n.opt_text.insert("fallback_model".into(), " ".into());
+    n.opt_file.insert("append_system_prompt".into());
+    n.after_start = "/fast".into();
+    let saved = serde_json::to_string(&n.preset_fields()).unwrap();
+    let mut m = on("n2");
+    m.prompt = "other task".into();
+    m.apply_preset(serde_json::from_str(&saved).unwrap());
+    assert_eq!(m.picker.harness.as_deref(), Some("claude-code"));
+    assert_eq!(m.picker.run, "terminal");
+    assert_eq!(m.opt_text.len(), 1, "blank values are not kept");
+    assert!(m.opt_file.contains("append_system_prompt"));
+    assert_eq!(m.after_start, "/fast");
+    assert_eq!(
+        (m.node_id.as_str(), m.prompt.as_str()),
+        ("n2", "other task")
+    );
+    // The options stay with the harness they were loaded for.
+    m.sync_options();
+    assert_eq!(m.opt_text.get("effort").map(String::as_str), Some("high"));
+    // An old preset with fewer fields still loads.
+    let mut o = on("n1");
+    o.apply_preset(serde_json::from_str(r#"{"effort":"low"}"#).unwrap());
+    assert_eq!(o.effort, "low");
 }
