@@ -51,6 +51,12 @@ Deep links: `keleustes://repos/signin[:refresh][:browser|:token][@<connection id
 - The poller reads every enabled connection and synthesises push, CI run,
   release and security alert events. [Webhooks](webhooks.md) are optional and
   only make it read sooner.
+- Listing is not managing. Once a connection is signed in, the poller lists
+  its account and orgs, and the repositories of every enabled org, at most
+  hourly, with nobody pressing Refresh orgs. Only managed repositories are
+  polled for pulls, issues and events. A managed org manages the
+  repositories that appear in it later; the ones already there keep their
+  own setting.
 
 ## Install the CLIs
 

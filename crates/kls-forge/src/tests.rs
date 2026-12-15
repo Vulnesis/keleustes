@@ -482,15 +482,23 @@ async fn orgs_and_repos_refresh() {
                {"full_name": "not a repo"}]),
     );
     let c = client(&core, &gh);
+    // Every enabled org is listed, managed or not; the user's own listing
+    // (not answered here) is noted and does not stop the org's.
     let r = sync::refresh_orgs(&c, "user", true).await.unwrap();
-    assert_eq!((r.orgs, r.repos), (2, 0), "no org is managed yet");
+    assert_eq!((r.orgs, r.repos), (2, 1), "listed though no org is managed");
+    assert_eq!(r.added, vec!["acme/api".to_string()]);
+    assert_eq!(r.errors.len(), 1, "{r:?}");
+    assert!(r.errors[0].starts_with("ana:"), "{r:?}");
+    let api = core.store().gh_repo("acme/api").await.unwrap().unwrap();
+    assert!(!api.managed, "listing does not manage");
     core.store().gh_set_org_managed("acme", true).await.unwrap();
     let r = sync::refresh_orgs(&c, "user", true).await.unwrap();
     assert_eq!(r.repos, 1);
-    assert_eq!(r.added, vec!["acme/api".to_string()]);
+    assert!(r.added.is_empty(), "already listed");
     let org = core.store().gh_org("acme").await.unwrap().unwrap();
     assert!(org.managed, "kept across refresh");
     assert_eq!(org.repo_count, 1);
+    assert!(org.synced_at > 0, "kept across refresh");
     assert_eq!(
         core.store().gh_org("ana").await.unwrap().unwrap().kind,
         "User"
@@ -503,6 +511,83 @@ async fn orgs_and_repos_refresh() {
             .unwrap()
             .can_push
     );
+}
+
+#[tokio::test]
+async fn a_managed_org_manages_its_new_repositories() {
+    let (core, _d) = core().await;
+    let gh = FakeGh::new();
+    gh.on("GET", "/user", 200, json!({"login": "ana"}));
+    gh.on(
+        "GET",
+        "/user/orgs?per_page=100",
+        200,
+        json!([{"login": "acme"}]),
+    );
+    let repos = "/orgs/acme/repos?type=all&per_page=100";
+    gh.on("GET", repos, 200, json!([{"full_name": "acme/api"}]));
+    let c = client(&core, &gh);
+    sync::refresh_orgs(&c, "user", true).await.unwrap();
+    core.store().gh_set_org_managed("acme", true).await.unwrap();
+    gh.on(
+        "GET",
+        repos,
+        200,
+        json!([{"full_name": "acme/api"}, {"full_name": "acme/web"}]),
+    );
+    let r = sync::refresh_orgs(&c, "user", true).await.unwrap();
+    assert_eq!(r.added, vec!["acme/web".to_string()]);
+    let store = core.store();
+    assert!(
+        store.gh_repo("acme/web").await.unwrap().unwrap().managed,
+        "new: managed"
+    );
+    assert!(
+        !store.gh_repo("acme/api").await.unwrap().unwrap().managed,
+        "existing: kept"
+    );
+}
+
+#[tokio::test]
+async fn the_poller_lists_orgs_and_their_repositories_unasked() {
+    let (core, _d) = core().await;
+    let gh = FakeGh::new();
+    gh.on("GET", "/user", 200, json!({"login": "ana"}));
+    gh.on(
+        "GET",
+        "/user/orgs?per_page=100",
+        200,
+        json!([{"login": "acme"}]),
+    );
+    gh.on(
+        "GET",
+        "/user/repos?affiliation=owner&per_page=100",
+        200,
+        json!([{"full_name": "ana/dotfiles"}]),
+    );
+    gh.on(
+        "GET",
+        "/orgs/acme/repos?type=all&per_page=100",
+        200,
+        json!([{"full_name": "acme/api"}]),
+    );
+    let svc = Service::new(core.clone(), local(&gh, Some(true)));
+    let rep = svc.poll_once().await.unwrap();
+    assert!(rep.errors.is_empty(), "{rep:?}");
+    let store = core.store();
+    assert_eq!(store.gh_orgs().await.unwrap().len(), 2);
+    for key in ["ana/dotfiles", "acme/api"] {
+        let r = store
+            .gh_repo(key)
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("{key}"));
+        assert!(!r.managed, "{key}: listed, not managed");
+    }
+    // Within the hour nothing is listed again.
+    let before = gh.count("GET", "/user/orgs?per_page=100");
+    svc.poll_once().await.unwrap();
+    assert_eq!(gh.count("GET", "/user/orgs?per_page=100"), before);
 }
 
 #[tokio::test]
