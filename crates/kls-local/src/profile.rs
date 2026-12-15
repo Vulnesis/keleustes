@@ -90,6 +90,8 @@ pub struct Turn<'a> {
     pub resume: bool,
     /// The person has told the harness it may trust the folder.
     pub trusted: bool,
+    /// The arguments its chosen options add (`harness::options`).
+    pub extra: &'a [String],
 }
 
 impl Profile {
@@ -126,6 +128,7 @@ impl Profile {
         if !t.model.is_empty() {
             a.extend(["--model", t.model]);
         }
+        a.extend(t.extra.iter().map(String::as_str));
         match self.kind {
             Kind::Claude => {
                 if !t.trusted {

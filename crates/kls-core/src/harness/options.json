@@ -1,0 +1,70 @@
+{
+  "claude-code": {
+    "conf": "H",
+    "options": [
+      {"key": "effort", "label": "Effort", "section": "Model and permissions", "kind": "select",
+       "values": ["low", "medium", "high", "xhigh", "max"], "flag": ["--effort", "{value}"], "json_ok": true},
+      {"key": "fallback_model", "label": "Fallback model", "section": "Model and permissions", "kind": "text",
+       "flag": ["--fallback-model", "{value}"], "json_ok": true, "placeholder": "sonnet",
+       "help": "Used when the main model is overloaded."},
+      {"key": "allowed_tools", "label": "Allowed tools", "section": "Model and permissions", "kind": "list",
+       "flag": ["--allowedTools", "{value}"], "json_ok": true, "placeholder": "Bash(git:*) Edit",
+       "help": "Tools it may use without asking, separated by spaces."},
+      {"key": "disallowed_tools", "label": "Disallowed tools", "section": "Model and permissions", "kind": "list",
+       "flag": ["--disallowedTools", "{value}"], "json_ok": true, "placeholder": "WebFetch"},
+      {"key": "skip_permissions", "label": "Skip all permission checks", "section": "Model and permissions", "kind": "switch",
+       "flag": ["--dangerously-skip-permissions"],
+       "blocked": "Keleustes never passes --dangerously-skip-permissions to a harness it starts."},
+      {"key": "append_system_prompt", "label": "Append system prompt", "section": "System prompt and context", "kind": "text_or_file",
+       "flag": ["--append-system-prompt", "{value}"], "file_flag": ["--append-system-prompt-file", "{value}"], "json_ok": true,
+       "placeholder": "Extra instructions added after the default system prompt"},
+      {"key": "add_dir", "label": "Extra directories", "section": "System prompt and context", "kind": "list",
+       "flag": ["--add-dir", "{value}"], "json_ok": true, "placeholder": "~/GitHub/Vulnesis/belai",
+       "help": "More directories it may read and edit."}
+    ]
+  },
+  "codex": {
+    "conf": "H",
+    "options": [
+      {"key": "reasoning_effort", "label": "Reasoning effort", "section": "Model and sandbox", "kind": "select",
+       "values": ["minimal", "low", "medium", "high"], "flag": ["-c", "model_reasoning_effort={value}"], "json_ok": true},
+      {"key": "profile", "label": "Config profile", "section": "Model and sandbox", "kind": "text",
+       "flag": ["--profile", "{value}"], "json_ok": true, "placeholder": "work",
+       "help": "A profile from your Codex config.toml."},
+      {"key": "bypass", "label": "Bypass approvals and sandbox", "section": "Model and sandbox", "kind": "switch",
+       "flag": ["--dangerously-bypass-approvals-and-sandbox"],
+       "blocked": "Keleustes never passes --dangerously-bypass-approvals-and-sandbox to a harness it starts."},
+      {"key": "search", "label": "Web search", "section": "Context", "kind": "switch",
+       "flag": ["--search"]},
+      {"key": "add_dir", "label": "Extra directories", "section": "Context", "kind": "list",
+       "flag": ["--add-dir", "{value}"], "json_ok": true, "placeholder": "~/GitHub/Vulnesis/belai"}
+    ]
+  },
+  "pi": {
+    "conf": "H",
+    "options": [
+      {"key": "thinking", "label": "Thinking", "section": "Model", "kind": "select",
+       "values": ["off", "minimal", "low", "medium", "high", "xhigh", "max"], "flag": ["--thinking", "{value}"], "json_ok": true},
+      {"key": "append_system_prompt", "label": "Append system prompt", "section": "System prompt and tools", "kind": "text_or_file",
+       "flag": ["--append-system-prompt", "{value}"], "file_flag": ["--append-system-prompt", "{value}"], "json_ok": true,
+       "placeholder": "Extra instructions, or a file whose contents are appended"},
+      {"key": "tools", "label": "Tools", "section": "System prompt and tools", "kind": "text",
+       "flag": ["--tools", "{value}"], "json_ok": true, "placeholder": "read,bash,edit",
+       "help": "Only these tools, comma separated."},
+      {"key": "exclude_tools", "label": "Excluded tools", "section": "System prompt and tools", "kind": "text",
+       "flag": ["--exclude-tools", "{value}"], "json_ok": true, "placeholder": "bash"}
+    ]
+  },
+  "gemini-cli": {
+    "conf": "M",
+    "options": [
+      {"key": "approval_mode", "label": "Approval mode", "section": "Model and approvals", "kind": "select",
+       "values": ["default", "auto_edit"], "flag": ["--approval-mode", "{value}"],
+       "help": "yolo is never passed."},
+      {"key": "sandbox", "label": "Sandbox", "section": "Model and approvals", "kind": "switch",
+       "flag": ["--sandbox"]},
+      {"key": "include_directories", "label": "Include directories", "section": "Context", "kind": "list",
+       "flag": ["--include-directories", "{value}"], "placeholder": "../belai"}
+    ]
+  }
+}

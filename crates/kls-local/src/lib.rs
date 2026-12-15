@@ -33,7 +33,7 @@ use book::{End, How, Start};
 use kls_core::Core;
 use kls_core::belai::bootstrap::{self, setting_on};
 use kls_core::belai::launch::WORKSPACE;
-use kls_core::harness::OPT_HARNESS_RUN;
+use kls_core::harness::{OPT_HARNESS_RUN, options};
 use kls_core::sessions::{Completion, SessionQuery};
 use kls_node::{Hub, LocalLink};
 use kls_proto::v1::{self as pb, node_frame, server_frame};
@@ -469,13 +469,25 @@ impl Host {
             "" if !d.harness_resume.is_empty() => String::new(),
             _ => book::check_prompt(&d.prompt).map_err(anyhow::Error::msg)?,
         };
+        let extra = options::carried(
+            &f.info.id,
+            d.options.get(options::OPT_HARNESS_ARGS),
+            matches!(how, How::Json(_)),
+        )
+        .map_err(anyhow::Error::msg)?;
+        let mut flags = f.flags(&d.harness_mode).map_err(anyhow::Error::msg)?;
+        if matches!(how, How::Terminal(_)) {
+            // Checked against its never flags with the rest, in `args`.
+            flags.extend(extra.iter().cloned());
+        }
         let start = Start {
             id: uuid::Uuid::now_v7().to_string(),
             dispatch_id: d.id.clone(),
             trusted: f.profile.is_some_and(|p| p.trusts(&self.home, &cwd)),
             harness: f.info.id.clone(),
             name: f.info.name.clone(),
-            flags: f.flags(&d.harness_mode).map_err(anyhow::Error::msg)?,
+            flags,
+            extra,
             how,
             branch: branch(&cwd).await,
             repo: d.repo.clone(),
@@ -496,6 +508,7 @@ impl Host {
                 mode: &start.mode,
                 model: &start.model,
                 native: &start.resume,
+                extra: &start.extra,
                 ..Default::default()
             }),
             How::Terminal(l) => l.args(&launch::Values {
