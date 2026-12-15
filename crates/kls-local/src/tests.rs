@@ -248,6 +248,61 @@ async fn launch_options_reach_the_harness_and_blocked_ones_do_not() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn what_comes_after_start_is_applied_before_hand_off() {
+    use kls_core::sessions::handoff;
+    let r = Rig::new().await;
+    let _sweeps = kls_core::sweeps::start(&r.core);
+    let n = r.node().await;
+    let req = HarnessRequest {
+        node_id: n.id.clone(),
+        harness: r.harness.clone(),
+        cwd: r.work.join("repo").display().to_string(),
+        prompt: "say hello".into(),
+        actor: "owner".into(),
+        after_start: "/fast\nsay hello again".into(),
+        ..Default::default()
+    };
+    let d = r
+        .core
+        .dispatch_harness(&req, &n.host.harnesses, &[], &r.hub)
+        .await
+        .unwrap();
+    let s = r.session(&d, "idle").await;
+    let v = until("the hand-off is ready", async || {
+        let v = handoff::of_session(&r.core, &s.id).await.unwrap()?;
+        (!v.locked()).then_some(v)
+    })
+    .await;
+    assert_eq!((v.done, v.total), (2, 2));
+    let outcomes: Vec<_> = v
+        .notes
+        .iter()
+        .map(|n| (n.label.as_str(), n.outcome.as_str()))
+        .collect();
+    assert_eq!(
+        outcomes,
+        [("/fast", "skipped"), ("Send “say hello again”", "applied")]
+    );
+    let texts = r.texts(&s).await;
+    assert_eq!(
+        texts.iter().filter(|t| t.starts_with("user:")).count(),
+        2,
+        "{texts:?}"
+    );
+    // A line that is no command refuses the start.
+    let bad = HarnessRequest {
+        after_start: "/a;b".into(),
+        ..req
+    };
+    let e = r
+        .core
+        .dispatch_harness(&bad, &n.host.harnesses, &[], &r.hub)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("not a command"), "{e}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_question_waits_for_the_owner() {
     let r = Rig::new().await;
     for (say, said) in [

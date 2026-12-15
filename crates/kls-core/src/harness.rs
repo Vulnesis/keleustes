@@ -153,6 +153,10 @@ pub struct HarnessRequest {
     /// The harness's launch options, by key (`options::of`).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub options: BTreeMap<String, serde_json::Value>,
+    /// Lines applied after start, before the session is handed over: a
+    /// `/control` or a prompt each (`sessions::handoff`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub after_start: String,
 }
 
 /// The harness fields a dispatch carries (Dispatch.harness and friends,
@@ -258,6 +262,7 @@ pub fn plan(
     let json = req.run == "json"
         || (req.run.is_empty() && !h.runs.is_empty() && h.runs.iter().all(|r| r == "json"));
     let args = options::args(&h.id, &req.options, json)?;
+    crate::sessions::handoff::steps_of(&req.after_start)?;
     let mut opts: Vec<(String, String)> = Vec::new();
     if !req.run.is_empty() {
         opts.push((OPT_HARNESS_RUN.into(), req.run.clone()));
@@ -479,12 +484,14 @@ impl Core {
         let id = via
             .dispatch_harness(&req.node_id, p.spec.clone(), p.fields.clone())
             .await?;
+        let steps = crate::sessions::handoff::steps_of(&req.after_start).unwrap_or_default();
+        crate::sessions::handoff::arm(self, &id, &steps).await?;
         self.harness_audit(
             kinds::HARNESS_DISPATCHED,
             "harness dispatched",
             json!({"dispatchId": id, "harness": p.fields.harness, "version": version, "node": req.node_id,
                    "mode": p.fields.harness_mode, "keyMode": p.fields.harness_keys, "keyId": p.fields.key_id,
-                   "resume": p.fields.harness_resume, "origin": origin, "outcome": "queued"}),
+                   "resume": p.fields.harness_resume, "afterStart": steps.len(), "origin": origin, "outcome": "queued"}),
             &req.node_id,
             "",
             &req.actor,

@@ -98,6 +98,28 @@ docs (M). A harness that is not listed has no launch options yet.
   outside the list reaches the harness, and in a terminal the never flags are
   checked once more.
 
+## Before hand-off
+
+What the harness cannot take at launch is applied once the session runs, and
+only then is it the person's (`crates/kls-core/src/sessions/handoff.rs`). The
+New session dialog's "Send before hand-off" lines are the steps: a line that
+starts with `/` is a control (`/mode plan`), any other a prompt. belai
+sessions take the same lines.
+
+- A hand-off goes **starting** → **applying** (step n of m) → **ready**. Until
+  it is ready, the session's composer, controls and Screen keys wait, and a
+  banner shows the step. When it is ready, Keleustes says "Ready for you".
+- Each step starts on an idle session, after the one before was answered.
+- A control the host does not take is skipped. A step that is refused, or
+  goes unanswered for 10 minutes, is noted as failed. Neither stops the
+  hand-off; the banner lists what was not applied.
+- A session that ends, or never starts, is ready at once, every step left
+  noted.
+- At most 20 steps of 8 KiB each. A control name is letters, digits, `-` and
+  `_`; anything else refuses the start.
+- Steps are queued as the owner, so the kill switch and the audit apply as
+  to a typed prompt.
+
 ## In both
 
 - Stop and Interrupt reach every command the harness started.
