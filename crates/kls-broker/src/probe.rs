@@ -40,6 +40,9 @@ pub struct Machine {
     pub bwrap: Option<String>,
     pub devices: GpuDevices,
     pub container_engines: Vec<String>,
+    /// Each process on an NVIDIA GPU and the bytes it holds there, from the
+    /// last refresh.
+    pub gpu_procs: Vec<(u32, u64)>,
 }
 
 /// Finds a program on PATH.
@@ -130,6 +133,93 @@ pub fn parse_nvidia_smi(out: &str) -> Vec<Gpu> {
             })
         })
         .collect()
+}
+
+/// `nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits`:
+/// each process on a GPU and the bytes it holds there.
+pub fn parse_compute_apps(out: &str) -> Vec<(u32, u64)> {
+    out.lines()
+        .filter_map(|l| {
+            let (pid, mib) = l.split_once(',')?;
+            Some((
+                pid.trim().parse().ok()?,
+                mib.trim().parse::<u64>().ok()? << 20,
+            ))
+        })
+        .collect()
+}
+
+/// The pid and the parent pid of a `/proc/<pid>/stat` line. The command
+/// name sits in parentheses and may hold spaces or parentheses itself.
+fn parse_stat_ppid(stat: &str) -> Option<(u32, u32)> {
+    let pid = stat.split_whitespace().next()?.parse().ok()?;
+    let rest = &stat[stat.rfind(')')? + 1..];
+    let ppid = rest.split_whitespace().nth(1)?.parse().ok()?;
+    Some((pid, ppid))
+}
+
+/// `VmRSS` from `/proc/<pid>/status`, in bytes.
+fn parse_status_rss(status: &str) -> u64 {
+    status
+        .lines()
+        .find(|l| l.starts_with("VmRSS:"))
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|n| n.parse::<u64>().ok())
+        .map(|kb| kb * 1024)
+        .unwrap_or(0)
+}
+
+/// `root` and every process below it, from (pid, parent) pairs.
+fn descendants(root: u32, procs: &[(u32, u32)]) -> Vec<u32> {
+    let mut out = vec![root];
+    let mut i = 0;
+    while i < out.len() {
+        let parent = out[i];
+        out.extend(
+            procs
+                .iter()
+                .filter(|(pid, ppid)| *ppid == parent && *pid != parent)
+                .map(|(pid, _)| *pid),
+        );
+        i += 1;
+    }
+    out
+}
+
+/// What a model server holds: the resident memory of its process and every
+/// process below it (a sandbox or an engine's workers), and the GPU memory
+/// those processes hold according to `gpu_procs`. Linux only; elsewhere, or
+/// for a server inside a container, both are 0 (unknown).
+pub fn server_memory(root: u32, gpu_procs: &[(u32, u64)]) -> (u64, u64) {
+    if root == 0 {
+        return (0, 0);
+    }
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return (0, 0);
+    };
+    let procs: Vec<(u32, u32)> = dir
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+        })
+        .filter_map(|e| std::fs::read_to_string(e.path().join("stat")).ok())
+        .filter_map(|s| parse_stat_ppid(&s))
+        .collect();
+    let tree = descendants(root, &procs);
+    let rss = tree
+        .iter()
+        .filter_map(|p| std::fs::read_to_string(format!("/proc/{p}/status")).ok())
+        .map(|s| parse_status_rss(&s))
+        .sum();
+    let vram = gpu_procs
+        .iter()
+        .filter(|(pid, _)| tree.contains(pid))
+        .map(|(_, b)| b)
+        .sum();
+    (rss, vram)
 }
 
 /// `MemTotal` and `MemAvailable` from `/proc/meminfo`, in bytes.
@@ -319,12 +409,61 @@ pub async fn refresh(m: &mut Machine, data_dir: &Path) {
         if fresh.len() == m.gpus.len() {
             m.gpus = fresh;
         }
+        m.gpu_procs = match run(
+            &p,
+            &[
+                "--query-compute-apps=pid,used_memory",
+                "--format=csv,noheader,nounits",
+            ],
+            Duration::from_secs(5),
+        )
+        .await
+        {
+            Some((true, out)) => parse_compute_apps(&out),
+            _ => Vec::new(),
+        };
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compute_apps_parse() {
+        let out = "4242, 18432\n77, 512\nbad line\n";
+        assert_eq!(
+            parse_compute_apps(out),
+            vec![(4242, 18432 << 20), (77, 512 << 20)]
+        );
+    }
+
+    #[test]
+    fn a_server_counts_its_whole_process_tree() {
+        assert_eq!(
+            parse_stat_ppid("812 (llama-server (x)) S 800 812 812 0"),
+            Some((812, 800))
+        );
+        assert_eq!(
+            parse_status_rss("Name:\tx\nVmRSS:\t  2048 kB\n"),
+            2048 * 1024
+        );
+        // 800 is bwrap, 812 the server under it, 900 unrelated.
+        let procs = [(800, 1), (812, 800), (813, 812), (900, 1)];
+        let mut t = descendants(800, &procs);
+        t.sort();
+        assert_eq!(t, vec![800, 812, 813]);
+    }
+
+    #[test]
+    fn this_process_has_memory() {
+        if cfg!(target_os = "linux") {
+            let (rss, vram) = server_memory(std::process::id(), &[(std::process::id(), 1 << 20)]);
+            assert!(rss > 0);
+            assert_eq!(vram, 1 << 20);
+        }
+        assert_eq!(server_memory(0, &[]), (0, 0));
+    }
 
     #[test]
     fn llama_device_list_parses() {

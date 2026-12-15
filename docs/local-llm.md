@@ -22,11 +22,11 @@ and streams every log line back to Keleustes.
 | ollama | `ollama` | Pulls through ollama's own API. |
 | LiteLLM proxy | `litellm` | |
 | LM Studio | `lmstudio` | `lms server start`. |
-| Custom | `custom` | Any OpenAI-compatible server. Every field is unlocked and the wizard shows one line: "Custom providers: some features may not work." |
+| Custom | `custom` | Any OpenAI-compatible server. Every field is unlocked and the Load dialog shows one line: "Custom providers: some features may not work." |
 
 Each preset lists the features it supports (streaming, usage, tools, vision,
-embeddings, prefix caching and so on). The wizard shows them as tags on each
-runtime.
+embeddings, prefix caching and so on). The Load dialog shows them as tags under the
+launch settings.
 
 ## Model cards and launch profiles
 
@@ -116,11 +116,105 @@ Every server, sandboxed or not, gets a scrubbed environment: provider keys,
 cloud credentials, forge tokens, the SSH and GPG agents and the session bus are
 removed. `HF_TOKEN` is added only for a gated download.
 
+## The Local models screen
+
+System > Local models opens on what is in memory. The sidebar row counts the
+models loaded now, and clicking it always returns here.
+
+**Machines.** One card per broker: its GPU memory and RAM as bars split into
+what loaded models hold, everything else, and free, from the broker's own
+measurements (below). An offline machine says that Keleustes cannot unload
+anything there until its broker is back, and whether it had models loaded
+when it was last heard from; **Copy start command** gives
+`kls-broker service start`, or **Start broker** when it is this machine.
+**Machine details** opens its panel, and **Add machine** mints a broker join
+token.
+
+**Loaded now.** Every server an online broker reports, with its state
+(serving, ready, idle for how long, loading with its progress), runtime,
+context, speed, requests in flight, the name clients call and the proxy
+address, and how much memory it holds and where. Each has:
+
+- **Unload**: `server_stop`. The broker turns new requests away at once,
+  gives those in flight or queued up to 30 seconds to finish, then stops the
+  server and waits until its processes are gone. Its provider turns off, so
+  it stays unloaded until someone loads it again. A server whose provider was
+  removed or moved can be unloaded the same way.
+- **Unload when idle**: after 15 min, 30 min, 2 h, 8 h or never (below).
+- **···**: logs, copy the address, restart (`server_restart`), offer to Belai
+  hosts, switch launch settings (when several serve the same name), rotate
+  the client key.
+
+**Unload all** asks first, then unloads every model on every online machine.
+
+**On disk, not loaded.** Saved models that are off (providers), then files on
+a broker's disk that no saved model uses. Each row has its size and whether
+it fits that machine now, fits once something is unloaded, or would spill
+into RAM. **Load** opens the Load dialog. A file no launch settings use yet
+has **Set up** instead, which opens Find a new model on its repository.
+**Delete file** removes the snapshot from disk; **Forget these settings**
+removes a saved model that is off. Downloads in progress are listed here too.
+
+### Load a model
+
+One dialog, from **Load a model** at the top or **Load** on a row: the model
+(a saved one, or launch settings no saved model uses, which makes a new one),
+the machine, the launch settings, when it unloads by itself, and the name
+clients call. Who can reach it and Belai dispatch are under "Who can reach
+it".
+
+The fit check takes the file's size on that machine plus a sixth for context
+and the runtime, against free GPU memory (RAM on a machine without a GPU).
+When it fits only once other models are unloaded, the dialog ticks exactly
+those, largest first, and the button reads **Swap and load**: each is
+unloaded and Keleustes waits until its broker reports the server gone before
+it starts the new one (`llm.provider.swapped`). Nothing is loaded when an
+unload fails. A file that is not on the machine yet downloads when the model
+loads, so its fit is not known.
+
+### Unload when idle
+
+Each saved model may carry an idle limit (the `llm.idle_unload` setting,
+provider id to minutes). The broker reports how long each server has been
+without a request in flight or queued (`idle_ms`, counted from its start or
+its last request); when a status frame shows a ready server past its limit,
+Keleustes turns the provider off exactly as Unload does
+(`llm.provider.idle_unloaded`). Models loaded from the Load dialog or Find a
+new model get 30 minutes unless another is picked; saved models from before
+have none until one is set. The limit works while Keleustes runs, since it
+reads the brokers' status frames.
+
+### What a model holds
+
+Each server in a status frame carries `mem_bytes`, the resident memory of its
+process and every process below it (a sandbox, an engine's workers), and
+`vram_bytes`, the GPU memory those processes hold according to
+`nvidia-smi --query-compute-apps` (refreshed every 30 seconds). Both are 0
+when unknown: on a GPU other than NVIDIA, on a machine other than Linux, and
+for a server in a container. A model with neither shows "—".
+
+### The Machine panel
+
+What the broker is in one sentence, then its state, version and when it was
+last heard from, the models loaded, GPUs, memory, runtimes, disk and node id.
+Under "If something is wrong", each action says what it costs:
+
+| Action | Offered when | What happens |
+| --- | --- | --- |
+| **Start broker** | it is this machine and its service is stopped | `kls-broker service start`; models stay unloaded |
+| **Restart broker** | it is this machine and its service runs | `kls-broker service stop`, then start; models load again |
+| **Unload all** | it is online with models loaded | `server_stop` for each, as Unload |
+| **Stop and unload** | it is online, or its service runs here | `broker_stop`: every server ends, then the broker |
+| **Unlink** | always | revokes the node, as Fleet's Revoke does |
+
+For a machine elsewhere that is offline, the panel gives the command to run
+there. **Broker logs** shows its log stream.
+
 ## Find a model
 
-System > Local models walks through six steps, listed under the screen in
-the sidebar: Find a model, Variant and server, Machines, Launch settings,
-Running, and Routing and keys.
+**Find a new model** on Local models walks three steps: Find a model, Variant
+and server, and Launch settings. The steps are pills under the page title,
+with the way back to Local models beside them.
 
 **Find a model.** Type a few words (`coding`, `gemma`) or paste a Hugging Face
 repo id, and pick a task (chat, coding, reasoning, vision, embeddings, small
@@ -158,18 +252,21 @@ picked first. The common quants are listed; "Show all" lists every one.
 Then pick the server: llama-server is recommended for GGUF; vLLM needs the
 original or an AWQ build. "Download" fetches the model card through the
 broker and asks for the download with the broker's name typed to confirm, as
-in the Model library.
+in Download by repository.
 
 **Launch settings.** The served name, context (with its memory estimate), GPU
 or CPU, parallel requests, the sandbox (offered only when the broker found a
 working bubblewrap) and reach. "Will it fit" adds the weights and the context
 memory against the GPU's free memory. The command the broker will run is the
-launch profile's own plan, the same argv `kls-broker` builds. "Save profile"
-stores the launch profile; "Save and start" also creates the provider,
-mints its client key (shown once) and starts the server.
+launch profile's own plan, the same argv `kls-broker` builds. "Unload when
+idle" sets its idle limit (30 minutes unless changed). "Save profile" stores
+the launch profile; "Save and start" also creates the provider, mints its
+client key (shown once), starts the server and returns to Local models, where
+it shows under Loaded now.
 
-**Running.** Each provider's state, port and pid, speed, first-token time,
-request and error counts, queue and context, then the broker's log stream.
+**Download by repository**, under Find a model, fetches a card and downloads
+a file from an exact Hugging Face repository without searching (see Model
+library below).
 
 ### Your own advice
 
@@ -255,20 +352,22 @@ enrollment would otherwise stop working. Rejoining the same Keleustes needs no
 flag; use another `--data` directory for a second broker on one machine, or
 `--replace` to move this one.
 
-The Add broker panel follows the steps (token issued, joined, linked, GPU
-found, ready) from the broker's own reports. Each broker card shows the link
-state, version, the sandbox tag, GPU memory, the runtimes found on PATH, each
-server's state with context length and tokens per second, and downloads in
-progress.
+The Add broker panel (from **Add machine**) follows the steps (token issued,
+joined, linked, GPU found, ready) from the broker's own reports.
 
 ### Freeing memory and stopping a broker
 
 | Where | Control | What happens |
 | --- | --- | --- |
-| Machines, Running | **Stop** on a model | `server_stop`: that server ends |
-| Machines | **Free memory**, **Free memory on all** | `server_stop` for every server; the broker stays linked |
-| Machines | **Stop broker** | `broker_stop`: every server ends, then the broker process |
-| Machines, for the broker on this machine | **Start broker** | `kls-broker service start` |
+| Loaded now | **Unload** on a model | `server_stop`: requests in flight get up to 30 s, then that server ends |
+| Loaded now, Machine panel | **Unload all** | `server_stop` for every server; the broker stays linked |
+| Loaded now | **Unload when idle** | the same `server_stop`, sent by Keleustes once the model has idled past its limit |
+| Machine panel | **Stop and unload** | `broker_stop`: every server ends, then the broker process |
+| Machine panel, for the broker on this machine | **Start broker**, **Restart broker** | `kls-broker service start`, or stop then start |
+
+`server_stop` takes an optional `drain_s` (default 30, at most 120; 0 skips
+the wait): while it waits, the proxy answers new requests for that model with
+503 "the model is being unloaded".
 
 A stop is done only when the server's processes are gone: TERM, a grace period,
 then KILL for the whole process group; a container is stopped and removed, and
@@ -304,20 +403,22 @@ take no dispatch and are not listed in New session.
 
 ## Providers
 
-The wizard creates a provider: pick a profile (or a runtime and model), a
-broker, an id and how hosts reach it. On first save Keleustes creates a client
+On Local models a provider is a saved model. Loading one that does not exist
+yet (the Load dialog with launch settings no saved model uses, or "Save and
+start" in Find a new model) creates it: a profile, a broker, an id (the name
+clients call) and how hosts reach it. On first save Keleustes creates a client
 key, shows it once, and stores it in the vault as provider `local-<id>` with
 environment name `KLS_LOCAL_<ID>_KEY`. The broker receives only the key's
 SHA-256. **Rotate key** replaces it the same way.
 
 | Action | What happens |
 | --- | --- |
-| On | `server_start` host action with the profile and key hashes |
-| Off | `server_stop` |
-| Switch profile | `profile_switch` (same served name) |
+| Load | `server_start` host action with the profile and key hashes |
+| Unload | `server_stop` |
+| Launch settings (menu) | `profile_switch` (same served name) |
 | belai dispatch on | the provider document is saved in the library and installed on every belai host that takes `library_install`; dispatches naming `local-<id>` carry its key in the grant |
 | belai dispatch off | dispatches stop carrying the key; relayed calls are refused |
-| Remove | only for a provider that is off |
+| Forget these settings | only for a provider that is off |
 
 Every action goes through the host action path: kill switch, A2A, policy and
 audit. The same operations are on the command line:
@@ -333,9 +434,9 @@ keleustes llm rotate-key gemma
 
 ## Model library
 
-The Local models screen's **Model library** lists the snapshots on every
-broker's disk (repository, revision, size, and the providers running from
-each), and pulls new ones:
+Local models lists the snapshots on every broker's disk that nothing runs
+from under **On disk, not loaded**, with **Delete file**. **Download by
+repository** (under Find a model) pulls new ones:
 
 1. Pick a broker, type a Hugging Face repository and **Fetch card**. The card
    is kept, so it is listed under **Kept cards** and opens while the broker is

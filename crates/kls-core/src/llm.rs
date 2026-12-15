@@ -18,6 +18,7 @@
 pub mod advice;
 pub mod bootstrap;
 pub mod client;
+pub mod idle;
 pub mod local;
 pub mod logs;
 pub mod models;
@@ -41,6 +42,12 @@ pub mod kinds {
     pub const PROVIDER_ENABLED: &str = "llm.provider.enabled";
     pub const PROVIDER_DISABLED: &str = "llm.provider.disabled";
     pub const PROVIDER_DISPATCH: &str = "llm.provider.dispatch";
+    /// A provider's "unload when idle" limit changed.
+    pub const PROVIDER_IDLE_LIMIT: &str = "llm.provider.idle_limit";
+    /// A provider was turned off because its server sat idle past its limit.
+    pub const PROVIDER_IDLE_UNLOADED: &str = "llm.provider.idle_unloaded";
+    /// One model was unloaded to make room for another.
+    pub const PROVIDER_SWAPPED: &str = "llm.provider.swapped";
     pub const CARD_SAVED: &str = "llm.card.saved";
     pub const PROFILE_SAVED: &str = "llm.profile.saved";
     /// A changed profile did not get a server ready; the last one that did is

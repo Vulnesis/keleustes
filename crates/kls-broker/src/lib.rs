@@ -150,7 +150,11 @@ impl Broker {
                 .sup
                 .snapshots()
                 .into_iter()
-                .map(|s| pb::ModelServer {
+                .map(|s| (probe::server_memory(s.pid, &m.gpu_procs), s))
+                .map(|((mem_bytes, vram_bytes), s)| pb::ModelServer {
+                    mem_bytes,
+                    vram_bytes,
+                    idle_ms: s.idle_ms,
                     provider_id: s.provider_id,
                     profile_id: s.profile_id,
                     runtime: s.runtime,

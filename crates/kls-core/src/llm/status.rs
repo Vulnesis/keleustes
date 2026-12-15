@@ -42,6 +42,12 @@ pub struct ModelServer {
     pub errors: u64,
     pub base_url: String,
     pub load_pct: u32,
+    /// Resident memory of the server's processes (0: not reported).
+    pub mem_bytes: u64,
+    /// GPU memory its processes hold (0: not reported).
+    pub vram_bytes: u64,
+    /// How long it has been without a request in flight or queued.
+    pub idle_ms: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -217,7 +223,12 @@ impl Core {
                 }
             }
         }
-        super::rollout::observe(self, node_id, &s).await
+        super::rollout::observe(self, node_id, &s).await?;
+        // A failed unload is tried again with the next frame.
+        if let Err(e) = super::idle::check(self, node_id, &s).await {
+            tracing::warn!(node = node_id, "idle unload: {e:#}");
+        }
+        Ok(())
     }
 
     /// Stores the capabilities a broker advertised.

@@ -1,7 +1,8 @@
-//! The Local models flow from the approved design: find a model, pick the
-//! variant and the server, check the machines, set the launch settings,
-//! watch it run, route it. The sidebar lists the steps under Local models
-//! (`step` and `set_step` keep the current one in the egui context).
+//! Find a new model: search, pick the variant and the server, set the launch
+//! settings and start it. The screen opens on the overview (what is in
+//! memory, `models_overview.rs`); "Find a new model" there walks these
+//! three steps and returns to it once the model starts (`step` and
+//! `set_step` keep the current view in the egui context).
 //!
 //! Search and file sizes come from Hugging Face through
 //! `kls_core::llm::search`; the fit check reads the brokers' own hardware
@@ -18,6 +19,7 @@ use crate::model::{Model, Notice};
 use crate::theme::{Palette, palette, primary_button};
 use egui::RichText;
 use kls_core::llm::advice;
+use kls_core::llm::idle;
 use kls_core::llm::models;
 use kls_core::llm::providers::{self, ProviderInput};
 use kls_core::llm::search::{self, Fit, Hit, Machine, Quant, Task};
@@ -25,47 +27,37 @@ use kls_llm_presets::profile::PlanContext;
 use kls_llm_presets::{LaunchProfile, ModelSource, Runner, Runtime, SandboxMode};
 use std::collections::BTreeMap;
 
-/// The steps of the flow, in order.
+/// What the Local models screen shows: the overview, or a step of finding a
+/// new model.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Step {
+    /// What is in memory and on disk, per machine.
     #[default]
+    Overview,
     Find,
     Variant,
-    Machines,
     Launch,
-    Running,
-    Routing,
 }
 
 impl Step {
-    pub const ALL: [Step; 6] = [
-        Step::Find,
-        Step::Variant,
-        Step::Machines,
-        Step::Launch,
-        Step::Running,
-        Step::Routing,
-    ];
+    /// The steps of finding a new model, in order.
+    pub const FLOW: [Step; 3] = [Step::Find, Step::Variant, Step::Launch];
 
     pub fn title(self) -> &'static str {
         match self {
+            Step::Overview => "Local models",
             Step::Find => "Find a model",
             Step::Variant => "Variant and server",
-            Step::Machines => "Machines",
             Step::Launch => "Launch settings",
-            Step::Running => "Running",
-            Step::Routing => "Routing and keys",
         }
     }
 
     fn icon(self) -> &'static str {
         match self {
+            Step::Overview => icons::CPU,
             Step::Find => icons::MAGNIFYING_GLASS,
             Step::Variant => icons::STACK,
-            Step::Machines => icons::CPU,
             Step::Launch => icons::GEAR_SIX,
-            Step::Running => icons::PULSE,
-            Step::Routing => icons::SCROLL,
         }
     }
 }
@@ -74,7 +66,7 @@ fn step_id() -> egui::Id {
     egui::Id::unique("kls.models.step")
 }
 
-/// The step the Local models screen shows.
+/// The view the Local models screen shows.
 pub fn step(ctx: &egui::Context) -> Step {
     ctx.data(|d| d.get_temp(step_id())).unwrap_or_default()
 }
@@ -107,6 +99,8 @@ pub(super) struct Flow {
     parallel: u32,
     sandbox: bool,
     reach: String,
+    /// Minutes without a request before it unloads; 0 is never.
+    idle: u32,
     saving: Slot<String>,
 }
 
@@ -133,6 +127,7 @@ impl Default for Flow {
             parallel: 1,
             sandbox: false,
             reach: "auto".into(),
+            idle: idle::DEFAULT_MINUTES,
             saving: Slot::default(),
         }
     }
@@ -256,60 +251,73 @@ fn profile_from(f: &Flow) -> LaunchProfile {
 impl Screen {
     pub(super) fn flow_ui(&mut self, ui: &mut egui::Ui, model: &Model, data: &Data) {
         match step(ui.ctx()) {
-            Step::Find => self.find_ui(ui, model, data),
-            Step::Variant => self.variant_ui(ui, model, data),
-            Step::Machines => {
-                self.minted_panel(ui, model, data);
-                self.brokers_ui(ui, model, data);
+            Step::Overview => self.overview_ui(ui, model, data),
+            Step::Find => {
+                self.find_ui(ui, model, data);
                 ui.add_space(12.0);
                 self.library_ui(ui, model, data);
             }
-            Step::Launch => {
-                self.launch_ui(ui, model, data);
-                if self.wizard.open {
-                    ui.add_space(12.0);
-                    self.wizard_ui(ui, model, data);
-                }
-            }
-            Step::Running => self.running_ui(ui, model, data),
-            Step::Routing => {
-                self.key_panel(ui);
-                self.providers_ui(ui, model, data);
-            }
+            Step::Variant => self.variant_ui(ui, model, data),
+            Step::Launch => self.launch_ui(ui, model, data),
         }
     }
 
-    /// The page header: the step's icon and title, and the machine the fit
-    /// checks read, as a link to Machines.
-    pub(super) fn flow_header(&mut self, ui: &mut egui::Ui, data: Option<&Data>) -> (bool, bool) {
+    /// The page header. The overview has the two ways in (load what is on
+    /// disk, find something new); a step of finding a model has the way
+    /// back, the steps, and the machine its fit checks read.
+    pub(super) fn flow_header(&mut self, ui: &mut egui::Ui, data: Option<&Data>) {
         let p = palette(ui.ctx());
         let s = step(ui.ctx());
-        let mut add_provider = false;
-        let mut add_broker = false;
-        let line = data.map(|d| {
+        if s == Step::Overview {
+            let mut load = false;
+            kit::page_header(ui, s.icon(), s.title(), |ui| {
+                load = primary_button(ui, &icons::label(icons::PLAY, "Load a model")).clicked();
+                if kit::ghost_button(
+                    ui,
+                    &icons::label(icons::MAGNIFYING_GLASS, "Find a new model"),
+                )
+                .clicked()
+                {
+                    set_step(ui.ctx(), Step::Find);
+                }
+            });
+            if load && let Some(d) = data {
+                self.load.open(d, None);
+            }
+            return;
+        }
+        let line = data.and_then(|d| {
             let ms = machines(d);
             primary(d, &ms, &self.flow.broker)
-                .map(|m| format!("{} · {}", m.name, m.line()))
-                .unwrap_or_else(|| "no broker linked".into())
+                .map(|m| (m.node.clone(), format!("{} · {}", m.name, m.line())))
         });
-        kit::page_header(ui, s.icon(), s.title(), |ui| match s {
-            Step::Machines => {
-                add_broker = primary_button(ui, &icons::label(icons::PLUS, "Add broker")).clicked();
+        kit::page_header(ui, s.icon(), s.title(), |ui| {
+            if let Some((node, l)) = &line
+                && kit::link(ui, &icons::label(icons::CPU, l), p.cyan).clicked()
+            {
+                self.machine = Some(node.clone());
             }
-            Step::Launch | Step::Routing => {
-                add_provider =
-                    kit::ghost_button(ui, &icons::label(icons::PLAY, "Start a saved profile"))
-                        .clicked();
+        });
+        ui.horizontal_wrapped(|ui| {
+            if kit::link(ui, &icons::label(icons::ARROW_LEFT, "Local models"), p.cyan).clicked() {
+                set_step(ui.ctx(), Step::Overview);
             }
-            _ => {
-                if let Some(l) = &line
-                    && kit::link(ui, &icons::label(icons::CPU, l), p.cyan).clicked()
-                {
-                    set_step(ui.ctx(), Step::Machines);
+            ui.add_space(12.0);
+            for (i, f) in Step::FLOW.iter().enumerate() {
+                if kit::pill(ui, &format!("{} · {}", i + 1, f.title()), *f == s).clicked() {
+                    set_step(ui.ctx(), *f);
                 }
             }
         });
-        (add_provider, add_broker)
+        ui.add_space(10.0);
+    }
+
+    /// Starts Find a new model on one repository (a file on disk that no
+    /// launch settings use yet).
+    pub(super) fn find_repo(&mut self, model: &Model, repo: &str) {
+        self.flow.query = repo.to_string();
+        self.flow.fits_only = false;
+        self.search(model);
     }
 
     fn search(&mut self, model: &Model) {
@@ -1005,7 +1013,7 @@ impl Screen {
             kit::empty(
                 ui,
                 icons::GEAR_SIX,
-                "Choose a model and a variant first, or start a saved profile.",
+                "Choose a model and a variant first. Models already on disk load from Local models.",
             );
             if kit::link(ui, "Find a model", p.cyan).clicked() {
                 set_step(ui.ctx(), Step::Find);
@@ -1247,6 +1255,10 @@ impl Screen {
                         .size(12.0)
                         .color(p.muted),
                 );
+                Field::new("Unload when idle")
+                    .width(220.0)
+                    .help("Frees its memory once nothing has used it for this long.")
+                    .select(ui, &mut self.flow.idle, &idle::CHOICES);
                 let ready =
                     plan.is_ok() && providers::valid_id(&self.flow.served) && !node.is_empty();
                 ui.horizontal(|ui| {
@@ -1286,6 +1298,7 @@ impl Screen {
                             reach: self.flow.reach.clone(),
                         };
                         let (key, slot) = (self.key_once.clone(), self.flow.saving.clone());
+                        let minutes = self.flow.idle;
                         model.act(move |m| async move {
                             let r = async {
                                 providers::save_profile(m.core(), &prof).await?;
@@ -1293,6 +1306,7 @@ impl Screen {
                                 if let Some(k) = k {
                                     *key.lock().unwrap() = Some((pv.id.clone(), k));
                                 }
+                                idle::set_limit(m.core(), &pv.id, minutes).await?;
                                 providers::enable(m.core(), &pv.id).await?;
                                 anyhow::Ok(format!("{} is starting on its broker", pv.id))
                             }
@@ -1315,129 +1329,8 @@ impl Screen {
             },
         );
         if started {
-            self.focus(&node);
-            set_step(ui.ctx(), Step::Running);
+            set_step(ui.ctx(), Step::Overview);
         }
-    }
-
-    fn running_ui(&mut self, ui: &mut egui::Ui, model: &Model, data: &Data) {
-        let p = palette(ui.ctx());
-        if self.log_node.lock().unwrap().0.is_empty()
-            && let Some(b) = data
-                .brokers
-                .iter()
-                .find(|b| b.online)
-                .or(data.brokers.first())
-        {
-            self.focus(&b.id.clone());
-        }
-        let servers: Vec<_> = data
-            .brokers
-            .iter()
-            .flat_map(|b| b.status.servers.iter().map(move |s| (b, s)))
-            .collect();
-        let downloads: Vec<_> = data
-            .brokers
-            .iter()
-            .flat_map(|b| b.status.downloads.iter().map(move |d| (b, d)))
-            .filter(|(_, d)| d.state != "done")
-            .collect();
-        if servers.is_empty() && downloads.is_empty() {
-            kit::empty(
-                ui,
-                icons::PULSE,
-                "Nothing running. Start a model from Launch settings.",
-            );
-        }
-        for (b, d) in &downloads {
-            kit::section(
-                ui,
-                icons::DOWNLOAD_SIMPLE,
-                &format!("Downloading on {}", b.name),
-                false,
-                |_| {},
-                |ui| {
-                    ui.label(format!("{} · {}", d.repo, d.file));
-                    let frac = if d.total > 0 {
-                        d.bytes as f32 / d.total as f32
-                    } else {
-                        0.0
-                    };
-                    kit::meter(ui, frac, p.cyan);
-                    ui.label(
-                        RichText::new(format!(
-                            "{} of {} · {}{}",
-                            search::gb(d.bytes),
-                            search::gb(d.total),
-                            d.state,
-                            if d.error.is_empty() {
-                                String::new()
-                            } else {
-                                format!(" · {}", d.error)
-                            }
-                        ))
-                        .size(12.0)
-                        .color(p.muted),
-                    );
-                },
-            );
-            ui.add_space(12.0);
-        }
-        for (b, s) in &servers {
-            let (state, color) = super::server_state(&p, b.online, &s.state);
-            kit::section(
-                ui,
-                icons::PULSE,
-                &format!("{} on {}", s.served_model_name, b.name),
-                s.state == "crashed",
-                |ui| {
-                    if s.sandboxed {
-                        kit::chip(ui, &icons::label(icons::SHIELD_CHECK, "sandbox"), p.cyan);
-                    }
-                    kit::chip(ui, &format!("● {state}"), color);
-                    self.stop_model_button(ui, model, b, &s.provider_id);
-                },
-                |ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "{} · profile {} · port {} · pid {}{}",
-                            s.runtime,
-                            s.profile_id,
-                            s.port,
-                            s.pid,
-                            if s.last_error_class.is_empty() {
-                                String::new()
-                            } else {
-                                format!(" · last error: {}", s.last_error_class)
-                            }
-                        ))
-                        .size(12.0)
-                        .color(p.muted),
-                    );
-                    if s.state == "loading" {
-                        kit::meter(ui, s.load_pct as f32 / 100.0, p.gold);
-                    }
-                    let kpis = [
-                        ("Speed", format!("{:.1} tok/s", s.tok_s), "median"),
-                        ("First token", format!("{} ms", s.ttft_p50_ms), "median"),
-                        ("Requests", s.requests.to_string(), "since start"),
-                        ("Errors", s.errors.to_string(), "since start"),
-                        (
-                            "Queue",
-                            format!("{} / {}", s.queued, s.in_flight),
-                            "waiting / running",
-                        ),
-                        ("Context", format!("{}K", s.max_model_len / 1024), "tokens"),
-                    ];
-                    kit::Grid::new(150.0).show(ui, kpis.len(), |ui, i, w| {
-                        let (l, v, n) = &kpis[i];
-                        kit::kpi_tile(ui, w, icons::GAUGE, l, v, Some(n), None);
-                    });
-                },
-            );
-            ui.add_space(12.0);
-        }
-        self.logs_ui(ui, data);
     }
 }
 
@@ -1479,8 +1372,8 @@ mod tests {
     }
 
     #[test]
-    fn steps_are_listed_once_in_order() {
-        assert_eq!(Step::ALL.len(), 6);
-        assert_eq!(Step::ALL[0], Step::default());
+    fn the_screen_opens_on_the_overview_and_finding_takes_three_steps() {
+        assert_eq!(Step::default(), Step::Overview);
+        assert_eq!(Step::FLOW, [Step::Find, Step::Variant, Step::Launch]);
     }
 }

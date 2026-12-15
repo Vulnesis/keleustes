@@ -140,9 +140,28 @@ pub struct Stats {
     pub errors: AtomicU64,
     ttft: Mutex<VecDeque<u32>>,
     tokens: Mutex<VecDeque<(Instant, u64)>>,
+    /// When a request last arrived or ended, or the server started.
+    last_active: Mutex<Option<Instant>>,
 }
 
 impl Stats {
+    /// Notes activity now: a request arriving or ending, or a start.
+    pub fn touch(&self) {
+        *self.last_active.lock().unwrap() = Some(Instant::now());
+    }
+
+    /// How long nothing has been in flight or queued; 0 while something is.
+    pub fn idle(&self) -> Duration {
+        if self.in_flight.load(Ordering::Relaxed) + self.queued.load(Ordering::Relaxed) > 0 {
+            return Duration::ZERO;
+        }
+        self.last_active
+            .lock()
+            .unwrap()
+            .map(|t| t.elapsed())
+            .unwrap_or_default()
+    }
+
     pub fn record(&self, ttft_ms: Option<u32>, completion_tokens: u64, ok: bool) {
         self.requests.fetch_add(1, Ordering::Relaxed);
         if !ok {
@@ -193,6 +212,9 @@ pub struct Server {
     pub stats: Stats,
     pub permits: Arc<Semaphore>,
     pub sandboxed: bool,
+    /// Set when the server is being unloaded: new requests are turned away
+    /// while those in flight finish.
+    pub closing: AtomicBool,
     inner: Mutex<Inner>,
     stop: watch::Sender<bool>,
     /// True once the run loop has ended: the process is reaped and its
@@ -235,6 +257,7 @@ pub struct Snapshot {
     pub requests: u64,
     pub errors: u64,
     pub load_pct: u32,
+    pub idle_ms: u64,
 }
 
 impl Server {
@@ -277,6 +300,7 @@ impl Server {
             requests: self.stats.requests.load(Ordering::Relaxed),
             errors: self.stats.errors.load(Ordering::Relaxed),
             load_pct: i.load_pct,
+            idle_ms: self.stats.idle().as_millis() as u64,
         }
     }
 
@@ -482,6 +506,7 @@ impl Supervisor {
             stats: Stats::default(),
             permits: Arc::new(Semaphore::new(concurrency)),
             sandboxed: p.sandbox == SandboxMode::Bwrap,
+            closing: AtomicBool::new(false),
             inner: Mutex::new(Inner {
                 state: Some(State::Starting),
                 ..Default::default()
@@ -490,6 +515,7 @@ impl Supervisor {
             ended: watch::channel(false).0,
             changed: self.changed.clone(),
         });
+        server.stats.touch();
         {
             let mut servers = self.servers.lock().unwrap();
             if self.closed.load(Ordering::Relaxed) {
@@ -505,6 +531,22 @@ impl Supervisor {
         });
         self.changed.notify_one();
         Ok(server)
+    }
+
+    /// Unloads a provider's server: new requests are turned away at once,
+    /// those in flight or queued get up to `drain` to finish, then it stops
+    /// as [`Self::stop`] does.
+    pub async fn unload(&self, provider_id: &str, drain: Duration) -> Option<bool> {
+        let s = self.get(provider_id)?;
+        s.closing.store(true, Ordering::SeqCst);
+        self.changed.notify_one();
+        let until = Instant::now() + drain;
+        while Instant::now() < until
+            && s.stats.in_flight.load(Ordering::SeqCst) + s.stats.queued.load(Ordering::SeqCst) > 0
+        {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        self.stop(provider_id).await
     }
 
     /// Stops a provider's server, waits until its process is gone (so the

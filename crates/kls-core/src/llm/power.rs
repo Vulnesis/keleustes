@@ -61,6 +61,16 @@ pub async fn stop_server(core: &Core, node_id: &str, provider_id: &str) -> Resul
     Ok(())
 }
 
+/// Stops one server and starts it again with the same settings.
+pub async fn restart_server(core: &Core, node_id: &str, provider_id: &str) -> Result<()> {
+    request_action(
+        core,
+        ActionRequest::new(node_id, "server_restart", origin()).param("provider_id", provider_id),
+    )
+    .await?;
+    Ok(())
+}
+
 /// Stops every server on a broker, which stays linked. Asks for all of them
 /// before it reports a failure. Returns how many were asked to stop.
 pub async fn free(core: &Core, node_id: &str) -> Result<usize> {
@@ -119,4 +129,44 @@ pub async fn stop_local(l: local::Local) -> Result<()> {
 /// model; one stopped by its service manager loads what it ran before.
 pub async fn start_local(l: local::Local) -> Result<()> {
     tokio::task::spawn_blocking(move || local::start(&l.exe)).await?
+}
+
+/// Restarts the broker service on this machine. Its models stop and load
+/// again.
+pub async fn restart_local(l: local::Local) -> Result<()> {
+    tokio::task::spawn_blocking(move || local::restart(&l.exe)).await?
+}
+
+/// How long a swap waits for each unload: the broker's drain, then its stop.
+const SWAP_WAIT: std::time::Duration = std::time::Duration::from_secs(200);
+
+/// Makes room, then loads: turns off each provider in `unload` and waits
+/// until its broker says the server is gone (so its memory is free), then
+/// turns `load` on. Nothing is loaded when an unload fails.
+pub async fn swap(core: &Core, unload: &[String], load: &str) -> Result<()> {
+    for id in unload {
+        let row = providers::disable(core, id).await?;
+        let r = super::models::wait(core, &row.id, SWAP_WAIT).await?;
+        if r.state != "done" {
+            bail!(
+                "{id} did not unload ({}{}), so {load} was not loaded",
+                r.state,
+                if r.error.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", r.error)
+                }
+            );
+        }
+    }
+    providers::enable(core, load).await?;
+    if !unload.is_empty() {
+        core.emit(
+            kinds::PROVIDER_SWAPPED,
+            load,
+            &json!({ "unloaded": unload }),
+        )
+        .await?;
+    }
+    Ok(())
 }
