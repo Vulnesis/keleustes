@@ -58,6 +58,50 @@ Deep links: `keleustes://repos/signin[:refresh][:browser|:token][@<connection id
   repositories that appear in it later; the ones already there keep their
   own setting.
 
+## Clones and forges
+
+The Repositories screen has two lists, picked in its left panel.
+
+- **Forges.** Each connection, with its orgs under it. A forge or an org
+  lists every repository Keleustes has for it, with the machines that hold a
+  clone, the last push, the open pull (or merge) requests and the managed
+  switch. The picked org also shows **Manage new repos in &lt;org&gt;** (the
+  org's managed flag), Refresh and Disable. **Sync &lt;forge&gt;** refreshes
+  every connection's orgs and repositories, then polls. Recheck route, Poll
+  now, Sign in again, Disable and Remove are in the `…` menu.
+- **Machines.** Each scanned machine and each Fleet node, with every clone
+  found there ([Readiness](readiness.md)): its path and branch, its remote,
+  and how it links to a forge repository. **Rescan &lt;machine&gt;** scans it
+  again; **Edit scan paths** opens the readiness settings.
+
+A clone links through its forge remote (`origin` when it is on a forge,
+else the first remote on one, else `origin` or the first remote). The
+remote's host picks the connection (`ssh.github.com` counts as github.com,
+`altssh.gitlab.com` as gitlab.com, and a self-hosted host matches its
+connection even when the scanner cannot name the forge). The connection's
+key for the remote's `owner/name` names the repository: `owner/name` on
+github.com, `host/owner/name` elsewhere. Each clone has one link state:
+
+| State | Meaning | What the row offers |
+|---|---|---|
+| Connected | The repository is in the list | its managed switch |
+| Upstream | The forge is connected, the repository is not one of yours | a note: fork it to manage pull requests |
+| Forge not connected | No connection for the remote's host | **Connect &lt;forge&gt;** (none for Bitbucket, which Keleustes cannot connect) |
+| Local only | No remote on a forge | **Link to a forge repo** |
+
+Only forge repositories can be managed. A clone's switch is its forge
+repository's switch, so the two lists always agree, and a clone in any
+other state has no switch. **Link to a forge repo** picks a repository and
+gives the `git -C <folder> remote add origin <url>` command to run on that
+machine: no allowed host action changes a remote, so Keleustes does not run
+it. The next scan links the clone.
+
+Rows have checkboxes (in the machine list, only linked clones). The bulk bar
+manages or stops managing every picked repository in one write
+(`set_repos_managed`), audited once as `repos_managed` with every key; More
+holds mirroring, labels, watching and workflows. **All / Managed / Not
+managed** count what the search leaves.
+
 ## Install the CLIs
 
 | | Arch / CachyOS | macOS | Windows |

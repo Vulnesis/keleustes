@@ -115,6 +115,25 @@ fn told<T>(machine: &str, node: &str, f: impl FnOnce(&mut Told) -> T) -> T {
     f(all.entry((machine.into(), node.into())).or_default())
 }
 
+/// A belai remote worked out here. belai resolves SSH host aliases
+/// (`git@github-work:…` with `ssh -G`) and reports the real host: that host
+/// is kept for an SSH URL when it is a plain host name, else the URL's.
+pub fn node_remote(m: &pb::ReadinessRemote) -> pb::ReadinessRemote {
+    let mut out = kls_scan::git::remote(&m.name, &m.url);
+    let host = m.host.trim().to_ascii_lowercase();
+    let plain = !host.is_empty()
+        && host.len() <= 253
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+        && !host.starts_with('-');
+    if plain && host != out.host && kls_scan::git::is_ssh(&out.url) {
+        out.forge = kls_scan::git::forge_of(&host).into();
+        out.host = host;
+    }
+    out
+}
+
 /// Takes in a report or heartbeat from `node_id` (a node of `node_kind`).
 pub async fn receive(
     core: &Core,
@@ -139,7 +158,7 @@ pub async fn receive(
     if node_kind == "node" {
         for r in &mut report.repos {
             for m in &mut r.remotes {
-                *m = kls_scan::git::remote(&m.name, &m.url);
+                *m = node_remote(m);
             }
         }
         // It looks for what the last answer listed, without saying so.
@@ -238,4 +257,40 @@ pub async fn receive(
         config: Some(config),
         rescans,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rm(url: &str, host: &str) -> pb::ReadinessRemote {
+        pb::ReadinessRemote {
+            name: "origin".into(),
+            url: url.into(),
+            host: host.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_resolved_ssh_alias_keeps_its_real_host() {
+        let m = node_remote(&rm("git@github-work:acme/api.git", "GitHub.com"));
+        assert_eq!(
+            (
+                m.host.as_str(),
+                m.forge.as_str(),
+                m.owner.as_str(),
+                m.repo.as_str()
+            ),
+            ("github.com", "github", "acme", "api")
+        );
+        // Without belai's answer the alias stays unknown.
+        let m = node_remote(&rm("git@github-work:acme/api.git", ""));
+        assert_eq!((m.host.as_str(), m.forge.as_str()), ("github-work", ""));
+        // An https URL names its host itself, and junk is ignored.
+        let m = node_remote(&rm("https://gitlab.com/acme/ops.git", "github.com"));
+        assert_eq!(m.host, "gitlab.com");
+        let m = node_remote(&rm("git@github-work:acme/api.git", "-oProxy x"));
+        assert_eq!(m.host, "github-work");
+    }
 }
