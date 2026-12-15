@@ -124,7 +124,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-latest,   protoc: osx-universal_binary }
+          # The Intel pool: the macOS code paths (tray, keyring, notifications)
+          # are the same on both chips, and GitHub's arm64 pool cancelled this
+          # job unstarted three times on 2026-12-15 ("not acquired by Runner of
+          # type hosted"). Release still builds and smoke-tests arm64.
+          - { os: macos-15-intel, protoc: osx-universal_binary }
           - { os: windows-latest, protoc: win64 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
