@@ -203,6 +203,8 @@ struct HarnessCtx {
     startup: kls_core::harness::StartupTable,
     /// Stored MCP bindings (names only) the dialog may attach.
     mcp: Vec<McpBinding>,
+    /// Local models (Local models screen) a belai session may run on.
+    local_models: Vec<kls_core::llm::providers::SessionModel>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -439,7 +441,7 @@ impl Screen {
         });
         let harness_ctx = Loader::new(
             model,
-            &["harness.", "vault.", "session.ended"],
+            &["harness.", "vault.", "session.ended", "llm.provider."],
             |core| async move {
                 let ended = core
                     .store()
@@ -514,6 +516,9 @@ impl Screen {
                         .into_iter()
                         .map(|b| b.binding)
                         .collect(),
+                    local_models: kls_core::llm::providers::session_models(&core)
+                        .await
+                        .unwrap_or_default(),
                 })
             },
         );

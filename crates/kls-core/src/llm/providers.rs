@@ -532,6 +532,62 @@ pub async fn dispatch_doc(core: &Core, p: &LlmProvider) -> Result<Value> {
     }))
 }
 
+/// A local model a belai session can run on: the provider name a belai host
+/// knows it by (`local-<id>`) and the model name it serves.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SessionModel {
+    pub provider: String,
+    pub model: String,
+    /// The provider's display name.
+    pub name: String,
+    /// The broker node serving it.
+    pub node_id: String,
+    /// Its server is on and it is offered to belai hosts. When not, starting
+    /// a session on it turns both on first ([`ready_for_session`]).
+    pub ready: bool,
+}
+
+/// Every local model a session may pick, ready ones first, then by model.
+pub async fn session_models(core: &Core) -> Result<Vec<SessionModel>> {
+    let mut out: Vec<SessionModel> = core
+        .store()
+        .llm_providers()
+        .await?
+        .into_iter()
+        .filter(|p| !p.served_model_name.is_empty())
+        .map(|p| SessionModel {
+            provider: vault_provider(&p.id),
+            model: p.served_model_name.clone(),
+            name: p.name.clone(),
+            node_id: p.node_id.clone(),
+            ready: p.enabled && p.dispatch_enabled,
+        })
+        .collect();
+    out.sort_by(|a, b| b.ready.cmp(&a.ready).then_with(|| a.model.cmp(&b.model)));
+    Ok(out)
+}
+
+/// Before a session starts on a local provider (`local-<id>`): starts its
+/// server when it is off and offers it to belai hosts when it is not.
+/// Returns whether anything had to change; a provider name that is not a
+/// local one is left alone.
+pub async fn ready_for_session(core: &Core, provider: &str) -> Result<bool> {
+    let Some(id) = provider.strip_prefix("local-") else {
+        return Ok(false);
+    };
+    let p = get(core, id).await?;
+    if p.enabled && p.dispatch_enabled {
+        return Ok(false);
+    }
+    if !p.enabled {
+        enable(core, id).await?;
+    }
+    if !p.dispatch_enabled {
+        set_dispatch(core, id, true).await?;
+    }
+    Ok(true)
+}
+
 /// Providers that are on and offered to belai hosts.
 pub async fn dispatchable(core: &Core) -> Result<Vec<LlmProvider>> {
     Ok(core
@@ -555,6 +611,47 @@ mod tests {
         assert!(!valid_id(""));
         assert_eq!(key_env("gemma-4-e4b"), "KLS_LOCAL_GEMMA_4_E4B_KEY");
         assert_eq!(vault_provider("x"), "local-x");
+    }
+
+    #[tokio::test]
+    async fn every_local_model_is_offered_to_sessions_ready_ones_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open(dir.path(), None).await.unwrap();
+        let store = core.store();
+        for (id, model, on) in [
+            ("minicpm", "minicpm4.1-8b", false),
+            ("nanbeige", "nanbeige4.1-3b", true),
+        ] {
+            store
+                .upsert_llm_provider(&LlmProvider {
+                    id: id.into(),
+                    name: id.into(),
+                    node_id: "b1".into(),
+                    served_model_name: model.into(),
+                    enabled: on,
+                    dispatch_enabled: on,
+                    reach: "auto".into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+        let list = session_models(&core).await.unwrap();
+        let got: Vec<_> = list
+            .iter()
+            .map(|m| (m.provider.as_str(), m.model.as_str(), m.ready))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("local-nanbeige", "nanbeige4.1-3b", true),
+                ("local-minicpm", "minicpm4.1-8b", false),
+            ]
+        );
+        // Ready already, or not a local provider: nothing to do.
+        assert!(!ready_for_session(&core, "local-nanbeige").await.unwrap());
+        assert!(!ready_for_session(&core, "anthropic").await.unwrap());
+        assert!(ready_for_session(&core, "local-nobody").await.is_err());
     }
 
     #[tokio::test]

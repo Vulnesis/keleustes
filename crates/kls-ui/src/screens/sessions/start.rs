@@ -15,6 +15,7 @@ use kls_core::DispatchSpec;
 use kls_core::gateway::{McpBinding, Trigger};
 use kls_core::harness::{HarnessInfo, HarnessRequest};
 use kls_core::hosts::Origin;
+use kls_core::llm::providers::SessionModel;
 use kls_core::native::AdoptRequest;
 use kls_core::sessions::Dispatch;
 use kls_core::sessions::start::{self, EFFORTS, MAX_DIRS, StartFields};
@@ -174,6 +175,12 @@ enum Phase {
 const WITHOUT_BELAI: &str =
     "belai is not running here, so prompts are not screened and there is no belai sandbox.";
 
+/// Under a local model whose server is on and offered to belai hosts.
+const LOCAL_ON: &str = "A local model, served by Keleustes.";
+/// Under a local model that is off.
+const LOCAL_OFF: &str =
+    "A local model that is off: starting the session starts its server and offers it to the host.";
+
 /// What the form is drawn from.
 struct Facts<'a> {
     rows: Vec<NodeRow>,
@@ -223,11 +230,41 @@ impl<'a> Facts<'a> {
         out
     }
 
-    fn models(&self, provider: &str) -> Vec<String> {
+    /// What the host advertises for `provider`; for the host default (""),
+    /// what it advertises for any provider.
+    fn advertised(&self, provider: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
         let caps = self.node.map(|x| &x.host.capabilities);
-        caps.and_then(|c| c.models.iter().find(|m| m.provider == provider))
-            .map(|m| m.models.clone())
-            .unwrap_or_default()
+        let lists = caps.iter().flat_map(|c| c.models.iter());
+        for m in lists.filter(|m| provider.is_empty() || m.provider == provider) {
+            for v in &m.models {
+                if !out.contains(v) {
+                    out.push(v.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// The models the Model field offers: the host's for `provider`, then
+    /// every local model (Local models), which runs on its own provider.
+    fn models(&self, provider: &str) -> Vec<String> {
+        let mut out = self.advertised(provider);
+        for l in &self.ctx.local_models {
+            if !out.contains(&l.model) {
+                out.push(l.model.clone());
+            }
+        }
+        out
+    }
+
+    /// The local model `model` names, when the host does not offer it under
+    /// `provider` itself.
+    fn local(&self, provider: &str, model: &str) -> Option<&SessionModel> {
+        if model.is_empty() || self.advertised(provider).iter().any(|m| m == model) {
+            return None;
+        }
+        self.ctx.local_models.iter().find(|l| l.model == model)
     }
 }
 
@@ -864,6 +901,11 @@ impl NewSession {
                     let mut all = vec![(String::new(), "Host default".to_string())];
                     let listed = f.offered(|n| &n.host.capabilities.providers);
                     all.extend(listed.into_iter().map(|p| (p.clone(), p)));
+                    for l in &f.ctx.local_models {
+                        if !all.iter().any(|(v, _)| *v == l.provider) {
+                            all.push((l.provider.clone(), format!("{} · local", l.name)));
+                        }
+                    }
                     let was = self.provider.clone();
                     if Field::new("Provider")
                         .fallback(was.clone())
@@ -875,11 +917,20 @@ impl NewSession {
                         self.model.clear();
                     }
                 } else {
-                    Field::new("Model").hint("Host default").suggest(
+                    let help = match f.local(&self.provider, &self.model) {
+                        Some(l) if !l.ready => LOCAL_OFF,
+                        Some(_) => LOCAL_ON,
+                        None => "",
+                    };
+                    Field::new("Model").hint("Host default").help(help).suggest(
                         ui,
                         &mut self.model,
                         &f.models(&self.provider),
                     );
+                    // A local model runs on its own provider.
+                    if let Some(l) = f.local(&self.provider, &self.model) {
+                        self.provider = l.provider.clone();
+                    }
                 }
             });
         });
@@ -1178,6 +1229,9 @@ async fn deliver(
             origin,
         } => {
             core.gateway()?;
+            // A local model that is off: start its server and offer it to
+            // the host before the session asks for it.
+            kls_core::llm::providers::ready_for_session(core, &spec.provider).await?;
             Reply::Sent(start::dispatch(core, &node_id, *spec, &fields, &origin).await?)
         }
     })
