@@ -21,6 +21,7 @@ use kls_core::sessions::Dispatch;
 use kls_core::sessions::start::{self, EFFORTS, MAX_DIRS, StartFields};
 use kls_store::vault::SecretMeta;
 use kls_store::{Node, now_ms};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -146,6 +147,20 @@ pub(super) struct NewSession {
     attach: AttachBox,
     /// The host page it was opened from.
     host: Option<Preset>,
+    /// The chosen harness's launch options (`harness::options`), by key:
+    /// the text of each, the switches on, and the text-or-file ones set to
+    /// File. They belong to `opts_of` and go when another is picked.
+    opt_text: BTreeMap<String, String>,
+    opt_on: BTreeSet<String>,
+    opt_file: BTreeSet<String>,
+    opts_of: String,
+    /// Lines applied after start, before hand-off (a control or a prompt
+    /// each).
+    after_start: String,
+    /// belai: guardrails off after start, where the host allows it.
+    guardrails_off: bool,
+    /// The rail lists what the node found but cannot start.
+    show_unavailable: bool,
 
     /// Dispatch sent; waiting for its outcome ("" until its id is known).
     sent: Option<String>,
@@ -398,6 +413,7 @@ impl NewSession {
             f.workspace = self.workspace.trim().to_string();
             f.git_sync = self.git_sync;
             f.answers_json = self.answers.trim().to_string();
+            f.after_start = self.belai_after_start();
             f.attachments = self.attach.list();
             for (k, v, _) in GATES {
                 if self.gate_on.iter().any(|g| g == k) {
@@ -437,29 +453,6 @@ impl NewSession {
             .map(|d| d.trim().to_string())
             .filter(|d| !d.is_empty() && d != self.cwd.trim())
             .collect()
-    }
-
-    /// How many options differ from the host's defaults.
-    fn changed(&self) -> usize {
-        let mut on = vec![!self.effort.is_empty(), self.ask.is_some()];
-        let mut n = self.mcp.len();
-        if self.run == RunAs::Session {
-            n += self.gate_on.len() + self.extra_dirs().len();
-            on.extend([
-                self.git_sync.is_some(),
-                !self.commit_mode.is_empty(),
-                !self.workspace.trim().is_empty(),
-                !self.answers.trim().is_empty(),
-            ]);
-        } else {
-            on.extend([
-                self.stay,
-                self.stay && !self.stay_idle_min.trim().is_empty(),
-                self.run == RunAs::Crew && self.fill,
-                !self.clone.trim().is_empty(),
-            ]);
-        }
-        n + on.into_iter().filter(|x| *x).count()
     }
 
     /// The ended sessions of the chosen harness in this directory.
@@ -520,6 +513,8 @@ impl NewSession {
                     ..Default::default()
                 }));
             }
+            req.options = self.harness_options();
+            req.after_start = self.after_start.trim().to_string();
             // Picked in another directory, so no longer in view.
             if !self.resumable(ctx).iter().any(|r| r.id == req.resume) {
                 req.resume.clear();
@@ -640,7 +635,13 @@ impl NewSession {
         }
         if let Some(h) = self.harness() {
             let known = f.harnesses.iter().any(|x| x.id == h && x.launchable());
-            return (!known).then(|| format!("This node cannot start {h}. Choose an agent."));
+            if !known {
+                return Some(format!("This node cannot start {h}. Choose an agent."));
+            }
+            if self.adopts(f.ctx).is_some() {
+                return None;
+            }
+            return self.launch(f).error.map(|e| format!("{e}."));
         }
         match self.run {
             RunAs::Worker if self.agent.trim().is_empty() => {
@@ -707,9 +708,282 @@ impl NewSession {
         format!("{target} · {} mode", mode.replace('_', " "))
     }
 
+    /// The chosen harness's launch options as `HarnessRequest.options`
+    /// takes them; unset ones are left out.
+    fn harness_options(&self) -> BTreeMap<String, serde_json::Value> {
+        use kls_core::harness::options::Kind;
+        let Some(h) = self.harness() else {
+            return BTreeMap::new();
+        };
+        let mut out = BTreeMap::new();
+        for o in kls_core::harness::options::of(h) {
+            let text = self.opt_text.get(&o.key).map(|t| t.trim()).unwrap_or("");
+            let v = match o.kind {
+                Kind::Switch if self.opt_on.contains(&o.key) => serde_json::Value::Bool(true),
+                Kind::Switch => continue,
+                _ if text.is_empty() => continue,
+                Kind::TextOrFile if self.opt_file.contains(&o.key) => {
+                    serde_json::json!({ "file": text })
+                }
+                Kind::TextOrFile => serde_json::json!({ "text": text }),
+                _ => text.into(),
+            };
+            out.insert(o.key.clone(), v);
+        }
+        out
+    }
+
+    /// Options belong to one harness: picking another starts them afresh.
+    fn sync_options(&mut self) {
+        let now = self.harness().unwrap_or_default().to_string();
+        if self.opts_of != now {
+            self.opt_text.clear();
+            self.opt_on.clear();
+            self.opt_file.clear();
+            self.opts_of = now;
+        }
+    }
+
+    /// What a belai session applies after start: guardrails off first,
+    /// where asked, then the person's lines.
+    fn belai_after_start(&self) -> String {
+        let mut lines = Vec::new();
+        if self.guardrails_off {
+            lines.push(GUARDRAILS_OFF.to_string());
+        }
+        let own = self.after_start.trim();
+        if !own.is_empty() {
+            lines.push(own.to_string());
+        }
+        lines.join("\n")
+    }
+
+    /// Back to what the host does by itself; the task, node and directory
+    /// stay.
+    fn reset_options(&mut self) {
+        *self = Self {
+            serial: self.serial,
+            node_id: std::mem::take(&mut self.node_id),
+            cwd: std::mem::take(&mut self.cwd),
+            prompt: std::mem::take(&mut self.prompt),
+            picker: AgentPicker {
+                harness: self.picker.harness.take(),
+                ..Default::default()
+            },
+            mode: if self.host.is_some() {
+                String::new()
+            } else {
+                "agent".into()
+            },
+            host: self.host.take(),
+            attach: std::mem::take(&mut self.attach),
+            show_unavailable: self.show_unavailable,
+            ..Default::default()
+        };
+        self.opts_of = self.harness().unwrap_or_default().to_string();
+    }
+
+    /// What Start will do, for the launch plan: the command or request,
+    /// what is applied after start, and why it cannot be planned.
+    fn launch(&self, f: &Facts<'_>) -> Launch {
+        if let Some(h) = self
+            .harness()
+            .and_then(|h| f.harnesses.iter().find(|x| x.id == h))
+        {
+            let req = self
+                .picker
+                .request(&self.node_id, &self.cwd, &self.prompt)
+                .map(|mut r| {
+                    r.options = self.harness_options();
+                    r.after_start = self.after_start.clone();
+                    r
+                })
+                .unwrap_or_default();
+            let bin = std::path::Path::new(&h.path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty())
+                .unwrap_or(&h.id)
+                .to_string();
+            return match kls_core::harness::launch_plan(&req, h) {
+                Ok(p) => {
+                    let mut lines = Vec::new();
+                    if !self.picker.mode.is_empty() {
+                        lines.push(format!("mode {}", self.picker.mode));
+                    }
+                    if !req.model.is_empty() {
+                        lines.push(format!("--model {}", req.model));
+                    }
+                    let set = req.options.len();
+                    lines.extend(shell_words(&p.args));
+                    let mut cmd = bin.clone();
+                    if p.json {
+                        cmd.push_str("  (JSON mode)");
+                    }
+                    for l in &lines {
+                        cmd.push_str(" \\\n  ");
+                        cmd.push_str(l);
+                    }
+                    Launch {
+                        cmd,
+                        note: format!(
+                            "Keleustes starts {} with these, after the node's own flags for the mode.",
+                            h.name
+                        ),
+                        set: set
+                            + usize::from(!req.model.is_empty())
+                            + usize::from(!self.picker.mode.is_empty()),
+                        after: p.after_start,
+                        json: p.json,
+                        error: None,
+                    }
+                }
+                Err(e) => Launch {
+                    cmd: bin,
+                    error: Some(sentence(&e)),
+                    ..Default::default()
+                },
+            };
+        }
+        let mut lines = Vec::new();
+        let mut kv = |k: &str, v: &str| {
+            if !v.trim().is_empty() {
+                lines.push(format!("{k}={}", v.trim()));
+            }
+        };
+        kv(
+            "run_as",
+            if self.run == RunAs::Session {
+                ""
+            } else {
+                self.kind()
+            },
+        );
+        // Agent is the dialog's own default; Fleet's leaves it to the host.
+        kv("mode", if self.mode == "agent" { "" } else { &self.mode });
+        kv("provider", &self.provider);
+        kv("model", &self.model);
+        kv(
+            "profile",
+            if self.run == RunAs::Crew {
+                &self.crew
+            } else {
+                &self.agent
+            },
+        );
+        kv("effort", &self.effort);
+        let on_off = |v: Option<bool>| match v {
+            Some(true) => "on",
+            Some(false) => "off",
+            None => "",
+        };
+        kv("ask", on_off(self.ask));
+        if self.run == RunAs::Session {
+            kv("git_sync", on_off(self.git_sync));
+            kv("workspace", &self.workspace);
+            kv("commit_mode", &self.commit_mode);
+            for (k, v, _) in GATES {
+                if self.gate_on.iter().any(|g| g == k) {
+                    kv(k, v);
+                }
+            }
+            kv("dirs", &self.extra_dirs().join(","));
+        } else {
+            kv("clone", &self.clone);
+            kv("stay", if self.stay { "on" } else { "" });
+        }
+        kv(
+            "mcp",
+            &self
+                .mcp
+                .iter()
+                .map(|(s, k)| format!("{s}:{k}"))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        let after = match kls_core::sessions::handoff::steps_of(&self.belai_after_start()) {
+            Ok(s) => s.iter().map(|s| s.label()).collect(),
+            Err(e) => {
+                return Launch {
+                    error: Some(sentence(&e)),
+                    ..Default::default()
+                };
+            }
+        };
+        let node = f.node.map_or("the node", |n| n.name.as_str());
+        let set = lines.len();
+        Launch {
+            cmd: format!(
+                "belai rc · {node}\nPOST /sessions\n{}",
+                if lines.is_empty() {
+                    "host defaults".to_string()
+                } else {
+                    lines.join("\n")
+                }
+            ),
+            note: "Sent to belai rc on the node as the session request.".into(),
+            set,
+            after: if self.run == RunAs::Session {
+                after
+            } else {
+                Vec::new()
+            },
+            json: false,
+            error: None,
+        }
+    }
+
     // ---- form ----------------------------------------------------------------
 
+    /// The three columns: agents, the form, the launch plan. Narrower, the
+    /// plan goes under the form, then the agents become a list above it.
+    fn panes_ui(&mut self, d: &mut Parts<'_>, model: &Model, f: &Facts<'_>) {
+        let opened = d.opened;
+        let w = d.ui().available_width();
+        let rail = !self.auto() && w >= NARROW;
+        if w >= WIDE {
+            let widths = [Some(RAIL_W), None, Some(PLAN_W)];
+            let widths = if rail { &widths[..] } else { &widths[1..] };
+            d.panes(widths, &[widths.len() - 1], |ui, i| match (rail, i) {
+                (true, 0) => self.rail_ui(ui, f),
+                (true, 1) | (false, 0) => self.form_ui(ui, model, f, opened),
+                _ => self.plan_ui(ui, f),
+            });
+        } else if rail {
+            d.panes(&[Some(RAIL_W), None], &[], |ui, i| {
+                if i == 0 {
+                    self.rail_ui(ui, f);
+                } else {
+                    self.form_ui(ui, model, f, opened);
+                    self.plan_ui(ui, f);
+                }
+            });
+        } else {
+            d.body(|ui| {
+                if !self.auto() {
+                    self.rail_ui(ui, f);
+                }
+                self.form_ui(ui, model, f, opened);
+                self.plan_ui(ui, f);
+            });
+        }
+    }
+
+    fn rail_ui(&mut self, ui: &mut Ui, f: &Facts<'_>) {
+        if self.auto() {
+            return;
+        }
+        let version = f.node.map_or("", |x| x.host.belai_version.as_str());
+        let belai = (!f.without_belai()).then_some(version);
+        let node = f.node.map_or("this node", |n| n.name.as_str());
+        let mut show = self.show_unavailable;
+        self.picker
+            .rail_ui(ui, node, belai, &f.harnesses, &mut show);
+        self.show_unavailable = show;
+    }
+
     fn form_ui(&mut self, ui: &mut Ui, model: &Model, f: &Facts<'_>, opened: bool) {
+        self.sync_options();
         let adopts = self.adopts(f.ctx).is_some();
         let files = self.takes_files();
         ui.vertical(|ui| {
@@ -722,7 +996,7 @@ impl NewSession {
                     "Nothing is sent with a session that goes on as it is. Write to it once it opens.",
                 )
                 .focus(opened)
-                .area_with(ui, prompt, 4, |ui, _| {
+                .area_with(ui, prompt, 3, |ui, _| {
                     if files {
                         attach.bar(ui);
                     }
@@ -732,23 +1006,9 @@ impl NewSession {
             }
         });
         self.place_ui(ui, f);
-        if !self.auto() {
-            let version = f.node.map_or("", |x| x.host.belai_version.as_str());
-            let belai = (!f.without_belai()).then_some(version);
-            self.picker.agent_ui(ui, belai, &f.harnesses);
-        }
-        if self.harness().is_some() {
-            let resumable = self.resumable(f.ctx);
-            self.picker
-                .options_ui(ui, &f.harnesses, &f.ctx.policy, &f.ctx.keys, &resumable);
-            if f.without_belai() {
-                help_line(ui, WITHOUT_BELAI, palette(ui.ctx()).muted);
-            }
-            return;
-        }
-        self.run_ui(ui, f);
-        self.model_ui(ui, f);
         if self.auto() {
+            self.run_ui(ui, f);
+            self.model_ui(ui, f);
             Field::new("Repository")
                 .optional()
                 .mono()
@@ -757,20 +1017,529 @@ impl NewSession {
                 .text(ui, &mut self.clone);
             return;
         }
-        let p = palette(ui.ctx());
-        kit::hline_full(ui, p.line);
-        let count = match self.changed() {
-            0 => "All host defaults".to_string(),
-            n => format!("{n} changed from host defaults"),
-        };
-        let label = format!("Options · {count}");
-        field::disclosure(
+        let info = self
+            .harness()
+            .and_then(|h| f.harnesses.iter().find(|x| x.id == h))
+            .cloned();
+        match info {
+            Some(h) => self.harness_form(ui, f, &h, adopts),
+            None => self.belai_form(ui, f),
+        }
+    }
+
+    fn harness_form(&mut self, ui: &mut Ui, f: &Facts<'_>, h: &HarnessInfo, adopts: bool) {
+        let resumable = self.resumable(f.ctx);
+        kit::section(
             ui,
-            ("new_session", self.serial),
-            (&label, &label),
+            icons::TERMINAL_WINDOW,
+            "Session",
             false,
-            |ui| self.options_ui(ui, f),
+            |_| {},
+            |ui| {
+                ui.spacing_mut().item_spacing.y = GAP;
+                self.picker
+                    .options_ui(ui, &f.harnesses, &f.ctx.policy, &f.ctx.keys, &resumable);
+                if f.without_belai() {
+                    help_line(ui, WITHOUT_BELAI, palette(ui.ctx()).muted);
+                }
+            },
         );
+        if adopts {
+            return;
+        }
+        let json = kls_core::harness::runs_json(&self.picker.run, h);
+        let opts = kls_core::harness::options::of(&h.id);
+        let mut sections: Vec<&str> = Vec::new();
+        for o in opts {
+            if !sections.contains(&o.section.as_str()) {
+                sections.push(&o.section);
+            }
+        }
+        for s in sections {
+            let here: Vec<&'static kls_core::harness::options::Opt> =
+                opts.iter().filter(|o| o.section == s).collect();
+            kit::section(
+                ui,
+                icons::SLIDERS,
+                s,
+                false,
+                |_| {},
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = GAP;
+                    self.catalog_ui(ui, &here, json);
+                },
+            );
+        }
+        if opts.is_empty() {
+            help_line(
+                ui,
+                &format!("Keleustes knows no launch options of {} yet.", h.name),
+                palette(ui.ctx()).muted,
+            );
+        }
+        self.after_start_ui(ui, json, true);
+    }
+
+    /// The catalog's options, two to a row; long ones take the row.
+    fn catalog_ui(
+        &mut self,
+        ui: &mut Ui,
+        opts: &[&'static kls_core::harness::options::Opt],
+        json: bool,
+    ) {
+        use kls_core::harness::options::Kind;
+        let wide = |o: &kls_core::harness::options::Opt| o.kind == Kind::TextOrFile;
+        let mut i = 0;
+        while i < opts.len() {
+            if wide(opts[i]) || i + 1 >= opts.len() || wide(opts[i + 1]) {
+                self.option_ui(ui, opts[i], json);
+                i += 1;
+            } else {
+                let pair = [opts[i], opts[i + 1]];
+                field::row(ui, 240.0, 2, |ui, j| self.option_ui(ui, pair[j], json));
+                i += 2;
+            }
+        }
+    }
+
+    fn option_ui(&mut self, ui: &mut Ui, o: &'static kls_core::harness::options::Opt, json: bool) {
+        use kls_core::harness::options::Kind;
+        let file = self.opt_file.contains(&o.key);
+        let template = if file && !o.file_flag.is_empty() {
+            &o.file_flag
+        } else {
+            &o.flag
+        };
+        let flag = template
+            .iter()
+            .filter(|a| !a.contains("{value}") || a.len() > "{value}".len())
+            .map(|a| a.replace("{value}", "…"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let why = if !o.blocked.is_empty() {
+            Some(o.blocked.clone())
+        } else if json && !o.json_ok {
+            Some("JSON mode cannot pass it. Run it in a terminal to set it.".to_string())
+        } else {
+            None
+        };
+        let field = Field::new(&o.label)
+            .salt(("harness_opt", &o.key))
+            .tag("launch")
+            .flag(&flag)
+            .hint(o.placeholder.clone())
+            .help(o.help.clone());
+        let field = match why {
+            Some(w) => field.disabled(w),
+            None => field,
+        };
+        match o.kind {
+            Kind::Switch => {
+                let mut on = self.opt_on.contains(&o.key);
+                if field.switch(ui, &mut on).changed() {
+                    if on {
+                        self.opt_on.insert(o.key.clone());
+                    } else {
+                        self.opt_on.remove(&o.key);
+                    }
+                }
+            }
+            Kind::Select => {
+                let mut all = vec![(String::new(), "Harness default".to_string())];
+                all.extend(o.values.iter().map(|v| (v.clone(), v.clone())));
+                let v = self.opt_text.entry(o.key.clone()).or_default();
+                field.select(ui, v, &all);
+            }
+            Kind::Text | Kind::List => {
+                let v = self.opt_text.entry(o.key.clone()).or_default();
+                field.mono().text(ui, v);
+            }
+            Kind::TextOrFile => {
+                let mut file = file;
+                let v = self.opt_text.entry(o.key.clone()).or_default();
+                field.text_or_file(ui, &mut file, v, 2, "~/prompts/house-rules.md");
+                if file {
+                    self.opt_file.insert(o.key.clone());
+                } else {
+                    self.opt_file.remove(&o.key);
+                }
+            }
+        }
+    }
+
+    /// "Send before hand-off": lines applied once the session runs.
+    fn after_start_ui(&mut self, ui: &mut Ui, json: bool, harness: bool) {
+        kit::section(
+            ui,
+            icons::HOURGLASS,
+            "After start",
+            false,
+            |_| {},
+            |ui| {
+                ui.spacing_mut().item_spacing.y = GAP;
+                let wrong = kls_core::sessions::handoff::steps_of(&self.after_start).err();
+                let help = if json && harness {
+                    "Sent as prompts once the session is ready. In JSON mode a /command is skipped."
+                } else {
+                    "Typed into the session once it is ready, before you get it: a /command or a message per line."
+                };
+                Field::new("Send before hand-off")
+                    .optional()
+                    .tag("after start")
+                    .hint("One /command or message per line")
+                    .help(help)
+                    .error(
+                        wrong
+                            .map(|e| format!("{}.", sentence(&e)))
+                            .unwrap_or_default(),
+                    )
+                    .area(ui, &mut self.after_start, 2);
+            },
+        );
+    }
+
+    fn belai_form(&mut self, ui: &mut Ui, f: &Facts<'_>) {
+        let session = self.run == RunAs::Session;
+        kit::section(
+            ui,
+            icons::ROBOT,
+            "Run",
+            false,
+            |_| {},
+            |ui| {
+                ui.spacing_mut().item_spacing.y = GAP;
+                self.run_ui(ui, f);
+                self.model_ui(ui, f);
+                let default = || (String::new(), "Host default".to_string());
+                let mut all = vec![default()];
+                all.extend(EFFORTS.map(|e| (e.to_string(), sentence(e))));
+                Field::new("Effort")
+                    .tag("launch")
+                    .flag("effort")
+                    .width(260.0)
+                    .select(ui, &mut self.effort, &all);
+            },
+        );
+        if session {
+            kit::section(
+                ui,
+                icons::SHIELD_WARNING,
+                "Guardrails and gates",
+                false,
+                |_| {},
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = GAP;
+                    self.gates_ui(ui, f);
+                },
+            );
+            kit::section(
+                ui,
+                icons::FOLDER,
+                "Git and workspace",
+                false,
+                |_| {},
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = GAP;
+                    self.workspace_ui(ui, f);
+                },
+            );
+        } else {
+            kit::section(
+                ui,
+                icons::USERS,
+                "Worker",
+                false,
+                |_| {},
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = GAP;
+                    self.worker_options_ui(ui);
+                    let on_off = [
+                        (None, "Host default"),
+                        (Some(true), "On"),
+                        (Some(false), "Off"),
+                    ];
+                    Field::new("Ask").tag("launch").flag("ask").segments(
+                        ui,
+                        &mut self.ask,
+                        &on_off,
+                    );
+                },
+            );
+        }
+        kit::section(
+            ui,
+            icons::PLUG,
+            "Behaviour",
+            false,
+            |_| {},
+            |ui| {
+                ui.spacing_mut().item_spacing.y = GAP;
+                self.mcp_ui(ui, &f.ctx.mcp);
+                if session {
+                    self.answers_ui(ui);
+                }
+            },
+        );
+        if session {
+            self.after_start_ui(ui, false, false);
+        }
+    }
+
+    fn gates_ui(&mut self, ui: &mut Ui, f: &Facts<'_>) {
+        let (controls, may) = f
+            .node
+            .and_then(|n| f.ctx.gates.get(&n.id).copied())
+            .unwrap_or_default();
+        let why = if !controls {
+            "This host takes no controls (belai rc --web-controls), so guardrails stay on."
+        } else if !may {
+            "This host keeps guardrails on (belai rc --web-allow-guardrails-off turns that off)."
+        } else {
+            ""
+        };
+        if !why.is_empty() {
+            self.guardrails_off = false;
+        }
+        let mut on = !self.guardrails_off;
+        let p = palette(ui.ctx());
+        let r = Field::new("Guardrails")
+            .tag("after start")
+            .flag(GUARDRAILS_OFF)
+            .help(if on {
+                ""
+            } else {
+                "Off: belai screens nothing this session runs. Turned off once it starts."
+            })
+            .disabled_if(!why.is_empty(), why)
+            .switch(ui, &mut on);
+        if r.changed() {
+            self.guardrails_off = !on;
+        }
+        if self.guardrails_off {
+            help_line(
+                ui,
+                &icons::label(icons::WARNING, "Guardrails will be off."),
+                p.amber,
+            );
+        }
+        let gates: Vec<(&str, &str)> = GATES.iter().map(|(k, _, l)| (*k, *l)).collect();
+        field::row(ui, 200.0, 2, |ui, i| {
+            for (k, label) in gates.iter().skip(i).step_by(2) {
+                let mut g = self.gate_on.iter().any(|x| x == k);
+                if Field::new(label)
+                    .tag("launch")
+                    .flag(k)
+                    .switch(ui, &mut g)
+                    .changed()
+                {
+                    if g {
+                        self.gate_on.push(k.to_string());
+                    } else {
+                        self.gate_on.retain(|x| x != k);
+                    }
+                }
+            }
+        });
+        help_line(ui, "Gates only tighten what the host does.", p.muted);
+        let on_off = [
+            (None, "Host default"),
+            (Some(true), "On"),
+            (Some(false), "Off"),
+        ];
+        field::row(ui, 240.0, 2, |ui, i| {
+            if i == 0 {
+                Field::new("Ask")
+                    .tag("launch")
+                    .flag("ask")
+                    .segments(ui, &mut self.ask, &on_off);
+            } else {
+                let mut all = vec![(String::new(), "Host default".to_string())];
+                all.extend(["off", "ask", "auto"].map(|m| (m.to_string(), sentence(m))));
+                Field::new("Commit")
+                    .tag("launch")
+                    .flag("commit_mode")
+                    .select(ui, &mut self.commit_mode, &all);
+            }
+        });
+    }
+
+    fn workspace_ui(&mut self, ui: &mut Ui, f: &Facts<'_>) {
+        let on_off = [
+            (None, "Host default"),
+            (Some(true), "On"),
+            (Some(false), "Off"),
+        ];
+        field::row(ui, 240.0, 2, |ui, i| {
+            if i == 0 {
+                Field::new("Workspace")
+                    .optional()
+                    .mono()
+                    .tag("launch")
+                    .flag("workspace")
+                    .hint("owner/repo/name")
+                    .text(ui, &mut self.workspace);
+            } else {
+                Field::new("Git sync")
+                    .tag("launch")
+                    .flag("git_sync")
+                    .segments(ui, &mut self.git_sync, &on_off);
+            }
+        });
+        let trusted = f.node.map(|n| n.host.trusted_dirs.clone());
+        let trusted = trusted.unwrap_or_default();
+        let offer: Vec<(&str, &str)> = trusted
+            .iter()
+            .filter(|d| d.as_str() != self.cwd.trim())
+            .map(|d| (d.as_str(), d.as_str()))
+            .collect();
+        let mut picked = self.extra_dirs();
+        let over = picked.len() > MAX_DIRS;
+        let r = Field::new("Extra directories")
+            .tag("launch")
+            .flag("dirs")
+            .help(if offer.is_empty() && picked.is_empty() {
+                "The node lists no other trusted directory."
+            } else {
+                ""
+            })
+            .error(if over {
+                format!("At most {MAX_DIRS}.")
+            } else {
+                String::new()
+            })
+            .choices(ui, &mut picked, &offer);
+        if r.changed() {
+            self.dirs = picked;
+        }
+    }
+
+    fn answers_ui(&mut self, ui: &mut Ui) {
+        let answers = self.answers.trim();
+        let wrong = if answers.is_empty() {
+            None
+        } else {
+            start::check_answers(answers).err()
+        };
+        Field::new("Scripted answers")
+            .optional()
+            .mono()
+            .tag("launch")
+            .flag("answers")
+            .hint(r#"[{"choose":0,"note":"..."}]"#)
+            .help("Used for the questions the session asks, in order.")
+            .error(
+                wrong
+                    .map(|e| format!("{}.", sentence(&e)))
+                    .unwrap_or_default(),
+            )
+            .area(ui, &mut self.answers, 2);
+    }
+
+    /// The launch plan: the command or request, what is applied after
+    /// start, and the hand-off.
+    fn plan_ui(&mut self, ui: &mut Ui, f: &Facts<'_>) {
+        let p = palette(ui.ctx());
+        if self.auto() {
+            ui.label(kit::caps("Launch plan", p.muted));
+            help_line(
+                ui,
+                "The router picks the host, agent and model, then starts it with the host's defaults.",
+                p.muted,
+            );
+            return;
+        }
+        let plan = self.launch(f);
+        ui.horizontal(|ui| {
+            ui.label(kit::caps("Launch plan", p.muted));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if kit::link(ui, "Reset to host defaults", p.cyan).clicked() {
+                    self.reset_options();
+                    field::note_edit(ui.ctx());
+                }
+            });
+        });
+        plan_card(
+            ui,
+            1,
+            "Launch",
+            &format!("{} set", plan.set),
+            p.cyan,
+            false,
+            |ui| {
+                help_line(ui, &plan.note, p.muted);
+                if let Some(e) = &plan.error {
+                    help_line(ui, e, p.red);
+                }
+                kit::inset(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(kit::mono(&plan.cmd, 12.0, p.text))
+                            .wrap()
+                            .selectable(true),
+                    );
+                });
+            },
+        );
+        let after = plan.after.len();
+        plan_card(
+            ui,
+            2,
+            "Apply before hand-off",
+            &format!("{after} set"),
+            p.violet,
+            false,
+            |ui| {
+                if after == 0 {
+                    help_line(
+                        ui,
+                        "Nothing to apply. The session opens as launched.",
+                        p.muted,
+                    );
+                    return;
+                }
+                help_line(
+                    ui,
+                    "Keleustes waits for the session to be ready, then applies these in order, each after the one before is answered.",
+                    p.muted,
+                );
+                for (i, s) in plan.after.iter().enumerate() {
+                    ui.label(RichText::new(format!("{}. {s}", i + 1)).size(13.0));
+                }
+            },
+        );
+        let handoff = if plan.json {
+            "Each prompt you send runs once in JSON mode; replies show in the transcript."
+        } else if self.harness().is_some() {
+            "The session opens on its Screen tab with everything applied. You type next."
+        } else {
+            "The session opens with everything applied. You write next."
+        };
+        plan_card(ui, 3, "Hand-off to you", "", p.gold_text, true, |ui| {
+            help_line(ui, handoff, p.muted);
+        });
+        kit::inset(ui, |ui| {
+            ui.label(kit::caps("Legend", p.muted));
+            help_line(
+                ui,
+                "launch: goes on the command or the session request.",
+                p.cyan,
+            );
+            help_line(
+                ui,
+                "after start: has no launch flag, so Keleustes applies it once the session runs.",
+                p.violet,
+            );
+        });
+    }
+
+    /// "Claude Code on dakwara · 3 at launch · 1 after start".
+    fn counts(&self, f: &Facts<'_>) -> String {
+        let plan = self.launch(f);
+        format!(
+            "{} · {} at launch · {} after start",
+            self.target(f),
+            plan.set,
+            plan.after.len()
+        )
     }
 
     fn place_ui(&mut self, ui: &mut Ui, f: &Facts<'_>) {
@@ -936,92 +1705,6 @@ impl NewSession {
         });
     }
 
-    fn options_ui(&mut self, ui: &mut Ui, f: &Facts<'_>) {
-        let session = self.run == RunAs::Session;
-        let default = || (String::new(), "Host default".to_string());
-        let on_off = [
-            (None, "Host default"),
-            (Some(true), "On"),
-            (Some(false), "Off"),
-        ];
-        field::row(ui, 150.0, if session { 4 } else { 2 }, |ui, i| match i {
-            0 => {
-                let mut all = vec![default()];
-                all.extend(EFFORTS.map(|e| (e.to_string(), sentence(e))));
-                Field::new("Effort").select(ui, &mut self.effort, &all);
-            }
-            1 => {
-                Field::new("Ask").select(ui, &mut self.ask, &on_off);
-            }
-            2 => {
-                Field::new("Git sync").select(ui, &mut self.git_sync, &on_off);
-            }
-            _ => {
-                let mut all = vec![default()];
-                all.extend(["off", "ask", "auto"].map(|m| (m.to_string(), sentence(m))));
-                Field::new("Commit").select(ui, &mut self.commit_mode, &all);
-            }
-        });
-        if session {
-            self.session_options_ui(ui, f);
-        } else {
-            self.worker_options_ui(ui);
-        }
-        self.mcp_ui(ui, &f.ctx.mcp);
-    }
-
-    fn session_options_ui(&mut self, ui: &mut Ui, f: &Facts<'_>) {
-        Field::new("Gates")
-            .help("These only tighten what the host does.")
-            .choices(ui, &mut self.gate_on, &GATES.map(|(k, _, l)| (k, l)));
-        Field::new("Workspace")
-            .optional()
-            .mono()
-            .hint("owner/repo/name")
-            .text(ui, &mut self.workspace);
-        let trusted = f.node.map(|n| n.host.trusted_dirs.clone());
-        let trusted = trusted.unwrap_or_default();
-        let offer: Vec<(&str, &str)> = trusted
-            .iter()
-            .filter(|d| d.as_str() != self.cwd.trim())
-            .map(|d| (d.as_str(), d.as_str()))
-            .collect();
-        let mut picked = self.extra_dirs();
-        let over = picked.len() > MAX_DIRS;
-        let r = Field::new("Extra directories")
-            .help(if offer.is_empty() && picked.is_empty() {
-                "The node lists no other trusted directory."
-            } else {
-                ""
-            })
-            .error(if over {
-                format!("At most {MAX_DIRS}.")
-            } else {
-                String::new()
-            })
-            .choices(ui, &mut picked, &offer);
-        if r.changed() {
-            self.dirs = picked;
-        }
-        let answers = self.answers.trim();
-        let wrong = if answers.is_empty() {
-            None
-        } else {
-            start::check_answers(answers).err()
-        };
-        Field::new("Scripted answers")
-            .optional()
-            .mono()
-            .hint(r#"[{"choose":0,"note":"..."}]"#)
-            .help("Used for the questions the session asks, in order.")
-            .error(
-                wrong
-                    .map(|e| format!("{}.", sentence(&e)))
-                    .unwrap_or_default(),
-            )
-            .area(ui, &mut self.answers, 2);
-    }
-
     fn worker_options_ui(&mut self, ui: &mut Ui) {
         Field::new("Clone first")
             .optional()
@@ -1079,6 +1762,90 @@ impl NewSession {
             }
         });
     }
+}
+
+/// What Start will do, for the launch plan.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Launch {
+    /// The command, or belai's session request.
+    cmd: String,
+    note: String,
+    /// How many settings differ from the defaults at launch.
+    set: usize,
+    /// What is applied after start, as each step reads.
+    after: Vec<String>,
+    json: bool,
+    /// Why it cannot start as it is.
+    error: Option<String>,
+}
+
+/// The belai control a session applies after start to turn guardrails off.
+const GUARDRAILS_OFF: &str = "/guardrails off";
+
+/// At least this wide, the dialog shows agents, form and plan side by side.
+const WIDE: f32 = 1100.0;
+/// Narrower than this, the agents go above the form.
+const NARROW: f32 = 760.0;
+const RAIL_W: f32 = 280.0;
+const PLAN_W: f32 = 360.0;
+
+/// Arguments for the preview, a flag and its value to a line, quoted where
+/// they hold spaces and cut where long.
+fn shell_words(args: &[String]) -> Vec<String> {
+    let show = |a: &str| {
+        let a: String = if a.chars().count() > 48 {
+            a.chars().take(48).chain(['…']).collect()
+        } else {
+            a.to_string()
+        };
+        if a.contains(char::is_whitespace) {
+            format!("'{}'", a.replace('\'', "'\\''"))
+        } else {
+            a
+        }
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        match args.get(i + 1) {
+            Some(v) if a.starts_with('-') && !v.starts_with('-') => {
+                out.push(format!("{} {}", a, show(v)));
+                i += 2;
+            }
+            _ => {
+                out.push(show(a));
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// One numbered step of the launch plan.
+fn plan_card(
+    ui: &mut Ui,
+    n: usize,
+    title: &str,
+    count: &str,
+    color: egui::Color32,
+    glow: bool,
+    body: impl FnOnce(&mut Ui),
+) {
+    let p = palette(ui.ctx());
+    let frame = if glow { kit::glow(ui) } else { kit::card(ui) };
+    frame.inner_margin(egui::Margin::same(14)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 8.0;
+        ui.horizontal(|ui| {
+            ui.label(kit::mono(&n.to_string(), 12.0, p.on_gold).background_color(p.gold));
+            ui.label(weight(title, 600.0).size(15.0).color(p.text));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(kit::mono(count, 12.0, color));
+            });
+        });
+        body(ui);
+    });
 }
 
 /// A node that lists no trusted directories takes any.
@@ -1309,7 +2076,7 @@ impl NewSession {
         let f = Facts::new(self, data, hctx);
         let no_node = phase == Phase::Form && f.usable.is_empty() && !self.auto();
         let act = Dialog::new("new_session", icons::TERMINAL_WINDOW, "New session")
-            .width(760.0)
+            .width(1280.0)
             .show(ctx, |d| match &phase {
                 _ if no_node => harness_picker::no_node_ui(d, &f.rows),
                 Phase::Form => self.form(d, model, &f),
@@ -1408,11 +2175,7 @@ impl NewSession {
     }
 
     fn form(&mut self, d: &mut Parts<'_>, model: &Model, f: &Facts<'_>) -> Act {
-        let opened = d.opened;
-        d.body(|ui| {
-            ui.spacing_mut().item_spacing.y = 16.0;
-            self.form_ui(ui, model, f, opened)
-        });
+        self.panes_ui(d, model, f);
         let need = self.need(f);
         let verb = match self.becomes() {
             "crew" => "Start crew",
@@ -1423,7 +2186,11 @@ impl NewSession {
         d.foot(match need {
             Some(need) => foot.say(need),
             None => foot
-                .say(self.summary(f))
+                .say(if self.auto() || self.adopts(f.ctx).is_some() {
+                    self.summary(f)
+                } else {
+                    self.counts(f)
+                })
                 .error(self.error.as_deref().map(sentence).unwrap_or_default()),
         })
     }

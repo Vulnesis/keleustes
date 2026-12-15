@@ -207,6 +207,9 @@ struct HarnessCtx {
     mcp: Vec<McpBinding>,
     /// Local models (Local models screen) a belai session may run on.
     local_models: Vec<kls_core::llm::providers::SessionModel>,
+    /// Per node: (`--web-controls`, `--web-allow-guardrails-off`), from its
+    /// inventory.
+    gates: HashMap<String, (bool, bool)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -449,7 +452,13 @@ impl Screen {
         });
         let harness_ctx = Loader::new(
             model,
-            &["harness.", "vault.", "session.ended", "llm.provider."],
+            &[
+                "harness.",
+                "vault.",
+                "session.ended",
+                "llm.provider.",
+                "host.inventory",
+            ],
             |core| async move {
                 let ended = core
                     .store()
@@ -510,8 +519,16 @@ impl Screen {
                         ));
                     }
                 }
+                let mut gates = HashMap::new();
+                for n in core.store().nodes().await? {
+                    if let Some((_, inv)) = kls_core::hosts::inventory(&core, &n.id).await? {
+                        let g = &inv.gates;
+                        gates.insert(n.id, (g.web_controls, g.allow_guardrails_off));
+                    }
+                }
                 Ok(HarnessCtx {
                     policy: core.harness_key_policy().await?,
+                    gates,
                     keys: kls_core::vault::list_secrets(&core)
                         .await
                         .unwrap_or_default(),

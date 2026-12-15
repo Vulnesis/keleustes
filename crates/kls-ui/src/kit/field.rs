@@ -262,6 +262,10 @@ pub struct Field<'a> {
     focus: bool,
     masked: bool,
     off: &'a [String],
+    /// When it takes effect: "launch" or "after start", beside the label.
+    tag: &'a str,
+    /// The flag or command it becomes, at the right of the label.
+    flag: &'a str,
 }
 
 impl<'a> Field<'a> {
@@ -308,6 +312,17 @@ impl<'a> Field<'a> {
     /// A short note beside the label ("Needs a restart").
     pub fn mark(mut self, mark: &'a str) -> Self {
         self.mark = mark;
+        self
+    }
+    /// When it takes effect, beside the label: "launch" (cyan) or "after
+    /// start" (violet); the colour is never the only sign, the word is there.
+    pub fn tag(mut self, tag: &'a str) -> Self {
+        self.tag = tag;
+        self
+    }
+    /// The flag or command it becomes, in mono at the right of the label.
+    pub fn flag(mut self, flag: &'a str) -> Self {
+        self.flag = flag;
         self
     }
     /// Shows "Changed" and Undo beside the label.
@@ -434,9 +449,30 @@ impl<'a> Field<'a> {
                             ui.label(weight(m, 500.0).size(12.0).color(p.gold_text));
                         }
                     }
+                    if !self.tag.is_empty() {
+                        let c = if self.tag.starts_with("after") {
+                            p.violet
+                        } else {
+                            p.cyan
+                        };
+                        ui.label(RichText::new(self.tag).monospace().size(11.0).color(c));
+                    }
                     if self.changed {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             undo = super::link(ui, "Undo", p.text).clicked();
+                        });
+                    }
+                    if !self.flag.is_empty() {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(self.flag)
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(p.muted),
+                                )
+                                .truncate(),
+                            );
                         });
                     }
                 });
@@ -1191,6 +1227,55 @@ impl<'a> Field<'a> {
             close_box(ui, frame.response.rect, &r, !f.error.is_empty());
             r
         })
+    }
+
+    /// Text typed here, or a file that holds it: Text / File segments under
+    /// the label, then long text or a path. `file_hint` is the path's
+    /// example. The label, tag, flag and help belong to the field.
+    pub fn text_or_file(
+        self,
+        ui: &mut Ui,
+        file: &mut bool,
+        value: &mut String,
+        rows: usize,
+        file_hint: &str,
+    ) -> Out {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            let label = self.label;
+            let source = Field {
+                help: String::new(),
+                error: String::new(),
+                width: Some(180.0),
+                ..self.clone()
+            };
+            let from = source.segments(ui, file, &[(false, "Text"), (true, "File")]);
+            let body = Field {
+                label: "",
+                tag: "",
+                flag: "",
+                optional: false,
+                changed: false,
+                mark: "",
+                salt: Some(Id::unique(("kit_text_or_file", label, *file))),
+                ..self
+            };
+            let out = if *file {
+                Field {
+                    hint: file_hint.to_string(),
+                    mono: true,
+                    ..body
+                }
+                .text(ui, value)
+            } else {
+                body.area(ui, value, rows)
+            };
+            Out {
+                response: from.response.union(out.response),
+                undo: out.undo,
+            }
+        })
+        .inner
     }
 
     /// A value nobody can edit here: plain text, no frame.

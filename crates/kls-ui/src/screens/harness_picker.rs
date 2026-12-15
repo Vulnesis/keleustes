@@ -74,51 +74,92 @@ impl AgentPicker {
         })
     }
 
-    /// The Agent tiles: belai, what the node can start, then what it only
-    /// detected. `belai` is its version there; None: the node has none.
-    pub fn agent_ui(&mut self, ui: &mut egui::Ui, belai: Option<&str>, list: &[HarnessInfo]) {
+    /// The Agent rail: belai and what the node can start, one per row, and
+    /// behind "Show N unavailable" what it only found, which cannot be
+    /// picked. `belai` is its version there; None: the node has none.
+    pub fn rail_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        node: &str,
+        belai: Option<&str>,
+        list: &[HarnessInfo],
+        show_unavailable: &mut bool,
+    ) {
         let p = palette(ui.ctx());
         let (ready, detected) = kls_core::harness::picker(list);
         ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 6.0;
-            ui.label(weight("Agent", 500.0).size(13.0).color(p.text));
-            let own = usize::from(belai.is_some());
-            let n = own + ready.len() + detected.len();
-            let grid = kit::Grid::new(190.0).gap(8.0).keep_width().tight_rows();
-            grid.show(ui, n, |ui, i, _| {
-                if let Some(version) = belai.filter(|_| i == 0) {
-                    let on = self.harness.is_none();
-                    let note = format!("{version} belai sandbox");
-                    if tile(ui, icons::ROBOT, "belai", note.trim(), Some(on)).clicked() && !on {
-                        *self = Self::default();
-                        note_edit(ui.ctx());
-                    }
-                } else if let Some(h) = ready.get(i - own) {
-                    let on = self.harness.as_deref() == Some(&h.id);
-                    let r = tile(
-                        ui,
-                        icons::TERMINAL_WINDOW,
-                        &h.name,
-                        &ready_note(h),
-                        Some(on),
+            ui.spacing_mut().item_spacing.y = 8.0;
+            let n = usize::from(belai.is_some()) + ready.len();
+            ui.horizontal(|ui| {
+                ui.label(kit::caps("Agent", p.muted));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{n} ready on {node}"))
+                            .size(12.0)
+                            .color(p.muted),
                     );
-                    if r.clicked() && !on {
-                        *self = Self {
-                            harness: Some(h.id.clone()),
-                            ..Default::default()
-                        };
-                        note_edit(ui.ctx());
-                    }
-                } else if let Some(h) = detected.get(i - own - ready.len()) {
-                    let note = format!("detected · {}", state_note(h));
-                    let r = tile(ui, icons::PROHIBIT, &h.name, &note, None);
+                });
+            });
+            if let Some(version) = belai {
+                let on = self.harness.is_none();
+                let note = format!("{version} belai sandbox");
+                if tile(ui, icons::ROBOT, "belai", note.trim(), Some(on)).clicked() && !on {
+                    *self = Self::default();
+                    note_edit(ui.ctx());
+                }
+            }
+            for h in &ready {
+                let on = self.harness.as_deref() == Some(&h.id);
+                let r = tile(
+                    ui,
+                    icons::TERMINAL_WINDOW,
+                    &h.name,
+                    &ready_note(h),
+                    Some(on),
+                );
+                if r.clicked() && !on {
+                    *self = Self {
+                        harness: Some(h.id.clone()),
+                        ..Default::default()
+                    };
+                    note_edit(ui.ctx());
+                }
+            }
+            if n == 0 {
+                help_line(ui, NO_HARNESSES, p.muted);
+            }
+            if detected.is_empty() {
+                return;
+            }
+            kit::hline_full(ui, p.line);
+            let word = if *show_unavailable { "Hide" } else { "Show" };
+            let icon = if *show_unavailable {
+                icons::CARET_DOWN
+            } else {
+                icons::CARET_RIGHT
+            };
+            let label = format!("{word} {} unavailable", detected.len());
+            if kit::link(ui, &icons::label(icon, &label), p.muted).clicked() {
+                *show_unavailable = !*show_unavailable;
+            }
+            if !*show_unavailable {
+                return;
+            }
+            help_line(
+                ui,
+                &format!("Found on {node} but not startable. Fix it on the node, then scan again."),
+                p.muted,
+            );
+            for h in &detected {
+                ui.horizontal(|ui| {
+                    let r = ui.label(RichText::new(&h.name).size(13.0).color(p.muted));
                     if !h.detail.is_empty() {
                         r.on_hover_text(&h.detail);
                     }
-                }
-            });
-            if list.is_empty() {
-                help_line(ui, NO_HARNESSES, p.muted);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(kit::mono(&state_note(h), 11.0, p.muted));
+                    });
+                });
             }
         });
     }
