@@ -337,7 +337,7 @@ jobs:
     permissions:
       contents: write
       id-token: write
-    uses: Vulnesis/cli/.github/workflows/slsa-provenance.yml@44612c4020b044d770e3a70f1a862d6157fe2618
+    uses: Vulnesis/cli/.github/workflows/slsa-provenance.yml@d06778f20cca31b0b2c05a427e8c8adba79a83f5
     with:
       subjects_artifact: release-subjects
       version: ${{ needs.release.outputs.version }}
