@@ -2,9 +2,9 @@ name: Verify install
 
 # Installs a published release the way users do and checks the binary runs:
 # Homebrew and install.sh on macOS (Apple silicon and Intel), Scoop on
-# Windows, install.sh on Linux x64 (self-hosted, in ubuntu:22.04, the oldest
-# supported glibc) and Linux arm64 (GitHub's ubuntu-22.04-arm: the
-# self-hosted pool is x64 only). Run it after a release once the tap and bucket have
+# Windows, install.sh on Linux x64 (in ubuntu:22.04, the oldest
+# supported glibc) and Linux arm64 (ubuntu-22.04-arm). Run it after a release
+# once the tap and bucket have
 # followed it (they poll every 30 minutes):
 #   gh workflow run verify-install.yml -f version=v0.1.0-rc.6
 # With no version it expects the newest release, pre-releases included.
@@ -24,7 +24,7 @@ permissions:
 
 jobs:
   expect:
-    runs-on: [self-hosted, vulnesis-cf-small]
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       version: ${{ steps.v.outputs.version }}
@@ -116,7 +116,7 @@ jobs:
 
   linux:
     needs: expect
-    runs-on: [self-hosted, vulnesis-cf]
+    runs-on: ubuntu-latest
     container: ubuntu:22.04
     timeout-minutes: 20
     env:
