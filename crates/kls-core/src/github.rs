@@ -773,7 +773,7 @@ pub async fn people(store: &Store, range: &Range) -> Result<PeopleReport> {
         .sort_by(|a, b| b.time_ms.cmp(&a.time_ms).then(a.name.cmp(&b.name)));
     rep.people = rep.matrix.len() as i64;
     rep.time_ms = times.iter().sum();
-    rep.actions_per_person = (rep.people > 0).then(|| rep.actions as f64 / rep.people as f64);
+    rep.actions_per_person = (rep.people > 0).then_some(rep.actions as f64 / rep.people as f64);
     rep.waiting_on_person_ms = median(
         humans
             .iter()
@@ -892,7 +892,7 @@ fn signed_rate(commits: &[&DeliveryCommit]) -> (i64, i64, Option<f64>) {
     (
         verified,
         total,
-        (total > 0).then(|| 100.0 * verified as f64 / total as f64),
+        (total > 0).then_some(100.0 * verified as f64 / total as f64),
     )
 }
 
@@ -1060,7 +1060,7 @@ pub async fn contributors(
             count: s.map(|s| s.0).unwrap_or(0),
             outcomes: outs,
             pct_of_outcomes: (rep.outcomes_with_person > 0)
-                .then(|| 100.0 * outs as f64 / rep.outcomes_with_person as f64),
+                .then_some(100.0 * outs as f64 / rep.outcomes_with_person as f64),
         }
     })
     .collect();

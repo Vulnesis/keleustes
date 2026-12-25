@@ -674,8 +674,8 @@ pub async fn performance(core: &Core, since: i64, by: GroupBy) -> Result<Vec<Per
         .into_values()
         .map(|(mut r, cycles)| {
             let settled = r.succeeded + r.failed;
-            r.success_rate = (settled > 0).then(|| r.succeeded as f64 / settled as f64);
-            r.cost_per_item = (r.items > 0).then(|| r.cost_usd / r.items as f64);
+            r.success_rate = (settled > 0).then_some(r.succeeded as f64 / settled as f64);
+            r.cost_per_item = (r.items > 0).then_some(r.cost_usd / r.items as f64);
             r.median_cycle_ms = median(cycles);
             r.per_day = r.items as f64 / days;
             r.value_usd = r.value_usd.round();
@@ -814,7 +814,7 @@ pub async fn kpis(core: &Core, since: i64) -> Result<Kpis> {
             cached += c.not_modified;
         }
     }
-    k.cache_hit = (calls > 0).then(|| cached as f64 / calls as f64);
+    k.cache_hit = (calls > 0).then_some(cached as f64 / calls as f64);
     for r in s
         .runs_in(&["running", "waiting_approval", "queued"])
         .await?
