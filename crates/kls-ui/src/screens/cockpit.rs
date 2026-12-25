@@ -1029,7 +1029,7 @@ pub fn system_one(events: &[kls_store::Event]) -> SystemOne {
             n += 1;
         }
     }
-    s.avg_confidence = (n > 0).then(|| sum / n as f64);
+    s.avg_confidence = (n > 0).then_some(sum / n as f64);
     s
 }
 
