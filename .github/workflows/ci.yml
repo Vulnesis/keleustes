@@ -32,11 +32,10 @@ env:
 
 jobs:
   # The same gate as `just check`: fmt, clippy -D warnings, tests (SQLite).
-  # On the self-hosted Cloudflare runners (vulnesis-runners, Vulnesis/ops
-  # edge/runners), in an ubuntu:22.04 container: the runner image is Ubuntu
-  # 24.04, and the release links against 22.04's glibc 2.35, so CI does too.
+  # In an ubuntu:22.04 container: the release links against 22.04's glibc 2.35,
+  # so CI does too.
   test:
-    runs-on: [self-hosted, vulnesis-cf-large]
+    runs-on: ubuntu-latest
     container: ubuntu:22.04
     timeout-minutes: 60
     defaults:
@@ -172,11 +171,11 @@ jobs:
       - name: cargo build
         run: cargo build --workspace --locked
 
-  # Nix in its own container on the self-hosted runner's Docker daemon: the
-  # runner has no systemd for a multi-user install. As root in the container
-  # the build runs unsandboxed (a container cannot nest Nix's namespaces).
+  # Nix in its own container on the runner's Docker daemon. As root in the
+  # container the build runs unsandboxed (a container cannot nest Nix's
+  # namespaces).
   nix:
-    runs-on: [self-hosted, vulnesis-cf-large]
+    runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7.0.1

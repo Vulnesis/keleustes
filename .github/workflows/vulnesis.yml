@@ -16,7 +16,7 @@ permissions:
 jobs:
   secrets:
     name: Secrets
-    runs-on: [self-hosted, Linux, X64, vulnesis-cf]
+    runs-on: ubuntu-latest
     if: github.event_name != 'pull_request' || (startsWith(github.head_ref, 'belai/') && github.event.pull_request.head.repo.full_name == github.repository)
     timeout-minutes: 60
     steps:
@@ -34,7 +34,7 @@ jobs:
 
   sast-rust:
     name: SAST rust
-    runs-on: [self-hosted, Linux, X64, vulnesis-cf]
+    runs-on: ubuntu-latest
     if: github.event_name != 'pull_request' || (startsWith(github.head_ref, 'belai/') && github.event.pull_request.head.repo.full_name == github.repository)
     timeout-minutes: 60
     steps:
@@ -58,7 +58,7 @@ jobs:
 
   sast-shell:
     name: SAST shell
-    runs-on: [self-hosted, Linux, X64, vulnesis-cf]
+    runs-on: ubuntu-latest
     if: github.event_name != 'pull_request' || (startsWith(github.head_ref, 'belai/') && github.event.pull_request.head.repo.full_name == github.repository)
     timeout-minutes: 60
     steps:
@@ -73,7 +73,7 @@ jobs:
 
   sca-cargo:
     name: SCA cargo
-    runs-on: [self-hosted, Linux, X64, vulnesis-cf]
+    runs-on: ubuntu-latest
     if: github.event_name != 'pull_request' || (startsWith(github.head_ref, 'belai/') && github.event.pull_request.head.repo.full_name == github.repository)
     timeout-minutes: 60
     steps:
@@ -97,7 +97,7 @@ jobs:
 
   license:
     name: License
-    runs-on: [self-hosted, Linux, X64, vulnesis-cf]
+    runs-on: ubuntu-latest
     if: github.event_name != 'pull_request' || (startsWith(github.head_ref, 'belai/') && github.event.pull_request.head.repo.full_name == github.repository)
     timeout-minutes: 60
     steps:
@@ -112,7 +112,7 @@ jobs:
 
   cbom:
     name: CBOM
-    runs-on: [self-hosted, Linux, X64, vulnesis-cf]
+    runs-on: ubuntu-latest
     if: github.event_name != 'pull_request' || (startsWith(github.head_ref, 'belai/') && github.event.pull_request.head.repo.full_name == github.repository)
     timeout-minutes: 60
     steps:
@@ -127,7 +127,7 @@ jobs:
 
   aibom:
     name: AIBOM
-    runs-on: [self-hosted, Linux, X64, vulnesis-cf]
+    runs-on: ubuntu-latest
     if: github.event_name != 'pull_request' || (startsWith(github.head_ref, 'belai/') && github.event.pull_request.head.repo.full_name == github.repository)
     timeout-minutes: 60
     steps:
@@ -145,7 +145,7 @@ jobs:
 
   analyze:
     name: Analyze
-    runs-on: [self-hosted, Linux, X64, vulnesis-cf]
+    runs-on: ubuntu-latest
     if: github.event_name != 'pull_request' || (startsWith(github.head_ref, 'belai/') && github.event.pull_request.head.repo.full_name == github.repository)
     permissions:
       contents: read
@@ -167,7 +167,7 @@ jobs:
 
   sbom:
     name: SBOM
-    runs-on: [self-hosted, Linux, X64, vulnesis-cf]
+    runs-on: ubuntu-latest
     if: github.event_name != 'pull_request' || (startsWith(github.head_ref, 'belai/') && github.event.pull_request.head.repo.full_name == github.repository)
     timeout-minutes: 60
     steps:
@@ -182,7 +182,7 @@ jobs:
 
   publish:
     name: Publish
-    runs-on: [self-hosted, Linux, X64, vulnesis-cf]
+    runs-on: ubuntu-latest
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || (startsWith(github.head_ref, 'belai/') && github.event.pull_request.head.repo.full_name == github.repository)) }}
     needs: [secrets, sast-rust, sast-shell, sca-cargo, license, cbom, aibom, analyze, sbom]
     permissions:
@@ -199,7 +199,7 @@ jobs:
 
   tea:
     name: TEA
-    runs-on: [self-hosted, Linux, X64, vulnesis-cf]
+    runs-on: ubuntu-latest
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || (startsWith(github.head_ref, 'belai/') && github.event.pull_request.head.repo.full_name == github.repository)) }}
     needs: [cbom, aibom, sbom]
     permissions:

@@ -31,18 +31,14 @@ env:
   # protoc for kls-proto's build script. Downloaded rather than taken from the
   # distro: ubuntu-22.04's protobuf-compiler (3.12) rejects proto3 `optional`.
   PROTOC_VERSION: "29.3"
-  # The non-build jobs run on the self-hosted pool (served by vulnesis-runners
-  # when xeon is off). Set the repository variable RELEASE_RUNS_ON to a JSON
-  # list, e.g. ["ubuntu-latest"], to run them elsewhere when that pool is down.
-  # gh for the self-hosted jobs: the vulnesis-runners image (Vulnesis/ops
-  # edge/runners) ships git, curl and jq but not gh, and expects workflows to
-  # install what else they need. Pinned by version and checksum.
+  # gh, installed only where the runner or container has none. Pinned by
+  # version and checksum.
   GH_CLI_VERSION: "2.103.3"
   GH_CLI_SHA256: "4c806978ffce1cec70853302a56d70ac6da4f19bae7adca4e1a8ab00633dd91d"
 
 jobs:
   version:
-    runs-on: ${{ fromJSON(vars.RELEASE_RUNS_ON || '["self-hosted","Linux","X64","vulnesis-cf"]') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       version: ${{ steps.version.outputs.VERSION }}
@@ -75,11 +71,8 @@ jobs:
 
   # Keleustes links GTK on Linux and the Apple frameworks on macOS, so unlike
   # belai (pure Go) it builds natively per platform. Linux builds in an
-  # ubuntu:22.04 container so the binary runs on any glibc from 2.35 on (the
-  # self-hosted runner image itself is Ubuntu 24.04, glibc 2.39). linux-amd64
-  # runs on the self-hosted Cloudflare runners (vulnesis-runners, Vulnesis/ops
-  # edge/runners); that pool is x64 only, so linux-arm64 stays on GitHub's
-  # ubuntu-22.04-arm, as macOS and Windows stay GitHub-hosted.
+  # ubuntu:22.04 container so the binary runs on any glibc from 2.35 on. The
+  # other targets build natively on their own GitHub-hosted runners.
   build:
     needs: version
     name: build (${{ matrix.asset }})
@@ -92,7 +85,7 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - { asset: keleustes-linux-amd64,       runner: '["self-hosted","vulnesis-cf-large"]', container: 'ubuntu:22.04', target: x86_64-unknown-linux-gnu,  protoc: linux-x86_64,      smoke: true }
+          - { asset: keleustes-linux-amd64,       runner: '["ubuntu-latest"]',                  container: 'ubuntu:22.04', target: x86_64-unknown-linux-gnu,  protoc: linux-x86_64,      smoke: true }
           - { asset: keleustes-linux-arm64,       runner: '["ubuntu-22.04-arm"]', target: aarch64-unknown-linux-gnu, protoc: linux-aarch_64,    smoke: true }
           - { asset: keleustes-darwin-arm64,      runner: '["macos-latest"]',     target: aarch64-apple-darwin,      protoc: osx-universal_binary, smoke: true }
           # Built natively on the Intel pool, so it is smoke-tested too and does
@@ -215,7 +208,7 @@ jobs:
     needs: [version, build]
     # A dry run stops after the builds; provenance and publish-tea need this job.
     if: ${{ !inputs.dry_run }}
-    runs-on: ${{ fromJSON(vars.RELEASE_RUNS_ON || '["self-hosted","Linux","X64","vulnesis-cf"]') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: write
@@ -352,7 +345,7 @@ jobs:
     needs: release
     if: ${{ !contains(needs.release.outputs.version, '-') }}
     continue-on-error: true
-    runs-on: ${{ fromJSON(vars.RELEASE_RUNS_ON || '["self-hosted","Linux","X64","vulnesis-cf"]') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: write
@@ -380,7 +373,7 @@ jobs:
   publish-tea:
     needs: [release, provenance]
     if: ${{ !cancelled() && needs.release.result == 'success' && needs.provenance.result == 'success' }}
-    runs-on: ${{ fromJSON(vars.RELEASE_RUNS_ON || '["self-hosted","Linux","X64","vulnesis-cf"]') }}
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     # id-token: keyless signing against public Fulcio.
     permissions:
