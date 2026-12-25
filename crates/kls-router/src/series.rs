@@ -433,7 +433,7 @@ pub fn latest(rows: &[HostSample], now: i64) -> HashMap<String, Machine> {
             let (s, n) = v
                 .iter()
                 .fold((0.0, 0i64), |(s, n), r| (s + r.sum_v, n + r.n));
-            m.load1 = (n > 0).then(|| s / n as f64);
+            m.load1 = (n > 0).then_some(s / n as f64);
         }
         let gpus: Vec<(f64, Option<f64>)> = (0..MAX_GPUS)
             .filter_map(|i| {
