@@ -1,4 +1,4 @@
-//! Keleustes theme: the ThreatCanary palette (near-black panels, canary
+//! Keleustes theme: the Vulnesis palette (near-black panels, canary
 //! gold primary, cyan/violet/green/red accents, square controls, rounded content panels) in dark and
 //! light. Screens read accent colours from [`palette`] so both modes keep
 //! contrast; the top-bar switch flips the mode and it is persisted in the
