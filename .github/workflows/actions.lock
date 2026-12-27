@@ -18,7 +18,7 @@ workflows:
     '.github/workflows/vulnesis.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/download-artifact@v8.0.2'
-        - 'vulnesis/cli@v0.2.11'
+        - 'vulnesis/cli@v0.5.0'
 dependencies:
     'actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8':
         ref: 'v4.2.2'
@@ -72,9 +72,9 @@ dependencies:
         commit: 'sha1-7e8b541eb2e61bf99390e1afd4be13a184e9ebc5'
         owner_id: 71096353
         repo_id: 351211695
-    'vulnesis/cli@v0.2.11':
-        ref: 'v0.2.11'
-        commit: 'sha1-1c1b47f0f29fd5f92de8216ef1d3f8741cc25bd2'
+    'vulnesis/cli@v0.5.0':
+        ref: 'v0.5.0'
+        commit: 'sha1-d822c16262f64c3cc97dcdb10097798c84a83e0e'
         owner_id: 358230047
         repo_id: 809336204
         uses:
